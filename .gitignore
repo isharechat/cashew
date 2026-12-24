@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/
+
+# 依赖与构建产物（按技术选型再细化）
+node_modules/
+dist/
+build/
