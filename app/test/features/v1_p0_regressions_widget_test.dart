@@ -8,6 +8,7 @@ import 'package:cashew_app/features/accounts/add_asset_flow.dart';
 import 'package:cashew_app/features/auth/cashew_app_controller.dart';
 import 'package:cashew_app/features/profile/csv_import_export_screen.dart';
 import 'package:cashew_app/features/profile/recurring_tasks_screen.dart';
+import 'package:cashew_app/features/shell/cashew_main_shell.dart';
 import 'package:cashew_app/features/search/bill_search_screen.dart';
 import 'package:cashew_app/features/stats/statistics_screen.dart';
 import 'package:cashew_app/features/transactions/bill_detail_sheet.dart';
@@ -1405,5 +1406,388 @@ void main() {
       expect(find.byKey(const Key('csv_commit_btn')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'main shell pull-to-refresh pushes local Outbox and pulls server snapshot',
+      (tester) async {
+        const serverInstanceId = '11111111-1111-4111-8111-111111111111';
+        const serverUserId = '22222222-2222-4222-8222-222222222222';
+        const remoteAccountId = 'acc_remote';
+        final pushedMutations = <Map<String, dynamic>>[];
+        var roundCalls = 0;
+        var pullUserCalls = 0;
+        var pullLedgerCalls = 0;
+        var ledgerSeq = 0;
+
+        http.Response jsonResp(Object body, [int status = 200]) =>
+            http.Response(
+              jsonEncode(body),
+              status,
+              headers: const {
+                'content-type': 'application/json; charset=utf-8',
+              },
+            );
+
+        final mockHttp = MockClient((req) async {
+          final path = req.url.path;
+          final body = req.body.isEmpty
+              ? <String, dynamic>{}
+              : jsonDecode(req.body) as Map<String, dynamic>;
+          if (path == '/api/v1/sync/handshake') {
+            return jsonResp({
+              'instance_id': serverInstanceId,
+              'protocol_version': 1,
+              'minimum_client_version': '1.0.0',
+              'sync_epoch': '1',
+              'auth_epoch': '1',
+              'server_time': '2026-12-27T10:00:00+08:00',
+              'sync_epoch_changed': false,
+              'user_latest_seq': '1',
+              'ledgers': [
+                {
+                  'ledger_id': 'l_main',
+                  'name': '日常账本',
+                  'role': 'owner',
+                  'membership_epoch': '1',
+                  'content_epoch': '1',
+                  'ledger_version': '1',
+                  'hidden_at': null,
+                  'latest_seq': '0',
+                },
+                {
+                  'ledger_id': 'l_target',
+                  'name': '目标账本',
+                  'role': 'owner',
+                  'membership_epoch': '1',
+                  'content_epoch': '1',
+                  'ledger_version': '1',
+                  'hidden_at': null,
+                  'latest_seq': '0',
+                },
+              ],
+              'revoked_ledger_ids': <String>[],
+            });
+          }
+          if (path == '/api/v1/sync/push') {
+            final mutations = body['mutations'] as List<dynamic>;
+            for (final raw in mutations) {
+              final m = raw as Map<String, dynamic>;
+              pushedMutations.add(m);
+              ledgerSeq = 3;
+            }
+            return jsonResp({
+              'instance_id': serverInstanceId,
+              'sync_epoch': '1',
+              'results': [
+                for (final raw in mutations)
+                  {
+                    'mutation_id': (raw as Map<String, dynamic>)['mutation_id'],
+                    'entity_type': raw['entity_type'],
+                    'entity_id': raw['entity_id'],
+                    'status': 'accepted',
+                    'assigned_seq': '$ledgerSeq',
+                    'account_balance_versions': {'acc_a': '2', 'acc_b': '1'},
+                    'error_code': null,
+                    'error_message': null,
+                    'retryable': false,
+                    'server_record': null,
+                  },
+              ],
+            });
+          }
+          if (path == '/api/v1/sync/rounds') {
+            roundCalls++;
+            return jsonResp({
+              'sync_round_id': 'round-pull-test',
+              'instance_id': serverInstanceId,
+              'sync_epoch': '1',
+              'user_high_watermark': '1',
+              'ledgers': [
+                {
+                  'ledger_id': 'l_main',
+                  'membership_epoch': '1',
+                  'content_epoch': '1',
+                  'ledger_version': '1',
+                  'high_watermark': '$ledgerSeq',
+                },
+                {
+                  'ledger_id': 'l_target',
+                  'membership_epoch': '1',
+                  'content_epoch': '1',
+                  'ledger_version': '1',
+                  'high_watermark': '0',
+                },
+              ],
+              'account_balance_versions': {
+                'acc_a': '2',
+                'acc_b': '1',
+                remoteAccountId: '1',
+              },
+              'expires_at': '2026-12-27T11:00:00+08:00',
+            }, 201);
+          }
+          if (path == '/api/v1/sync/pull/user') {
+            pullUserCalls++;
+            return jsonResp({
+              'snapshot_id': 'snap-user-pull-test',
+              'sync_round_id': 'round-pull-test',
+              'scope': 'user',
+              'sync_epoch': '1',
+              'high_watermark': '1',
+              'latest_seq': '1',
+              'expires_at': '2026-12-27T11:00:00+08:00',
+              'has_more': false,
+              'next_page_token': null,
+              'account_balance_versions': {
+                'acc_a': '2',
+                'acc_b': '1',
+                remoteAccountId: '1',
+              },
+              'items': [
+                {
+                  'entity_type': 'account',
+                  'seq': '1',
+                  'deleted': false,
+                  'record': {
+                    'id': remoteAccountId,
+                    'user_id': serverUserId,
+                    'account_group': 'fund',
+                    'sub_type': 'bank_card',
+                    'icon_key': 'bank_cmb',
+                    'name': '远端新增银行卡',
+                    'note': null,
+                    'include_in_net_worth': true,
+                    'opening_balance_cent': 88800,
+                    'opening_effective_date': '2026-12-27',
+                    'account_balance_version': '1',
+                    'sort': 5,
+                    'credit_limit_cent': null,
+                    'statement_day': null,
+                    'due_day_rule': null,
+                    'statement_day_inclusion': null,
+                    'debt_baseline_state': null,
+                    'baseline_statement_date': null,
+                    'opening_billed_debt_cent': null,
+                    'archived_at': null,
+                    'created_at': '2026-12-27T09:00:00+08:00',
+                    'updated_at': '2026-12-27T09:00:00+08:00',
+                    'deleted_at': null,
+                    'last_seq': '1',
+                  },
+                },
+              ],
+            });
+          }
+          if (path == '/api/v1/sync/pull/ledger') {
+            pullLedgerCalls++;
+            final lid = body['ledger_id'] as String;
+            final highWatermark = lid == 'l_main' ? '$ledgerSeq' : '0';
+            return jsonResp({
+              'snapshot_id': 'snap-ledger-$lid',
+              'sync_round_id': 'round-pull-test',
+              'scope': 'ledger',
+              'ledger_id': lid,
+              'sync_epoch': '1',
+              'membership_epoch': '1',
+              'content_epoch': '1',
+              'ledger_version': '1',
+              'high_watermark': highWatermark,
+              'latest_seq': highWatermark,
+              'has_more': false,
+              'next_page_token': null,
+              'expires_at': '2026-12-27T11:00:00+08:00',
+              'items': <Map<String, dynamic>>[],
+            });
+          }
+          return http.Response('{}', 404);
+        });
+
+        final (:db, :ctrl) = await _seedController(httpClient: mockHttp);
+        addTearDown(() async {
+          ctrl.dispose();
+          await db.close();
+        });
+
+        // Local outbox mutation to push (bidirectional: local -> server).
+        await ctrl.createLedgerTransactionOffline(
+          type: 'expense',
+          amountCent: 1234,
+          accountId: 'acc_a',
+          categoryId: 'cat_food',
+          ledgerId: 'l_main',
+          bizDate: '2026-12-27',
+          note: '离线待同步',
+        );
+        expect(ctrl.accounts.any((a) => a.id == remoteAccountId), isFalse);
+        expect(await db.select(db.outboxMutations).get(), isNotEmpty);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: CashewTheme.light(),
+            home: CashewMainShell(controller: ctrl),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // A short pull below the trigger ratio must cancel without syncing,
+        // while sliding only the scrollable region below the pinned top bar.
+        final headerTopBefore = tester.getTopLeft(
+          find.byKey(const Key('bill_date_pill')),
+        );
+        final shortPull = await tester.startGesture(
+          tester.getCenter(find.byKey(const Key('main_pull_to_refresh'))),
+        );
+        await shortPull.moveBy(const Offset(0, 24));
+        await tester.pump();
+        await shortPull.moveBy(const Offset(0, 76));
+        await tester.pump();
+        final slidContent = tester.widget<Transform>(
+          find.byKey(const Key('pull_refresh_content')),
+        );
+        expect(slidContent.transform.storage[13], greaterThan(0));
+        expect(
+          tester.getTopLeft(find.byKey(const Key('bill_date_pill'))),
+          headerTopBefore,
+        );
+        final headerBottom = tester
+            .getBottomLeft(find.byKey(const Key('bill_date_pill')))
+            .dy;
+        final contentTop = tester
+            .getTopLeft(find.byKey(const Key('pull_refresh_content')))
+            .dy;
+        expect(contentTop, greaterThanOrEqualTo(headerBottom));
+        expect(find.text('下拉同步'), findsOneWidget);
+        await shortPull.up();
+        await tester.pumpAndSettle();
+        expect(roundCalls, 0);
+        expect(pullUserCalls, 0);
+        expect(pushedMutations, isEmpty);
+        expect(await db.select(db.outboxMutations).get(), isNotEmpty);
+        expect(ctrl.accounts.any((a) => a.id == remoteAccountId), isFalse);
+        expect(find.byKey(const Key('pull_refresh_indicator')), findsNothing);
+
+        // Pull past the required ratio to refresh (Outbox push + snapshot pull).
+        await tester.fling(
+          find.byKey(const Key('main_pull_to_refresh')),
+          const Offset(0, 400),
+          1000,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pumpAndSettle();
+
+        expect(ctrl.lastSyncResult?.succeeded, isTrue);
+        expect(roundCalls, greaterThanOrEqualTo(1));
+        expect(pullUserCalls, greaterThanOrEqualTo(1));
+        expect(pullLedgerCalls, greaterThanOrEqualTo(2));
+        expect(
+          pushedMutations.any(
+            (m) =>
+                m['entity_type'] == 'transaction' &&
+                m['operation'] == 'create' &&
+                (m['payload'] as Map<String, dynamic>)['amount_cent'] == 1234,
+          ),
+          isTrue,
+        );
+        expect(await db.select(db.outboxMutations).get(), isEmpty);
+        expect(
+          ctrl.accounts.any(
+            (a) => a.id == remoteAccountId && a.name == '远端新增银行卡',
+          ),
+          isTrue,
+        );
+        // Success is shown directly inside the pull indicator, and the page
+        // stays slid down until the result state finishes.
+        expect(find.byKey(const Key('pull_refresh_indicator')), findsOneWidget);
+        expect(find.text('同步完成'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
+        expect(
+          tester
+              .widget<Transform>(find.byKey(const Key('pull_refresh_content')))
+              .transform
+              .storage[13],
+          greaterThan(0),
+        );
+
+        // After the result hold, the page slides back to normal and the
+        // indicator disappears.
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('pull_refresh_indicator')), findsNothing);
+        expect(
+          tester
+              .widget<Transform>(find.byKey(const Key('pull_refresh_content')))
+              .transform
+              .storage[13],
+          closeTo(0, 0.01),
+        );
+
+        // Remote account is visible on the asset tab after pulling.
+        await tester.tap(find.byKey(const Key('dock_tab_asset')));
+        await tester.pumpAndSettle();
+        expect(find.text('远端新增银行卡'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'pull-to-refresh failure is shown inside the pull indicator and then restores',
+      (tester) async {
+        final mockHttp = MockClient(
+          (req) async => http.Response(
+            jsonEncode({
+              'error_code': 'SERVICE_UNAVAILABLE',
+              'message': 'Sync offline',
+            }),
+            503,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          ),
+        );
+        final (:db, :ctrl) = await _seedController(httpClient: mockHttp);
+        addTearDown(() async {
+          ctrl.dispose();
+          await db.close();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: CashewTheme.light(),
+            home: CashewMainShell(controller: ctrl),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.fling(
+          find.byKey(const Key('main_pull_to_refresh')),
+          const Offset(0, 400),
+          1000,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('pull_refresh_indicator')), findsOneWidget);
+        expect(find.text('同步失败'), findsOneWidget);
+        expect(
+          tester
+              .widget<Transform>(find.byKey(const Key('pull_refresh_content')))
+              .transform
+              .storage[13],
+          greaterThan(0),
+        );
+
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('pull_refresh_indicator')), findsNothing);
+        expect(
+          tester
+              .widget<Transform>(find.byKey(const Key('pull_refresh_content')))
+              .transform
+              .storage[13],
+          closeTo(0, 0.01),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

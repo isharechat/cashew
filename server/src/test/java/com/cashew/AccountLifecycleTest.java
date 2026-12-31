@@ -506,6 +506,19 @@ class AccountLifecycleTest extends AbstractIntegrationTest {
         assertThat(editArchivedBalance.statusCode()).isEqualTo(409);
         assertThat(validateResponse(editArchivedBalance, "ErrorResponse").get("error_code").asText())
                 .isEqualTo("ACCOUNT_ARCHIVED");
+
+        // Restoring the archived account clears archived_at and allows balance edits again
+        HttpResponse<String> unarchiveRes = postJson("/api/v1/accounts/" + accountId + "/unarchive", bodyMap(
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "base_seq", "2"
+        ), alice.accessToken());
+        assertThat(unarchiveRes.statusCode()).isEqualTo(200);
+        JsonNode unarchived = validateResponse(unarchiveRes, "AccountDto");
+        assertThat(unarchived.get("archived_at").isNull()).isTrue();
+        assertThat(unarchived.get("last_seq").asText()).isEqualTo("3");
+        assertThat(unarchived.get("account_balance_version").asText()).isEqualTo("1");
     }
 
     @Test

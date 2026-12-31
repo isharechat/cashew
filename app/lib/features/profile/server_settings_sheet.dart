@@ -10,24 +10,22 @@ import 'app_update_sheet.dart';
 ///
 /// Per docs/design.md §2, §3.2 & §15:
 /// Once logged in, server URL is strictly READ-ONLY (no hot-switching server
-/// address; ClearIcon & Save button are omitted), with sync status badge,
-/// live `/api/v1/meta` `测试连接`, and explicit logout guidance for switching servers.
+/// address; ClearIcon & Save button are omitted). This sheet focuses on
+/// connectivity status only: a connection badge, live `/api/v1/meta` connection
+/// test, and explicit logout guidance for switching servers. Sync state lives in
+/// the `同步待处理` entry instead.
 class ServerSettingsSheet extends StatefulWidget {
   const ServerSettingsSheet({
     super.key,
     required this.serverUrl,
-    required this.syncStatusLabel,
-    required this.syncStatusTone,
     required this.onTestConnection,
-    this.initialCompatibilityResult,
+    this.initialConnectionResult,
     this.onCheckForUpdate,
   });
 
   final String serverUrl;
-  final String syncStatusLabel;
-  final ServerSyncStatusTone syncStatusTone;
   final Future<ServerConnectionResult> Function() onTestConnection;
-  final ServerConnectionResult? initialCompatibilityResult;
+  final ServerConnectionResult? initialConnectionResult;
   final VoidCallback? onCheckForUpdate;
 
   static Future<void> showForController(
@@ -35,13 +33,6 @@ class ServerSettingsSheet extends StatefulWidget {
     CashewAppController controller,
   ) {
     final session = controller.activeSession;
-    final status = controller.syncStatusSummary;
-    final result = controller.lastSyncResult;
-    final tone = switch (status.tone) {
-      'error' => ServerSyncStatusTone.error,
-      'pending' => ServerSyncStatusTone.pending,
-      _ => ServerSyncStatusTone.synced,
-    };
 
     return showModalBottomSheet<void>(
       context: context,
@@ -50,16 +41,8 @@ class ServerSettingsSheet extends StatefulWidget {
       barrierColor: context.cashewColors.scrim,
       builder: (sheetContext) => ServerSettingsSheet(
         serverUrl: session?.serverUrl ?? '',
-        syncStatusLabel: status.label,
-        syncStatusTone: tone,
         onTestConnection: controller.testActiveServerConnection,
-        initialCompatibilityResult: result?.compatibilityIssue == null
-            ? null
-            : (
-                ok: false,
-                message: result!.errorMessage!,
-                issue: result.compatibilityIssue,
-              ),
+        initialConnectionResult: controller.activeServerConnectionStatus,
         onCheckForUpdate: () => AppUpdateSheet.show(
           sheetContext,
           controller,
@@ -73,8 +56,6 @@ class ServerSettingsSheet extends StatefulWidget {
   State<ServerSettingsSheet> createState() => _ServerSettingsSheetState();
 }
 
-enum ServerSyncStatusTone { synced, pending, error }
-
 class _ServerSettingsSheetState extends State<ServerSettingsSheet> {
   bool _isTesting = false;
   ServerConnectionResult? _testResult;
@@ -82,7 +63,12 @@ class _ServerSettingsSheetState extends State<ServerSettingsSheet> {
   @override
   void initState() {
     super.initState();
-    _testResult = widget.initialCompatibilityResult;
+    _testResult = widget.initialConnectionResult;
+    if (_testResult == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _handleTestConnection();
+      });
+    }
   }
 
   Future<void> _handleTestConnection() async {
@@ -105,11 +91,27 @@ class _ServerSettingsSheetState extends State<ServerSettingsSheet> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
-    final (badgeBg, badgeFg) = switch (widget.syncStatusTone) {
-      ServerSyncStatusTone.synced => (colors.incomeSoftBg, colors.income),
-      ServerSyncStatusTone.pending => (colors.pendingSoftBg, colors.pending),
-      ServerSyncStatusTone.error => (colors.expenseSoftBg, colors.expense),
-    };
+    final bool? connected = _isTesting ? null : _testResult?.ok;
+    final String connectionLabel;
+    final Color badgeBg;
+    final Color badgeFg;
+    if (_isTesting) {
+      connectionLabel = '检测中';
+      badgeBg = colors.brandSoftBg;
+      badgeFg = colors.brandText;
+    } else if (connected == null) {
+      connectionLabel = '未检测';
+      badgeBg = colors.surfaceSubtle;
+      badgeFg = colors.ink3;
+    } else if (connected) {
+      connectionLabel = '连接正常';
+      badgeBg = colors.incomeSoftBg;
+      badgeFg = colors.income;
+    } else {
+      connectionLabel = '连接异常';
+      badgeBg = colors.expenseSoftBg;
+      badgeFg = colors.expense;
+    }
 
     return Container(
       key: const Key('server_settings_sheet'),
@@ -191,7 +193,7 @@ class _ServerSettingsSheetState extends State<ServerSettingsSheet> {
                             borderRadius: BorderRadius.circular(8),
                           ),
                           child: Text(
-                            widget.syncStatusLabel,
+                            connectionLabel,
                             style: CashewTypography.cjk(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,

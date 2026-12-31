@@ -292,6 +292,7 @@ class TestOpenApiContract(unittest.TestCase):
             ("post", "/api/v1/accounts"),
             ("patch", "/api/v1/accounts/{account_id}"),
             ("post", "/api/v1/accounts/{account_id}/archive"),
+            ("post", "/api/v1/accounts/{account_id}/unarchive"),
             ("delete", "/api/v1/accounts/{account_id}"),
             ("post", "/api/v1/accounts/{account_id}/credit-card-split"),
             ("get", "/api/v1/accounts/{account_id}/adjustments"),

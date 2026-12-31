@@ -1004,6 +1004,7 @@ String _opLabel(String operation) => switch (operation) {
   'create' => '新建',
   'update' => '修改',
   'archive' => '归档',
+  'unarchive' => '恢复',
   'delete' => '删除',
   _ => operation,
 };

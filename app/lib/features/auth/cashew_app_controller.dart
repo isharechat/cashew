@@ -213,6 +213,13 @@ class CashewAppController extends ChangeNotifier {
   String? _lastSyncError;
   String? get lastSyncError => _lastSyncError;
 
+  ServerConnectionResult? _activeServerConnectionStatus;
+  ServerConnectionResult? get activeServerConnectionStatus =>
+      _activeServerConnectionStatus;
+
+  bool _isTestingActiveServerConnection = false;
+  bool get isTestingActiveServerConnection => _isTestingActiveServerConnection;
+
   int _pendingOutboxCount = 0;
   int get pendingOutboxCount => _pendingOutboxCount;
 
@@ -1146,6 +1153,8 @@ class CashewAppController extends ChangeNotifier {
     await _reloadLocalLedgerState();
     _lastSyncResult = null;
     _lastSyncError = null;
+    _activeServerConnectionStatus = null;
+    _isTestingActiveServerConnection = false;
   }
 
   Future<LocalAccount> createAccountOffline({
@@ -1258,6 +1267,25 @@ class CashewAppController extends ChangeNotifier {
     await _reloadLocalAccounts();
     notifyListeners();
     return archived;
+  }
+
+  Future<LocalAccount> restoreAccountOffline(String accountId) async {
+    final session = _activeSession;
+    if (session == null) {
+      throw const AccountStorageException(
+        errorCode: 'AUTH_FORBIDDEN',
+        message: '未登录无法恢复账户',
+      );
+    }
+    final restored = await accountRepository.restoreAccountOffline(
+      instanceId: session.instanceId,
+      userId: session.userId,
+      accountId: accountId,
+      mutationId: _uuid.v4(),
+    );
+    await _reloadLocalAccounts();
+    notifyListeners();
+    return restored;
   }
 
   Future<LocalAccount> deleteAccountOffline(
@@ -2295,6 +2323,8 @@ class CashewAppController extends ChangeNotifier {
       await _clearSession();
       _lastSyncResult = null;
       _lastSyncError = null;
+      _activeServerConnectionStatus = null;
+      _isTestingActiveServerConnection = false;
     } finally {
       _loggingOut = false;
       notifyListeners();
@@ -2315,6 +2345,8 @@ class CashewAppController extends ChangeNotifier {
     }
     await sessionRepository.clearSession(session.instanceId, session.userId);
     _activeSession = null;
+    _activeServerConnectionStatus = null;
+    _isTestingActiveServerConnection = false;
     _savingPlans = const [];
     _recurringTasks = const [];
     _syncCursors = const [];
@@ -2354,21 +2386,29 @@ class CashewAppController extends ChangeNotifier {
     if (session == null) {
       return (ok: false, message: '未登录', issue: null);
     }
+    _isTestingActiveServerConnection = true;
+    _activeServerConnectionStatus = null;
+    notifyListeners();
+    ServerConnectionResult result;
     try {
       final meta = await apiClient.testConnection(
         session.serverUrl,
         expectedInstanceId: session.instanceId,
       );
-      return (
+      result = (
         ok: true,
         message: '连接正常（协议 v${meta.protocolVersion} · ${meta.health}）',
         issue: null,
       );
     } on CashewApiException catch (e) {
-      return (ok: false, message: e.message, issue: e.compatibilityIssue);
+      result = (ok: false, message: e.message, issue: e.compatibilityIssue);
     } catch (e) {
-      return (ok: false, message: '连接测试失败：$e', issue: null);
+      result = (ok: false, message: '连接测试失败：$e', issue: null);
     }
+    _activeServerConnectionStatus = result;
+    _isTestingActiveServerConnection = false;
+    notifyListeners();
+    return result;
   }
 
   Future<ChangePasswordResponse> changePassword({

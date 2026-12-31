@@ -461,6 +461,82 @@ public class AccountService {
         );
     }
 
+    public AccountDtos.AccountDto unarchiveAccount(
+            AuthenticatedUser actor,
+            UUID accountId,
+            AccountDtos.ArchiveEntityRequest req
+    ) {
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
+        long expectedBaseSeq = parseUint64(req.baseSeq(), "base_seq");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-account-unarchive", accountId, req));
+        UUID userId = actor.user().id();
+
+        return lockOrderer.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(accountId), List.of(userId), List.of()),
+                locked -> {
+                    validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+                    Optional<AccountDtos.AccountDto> replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, AccountDtos.AccountDto.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
+
+                    AccountRecord existing = locked.account(accountId);
+                    if (existing == null || !existing.userId().equals(userId)) {
+                        throw new ApiException(
+                                HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+                    }
+                    if (existing.deletedAt() != null) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
+                                "Account has already been soft-deleted");
+                    }
+                    if (existing.lastSeq() != expectedBaseSeq) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                                "Account was modified concurrently (base_seq mismatch)");
+                    }
+
+                    Instant now = clock.instant();
+                    long newSeq = locked.incrementUserSeq(userId, now);
+
+                    AccountRecord restored = new AccountRecord(
+                            existing.id(),
+                            existing.userId(),
+                            existing.accountGroup(),
+                            existing.subType(),
+                            existing.iconKey(),
+                            existing.name(),
+                            existing.note(),
+                            existing.includeInNetWorth(),
+                            existing.openingBalanceCent(),
+                            existing.openingEffectiveDate(),
+                            existing.accountBalanceVersion(),
+                            existing.sort(),
+                            existing.creditLimitCent(),
+                            existing.statementDay(),
+                            existing.dueDayRuleType(),
+                            existing.dueDayRuleValue(),
+                            existing.statementDayInclusion(),
+                            existing.debtBaselineState(),
+                            existing.baselineStatementDate(),
+                            existing.openingBilledDebtCent(),
+                            null,
+                            existing.createdAt(),
+                            now,
+                            null,
+                            newSeq
+                    );
+                    accountRepository.update(restored);
+                    AccountDtos.AccountDto dto = toDto(restored);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedAccountReceipt(req.mutationId(), restored.id(), newSeq, restored.accountBalanceVersion()),
+                            dto
+                    );
+                    return dto;
+                }
+        );
+    }
+
     public AccountDtos.AccountDto deleteAccount(
             AuthenticatedUser actor,
             UUID accountId,

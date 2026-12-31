@@ -9,6 +9,7 @@ import '../../core/storage/storage.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import '../stats/statistics_screen.dart';
 import '../transactions/bill_home_tab.dart';
 import 'add_asset_flow.dart';
@@ -33,9 +34,10 @@ class AssetDetailScreen extends StatelessWidget {
             .firstOrNull;
         final colors = context.cashewColors;
         if (account == null) {
-          return const _AccountPage(
+          return _AccountPage(
+            controller: controller,
             title: '账户详情',
-            children: [Center(child: Text('账户不存在'))],
+            children: const [Center(child: Text('账户不存在'))],
           );
         }
         final int balance;
@@ -50,6 +52,7 @@ class AssetDetailScreen extends StatelessWidget {
           );
         } on AccountBalanceOverflow {
           return _AccountPage(
+            controller: controller,
             title: account.name,
             children: const [CashewGlassCard(child: Text('金额超出可汇总范围'))],
           );
@@ -155,6 +158,7 @@ class AssetDetailScreen extends StatelessWidget {
           ],
         );
         return _AccountPage(
+          controller: controller,
           title: account.name,
           sliver: SliverList.builder(
             itemCount: 1 + months.length,
@@ -462,6 +466,7 @@ class _AccountMonthScreen extends StatelessWidget {
               accountId,
             ).firstOrNull;
       return _AccountPage(
+        controller: controller,
         title: '${account?.name ?? '账户详情'} · ${yearMonth.replaceAll('-', '/')}',
         backKey: const Key('asset_month_back_btn'),
         sliver: BillDaySliver(
@@ -519,11 +524,13 @@ class _AccountMonthScreen extends StatelessWidget {
 
 class _AccountPage extends StatelessWidget {
   const _AccountPage({
+    required this.controller,
     required this.title,
     this.children = const [],
     this.sliver,
     this.backKey = const Key('asset_detail_back_btn'),
   });
+  final CashewAppController controller;
   final Widget? sliver;
   final Key backKey;
 
@@ -547,13 +554,17 @@ class _AccountPage extends StatelessWidget {
               ),
             ),
             Expanded(
-              child: CustomScrollView(
-                slivers: [
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    sliver: sliver ?? SliverList.list(children: children),
-                  ),
-                ],
+              child: CashewPullToRefresh(
+                controller: controller,
+                child: CustomScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: [
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      sliver: sliver ?? SliverList.list(children: children),
+                    ),
+                  ],
+                ),
               ),
             ),
           ],

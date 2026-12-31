@@ -656,6 +656,24 @@ public class SyncPushService {
 
                 yield acceptedReceipt(item, newSeq, Map.of(archived.id(), Uint64Strings.format(archived.accountBalanceVersion())));
             }
+            case "unarchive" -> {
+                AccountRecord existing = requireOwnedAccount(locked.account(item.entityId()), actor.user().id());
+                checkTombstoneAndBaseSeq(item, existing.deletedAt() != null, existing.lastSeq(),
+                        objectMapper.valueToTree(AccountService.toDto(existing)));
+                long newSeq = locked.incrementUserSeq(actor.user().id(), now);
+                AccountRecord restored = new AccountRecord(
+                        existing.id(), existing.userId(), existing.accountGroup(), existing.subType(),
+                        existing.iconKey(), existing.name(), existing.note(), existing.includeInNetWorth(),
+                        existing.openingBalanceCent(), existing.openingEffectiveDate(),
+                        existing.accountBalanceVersion(), existing.sort(), existing.creditLimitCent(),
+                        existing.statementDay(), existing.dueDayRuleType(), existing.dueDayRuleValue(),
+                        existing.statementDayInclusion(), existing.debtBaselineState(),
+                        existing.baselineStatementDate(), existing.openingBilledDebtCent(),
+                        null, existing.createdAt(), now, null, newSeq
+                );
+                accountRepository.update(restored);
+                yield acceptedReceipt(item, newSeq, Map.of(restored.id(), Uint64Strings.format(restored.accountBalanceVersion())));
+            }
             case "delete" -> {
                 AccountRecord existing = requireOwnedAccount(locked.account(item.entityId()), actor.user().id());
                 checkTombstoneAndBaseSeq(item, existing.deletedAt() != null, existing.lastSeq(),

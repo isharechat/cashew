@@ -7,6 +7,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
 import '../ledgers/ledger_bound_accounts_screen.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import '../transactions/record_picker_sheets.dart';
 
 part 'recurring_task_form.dart';
@@ -104,58 +105,62 @@ class _RecurringTasksScreenState extends State<RecurringTasksScreen> {
             );
           final enabled = tasks.where((t) => t.enabled).length;
           final ledgers = {for (final l in controller.ledgers) l.id: l.name};
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-            children: [
-              CashewGlassCard(
-                borderRadius: 20,
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    metric('启用中', enabled, colors.brandText),
-                    Container(width: 1, height: 36, color: colors.divider),
-                    metric('已暂停', tasks.length - enabled, colors.ink),
-                  ],
-                ),
-              ),
-              if (tasks.isEmpty) ...[
-                const SizedBox(height: 10),
+          return CashewPullToRefresh(
+            controller: controller,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+              children: [
                 CashewGlassCard(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 28,
-                    horizontal: 18,
+                  borderRadius: 20,
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      metric('启用中', enabled, colors.brandText),
+                      Container(width: 1, height: 36, color: colors.divider),
+                      metric('已暂停', tasks.length - enabled, colors.ink),
+                    ],
                   ),
-                  child: Center(
-                    child: Text(
-                      '还没有周期记账任务',
-                      style: CashewTypography.drawerTitle(color: colors.ink),
+                ),
+                if (tasks.isEmpty) ...[
+                  const SizedBox(height: 10),
+                  CashewGlassCard(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 28,
+                      horizontal: 18,
+                    ),
+                    child: Center(
+                      child: Text(
+                        '还没有周期记账任务',
+                        style: CashewTypography.drawerTitle(color: colors.ink),
+                      ),
                     ),
                   ),
-                ),
-              ],
-              for (final task in tasks) ...[
-                const SizedBox(height: 10),
-                _TaskCard(
-                  key: Key('recurring_task_${task.id}'),
-                  task: task,
-                  account:
-                      controller.displayAccountName(
-                        task.txnTemplate.accountId,
-                        ledgerId: task.ledgerId,
-                      ) ??
-                      '账户不可用',
-                  destination: controller.displayAccountName(
-                    task.txnTemplate.toAccountId,
-                    ledgerId: task.ledgerId,
+                ],
+                for (final task in tasks) ...[
+                  const SizedBox(height: 10),
+                  _TaskCard(
+                    key: Key('recurring_task_${task.id}'),
+                    task: task,
+                    account:
+                        controller.displayAccountName(
+                          task.txnTemplate.accountId,
+                          ledgerId: task.ledgerId,
+                        ) ??
+                        '账户不可用',
+                    destination: controller.displayAccountName(
+                      task.txnTemplate.toAccountId,
+                      ledgerId: task.ledgerId,
+                    ),
+                    ledger: ledgers[task.ledgerId] ?? task.detachedLedgerName,
+                    onEdit: () => _edit(context, task),
+                    onToggle: _togglingIds.contains(task.id)
+                        ? null
+                        : (value) => _toggleTask(task, value),
                   ),
-                  ledger: ledgers[task.ledgerId] ?? task.detachedLedgerName,
-                  onEdit: () => _edit(context, task),
-                  onToggle: _togglingIds.contains(task.id)
-                      ? null
-                      : (value) => _toggleTask(task, value),
-                ),
+                ],
               ],
-            ],
+            ),
           );
         },
       ),
