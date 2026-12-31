@@ -1,0 +1,90 @@
+import 'package:cashew_app/core/domain/account_catalog.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  group('AccountCatalog', () {
+    test(
+      'contains exact 2 groups and 11 preset sub_types matching OpenAPI & Figma Screen 20',
+      () {
+        expect(AccountCatalog.groups.map((g) => g.key).toList(), [
+          'fund',
+          'credit',
+        ]);
+
+        final fund = AccountCatalog.subTypesForGroup('fund');
+        final credit = AccountCatalog.subTypesForGroup('credit');
+
+        expect(fund.map((e) => e.key).toList(), [
+          'cash',
+          'wechat',
+          'alipay',
+          'bank_card',
+        ]);
+        expect(fund.map((e) => e.label).toList(), [
+          '现金',
+          '微信',
+          '支付宝',
+          '银行卡',
+        ]);
+        expect(credit.map((e) => e.key).toList(), [
+          'credit_card',
+          'huabei',
+          'jiebei',
+          'jd_baitiao',
+          'meituan_yuefu',
+          'douyin_yuefu',
+          'wechat_fenfu',
+        ]);
+        expect(credit.map((e) => e.label).toList(), [
+          '信用卡',
+          '花呗',
+          '借呗',
+          '京东白条',
+          '美团月付',
+          '抖音月付',
+          '微信分付',
+        ]);
+        expect(AccountCatalog.allSubTypes, hasLength(11));
+
+        expect(
+          AccountCatalog.findSubType('bank_card')?.requiresBankPicker,
+          isTrue,
+        );
+        expect(
+          AccountCatalog.findSubType('credit_card')?.requiresBankPicker,
+          isTrue,
+        );
+        expect(
+          AccountCatalog.findSubType('wechat')?.requiresBankPicker,
+          isFalse,
+        );
+        expect(AccountCatalog.findSubType('transit_card'), isNull);
+        expect(AccountCatalog.findSubType('yuebao'), isNull);
+        expect(AccountCatalog.findSubType('other_fund'), isNull);
+        expect(AccountCatalog.findSubType('other_credit'), isNull);
+      },
+    );
+
+    test('contains searchable bank icon catalog matching Figma Screen 21', () {
+      expect(AccountCatalog.bankIcons.length, greaterThanOrEqualTo(10));
+      expect(
+        AccountCatalog.bankIcons.map((b) => b.label),
+        containsAll([
+          '中国银行',
+          '招商银行',
+          '工商银行',
+          '农业银行',
+          '建设银行',
+          '交通银行',
+          '浦发银行',
+          '广发银行',
+          '邮政储蓄银行',
+          '农村信用社',
+        ]),
+      );
+
+      final matches = AccountCatalog.searchBanks('招商');
+      expect(matches.map((b) => b.iconKey), contains('bank_cmb'));
+    });
+  });
+}

@@ -1,0 +1,5 @@
+amount,biz_date,biz_time,type,account_name,to_account_name,linked_ledger_name,linked_ledger_id,category_path,refund_original_key,saving_plan_name,note,source,import_source_id
+50.00,2026-02-10,11:00,支出,已归档旧卡,,,,已归档分类,,,引用已归档账户与分类的历史记录,manual,33333333-3333-4333-8333-333333333301
+66.00,2026-02-12,19:30,支出,招行储蓄卡,,,,餐饮/堂食,,,库内已软删记录（同effective_key且全字段一致应跳过）,manual,33333333-3333-4333-8333-333333333302
+18.80,2026-02-15,09:45,支出,支付宝,,,,a\/b,,,"一级分类名含斜杠 a/b，附逗号,与""引号""",manual,33333333-3333-4333-8333-333333333303
+28.80,2026-02-16,10:05,支出,支付宝,,,,a\\/b,,,一级分类名 a\ 下属二级分类 b（零碰撞）,manual,33333333-3333-4333-8333-333333333304

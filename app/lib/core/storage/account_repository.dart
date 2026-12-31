@@ -1,0 +1,686 @@
+import 'package:drift/drift.dart';
+
+import '../contracts/contracts.dart';
+import '../domain/account_balance_engine.dart';
+import '../domain/account_catalog.dart';
+import 'cashew_database.dart';
+import 'outbox_dependency_engine.dart';
+
+class AccountStorageException implements Exception {
+  const AccountStorageException({
+    required this.errorCode,
+    required this.message,
+  });
+
+  final String errorCode;
+  final String message;
+
+  @override
+  String toString() => 'AccountStorageException($errorCode): $message';
+}
+
+/// Local SQLite repository for personal-domain accounts with atomic Outbox enqueueing.
+class AccountRepository {
+  AccountRepository(this._db) : _outbox = OutboxDependencyEngine(_db);
+
+  static const int maxSingleAmountCent = 99999999999;
+
+  final CashewDatabase _db;
+  final OutboxDependencyEngine _outbox;
+
+  Future<List<LocalAccount>> listAccounts(
+    String instanceId,
+    String userId, {
+    bool includeDeleted = false,
+  }) {
+    final query = _db.select(_db.localAccounts)
+      ..where(
+        (t) =>
+            t.instanceId.equals(instanceId) &
+            t.userId.equals(userId) &
+            (includeDeleted ? const Constant(true) : t.deletedAt.isNull()),
+      )
+      ..orderBy([
+        (t) => OrderingTerm.asc(t.sort),
+        (t) => OrderingTerm.asc(t.createdAt),
+        (t) => OrderingTerm.asc(t.id),
+      ]);
+    return query.get();
+  }
+
+  Future<LocalAccount?> findAccount(
+    String instanceId,
+    String userId,
+    String accountId,
+  ) {
+    return (_db.select(_db.localAccounts)..where(
+          (t) =>
+              t.instanceId.equals(instanceId) &
+              t.userId.equals(userId) &
+              t.id.equals(accountId),
+        ))
+        .getSingleOrNull();
+  }
+
+  Future<List<OutboxMutation>> listPendingAccountOutbox(
+    String instanceId,
+    String userId,
+  ) {
+    return (_db.select(_db.outboxMutations)
+          ..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.scope.equals('user') &
+                t.entityType.equals('account') &
+                t.status.equals('pending'),
+          )
+          ..orderBy([(t) => OrderingTerm.asc(t.createdAt)]))
+        .get();
+  }
+
+  /// Creates an account locally and atomically enqueues a personal-domain Outbox mutation.
+  Future<LocalAccount> createAccountOffline({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required String mutationId,
+    required String accountGroup,
+    required String subType,
+    required String iconKey,
+    required String name,
+    String? note,
+    required bool includeInNetWorth,
+    required int openingBalanceCent,
+    required String clientCreatedBizDate,
+    int sort = 0,
+    int? creditLimitCent,
+    int? statementDay,
+    CreditCardDueDayRule? dueDayRule,
+    String? statementDayInclusion,
+    String? nowIso,
+    bool coalescePending = false,
+  }) async {
+    final trimmedName = _normalizeRequired(name, '账户名称', 64);
+    final trimmedIcon = _normalizeRequired(iconKey, '图标', 64);
+    final normalizedNote = _normalizeNote(note);
+    _validateAmount(openingBalanceCent);
+
+    final subSpec = AccountCatalog.findSubType(subType);
+    if (subSpec == null || subSpec.groupKey != accountGroup) {
+      throw const AccountStorageException(
+        errorCode: 'VALIDATION_FAILED',
+        message: '账户类型与分组不匹配',
+      );
+    }
+
+    final effectiveDate = openingBalanceCent == 0 ? null : clientCreatedBizDate;
+    final debtBaselineState = accountGroup == AccountCatalog.groupCredit
+        ? (openingBalanceCent < 0 ? 'pending_split' : 'confirmed')
+        : null;
+    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+
+    return _db.transaction(() async {
+      final duplicate = await _existsActiveName(
+        instanceId,
+        userId,
+        trimmedName,
+        excludeId: null,
+      );
+      if (duplicate) {
+        throw AccountStorageException(
+          errorCode: 'ACCOUNT_NAME_CONFLICT',
+          message: '已存在同名账户「$trimmedName」',
+        );
+      }
+
+      await _db
+          .into(_db.localAccounts)
+          .insert(
+            LocalAccountsCompanion.insert(
+              id: accountId,
+              instanceId: instanceId,
+              userId: userId,
+              accountGroup: accountGroup,
+              subType: subType,
+              iconKey: trimmedIcon,
+              name: trimmedName,
+              note: Value(normalizedNote),
+              includeInNetWorth: Value(includeInNetWorth),
+              openingBalanceCent: Value(openingBalanceCent),
+              openingEffectiveDate: Value(effectiveDate),
+              accountBalanceVersion: const Value('1'),
+              sort: Value(sort),
+              creditLimitCent: Value(creditLimitCent),
+              statementDay: Value(statementDay),
+              dueDayRuleType: Value(dueDayRule?.ruleType),
+              dueDayRuleValue: Value(dueDayRule?.value),
+              statementDayInclusion: Value(statementDayInclusion),
+              debtBaselineState: Value(debtBaselineState),
+              createdAt: timestamp,
+              updatedAt: timestamp,
+              lastSeq: const Value('0'),
+            ),
+          );
+
+      final payload = <String, Object?>{
+        'account_group': accountGroup,
+        'sub_type': subType,
+        'icon_key': trimmedIcon,
+        'name': trimmedName,
+        'note': normalizedNote,
+        'include_in_net_worth': includeInNetWorth,
+        'opening_balance_cent': openingBalanceCent,
+        'opening_effective_date': effectiveDate,
+        'sort': sort,
+        'credit_limit_cent': creditLimitCent,
+        'statement_day': statementDay,
+        'due_day_rule': dueDayRule?.toJson(),
+        'statement_day_inclusion': statementDayInclusion,
+      };
+
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account',
+        operation: 'create',
+        entityId: accountId,
+        dependsOn: const [],
+        payload: payload,
+        timestamp: timestamp,
+        allowCoalesce: false,
+      );
+
+      return (await findAccount(instanceId, userId, accountId))!;
+    });
+  }
+
+  /// Updates an account locally and atomically enqueues a dependency-chained Outbox mutation.
+  /// Only increments `accountBalanceVersion` when `openingBalanceCent` changes.
+  Future<LocalAccount> updateAccountOffline({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required String mutationId,
+    required String name,
+    required String iconKey,
+    String? note,
+    required bool includeInNetWorth,
+    required int openingBalanceCent,
+    String? openingEffectiveDate,
+    required int sort,
+    String? earliestExistingEffectiveDate,
+    String? clientBizDateFallback,
+    int? creditLimitCent,
+    int? statementDay,
+    CreditCardDueDayRule? dueDayRule,
+    String? statementDayInclusion,
+    String? nowIso,
+    bool coalescePending = false,
+  }) async {
+    final trimmedName = _normalizeRequired(name, '账户名称', 64);
+    final trimmedIcon = _normalizeRequired(iconKey, '图标', 64);
+    final normalizedNote = _normalizeNote(note);
+    _validateAmount(openingBalanceCent);
+    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+
+    return _db.transaction(() async {
+      final existing = await findAccount(instanceId, userId, accountId);
+      if (existing == null) {
+        throw const AccountStorageException(
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: '账户不存在',
+        );
+      }
+      if (existing.deletedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'TOMBSTONE_CONFLICT',
+          message: '账户已删除',
+        );
+      }
+
+      final openingChanged = existing.openingBalanceCent != openingBalanceCent;
+      String? nextEffectiveDate;
+      if (openingBalanceCent == 0) {
+        if (openingEffectiveDate != null && openingEffectiveDate.isNotEmpty) {
+          throw const AccountStorageException(
+            errorCode: 'OPENING_EFFECTIVE_DATE_VIOLATION',
+            message: '0 余额账户期初生效日必须为空',
+          );
+        }
+        nextEffectiveDate = null;
+      } else {
+        nextEffectiveDate =
+            (openingEffectiveDate != null && openingEffectiveDate.isNotEmpty)
+            ? openingEffectiveDate
+            : (existing.openingEffectiveDate ?? clientBizDateFallback);
+      }
+
+      final effectiveDateChanged =
+          existing.openingEffectiveDate != nextEffectiveDate;
+      if (existing.archivedAt != null &&
+          (openingChanged || effectiveDateChanged)) {
+        throw const AccountStorageException(
+          errorCode: 'ACCOUNT_ARCHIVED',
+          message: '已归档账户不可修改期初余额或期初生效日',
+        );
+      }
+
+      try {
+        AccountBalanceEngine.validateOpeningEffectiveDateChange(
+          proposedOpeningEffectiveDate: nextEffectiveDate,
+          earliestExistingEffectiveDate: earliestExistingEffectiveDate,
+        );
+      } on OpeningEffectiveDateViolationException catch (e) {
+        throw AccountStorageException(
+          errorCode: e.errorCode,
+          message: e.message,
+        );
+      }
+
+      if (existing.name != trimmedName) {
+        final dup = await _existsActiveName(
+          instanceId,
+          userId,
+          trimmedName,
+          excludeId: accountId,
+        );
+        if (dup) {
+          throw AccountStorageException(
+            errorCode: 'ACCOUNT_NAME_CONFLICT',
+            message: '已存在同名账户「$trimmedName」',
+          );
+        }
+      }
+
+      final resetSplit = existing.accountGroup == 'credit' && (openingChanged || effectiveDateChanged ||
+          existing.statementDay != statementDay || existing.statementDayInclusion != statementDayInclusion);
+      final nextBalanceVersion = openingChanged || effectiveDateChanged
+          ? (BigInt.parse(existing.accountBalanceVersion) + BigInt.one)
+                .toString()
+          : existing.accountBalanceVersion;
+
+      final dependsOn = await _latestPendingMutationIdsForEntity(
+        instanceId,
+        userId,
+        accountId,
+      );
+
+      await (_db.update(_db.localAccounts)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(accountId),
+          ))
+          .write(
+            LocalAccountsCompanion(
+              iconKey: Value(trimmedIcon),
+              name: Value(trimmedName),
+              note: Value(normalizedNote),
+              includeInNetWorth: Value(includeInNetWorth),
+              openingBalanceCent: Value(openingBalanceCent),
+              openingEffectiveDate: Value(nextEffectiveDate),
+              accountBalanceVersion: Value(nextBalanceVersion),
+              debtBaselineState: resetSplit ? Value(openingBalanceCent < 0 ? 'pending_split' : 'confirmed') : const Value.absent(),
+              baselineStatementDate: resetSplit ? const Value(null) : const Value.absent(),
+              openingBilledDebtCent: resetSplit ? const Value(null) : const Value.absent(),
+              sort: Value(sort),
+              creditLimitCent: Value(creditLimitCent),
+              statementDay: Value(statementDay),
+              dueDayRuleType: Value(dueDayRule?.ruleType),
+              dueDayRuleValue: Value(dueDayRule?.value),
+              statementDayInclusion: Value(statementDayInclusion),
+              updatedAt: Value(timestamp),
+            ),
+          );
+
+      final payload = <String, Object?>{
+        'base_seq': existing.lastSeq,
+        'name': trimmedName,
+        'icon_key': trimmedIcon,
+        'note': normalizedNote,
+        'include_in_net_worth': includeInNetWorth,
+        'opening_balance_cent': openingBalanceCent,
+        'opening_effective_date': nextEffectiveDate,
+        'sort': sort,
+        'credit_limit_cent': creditLimitCent,
+        'statement_day': statementDay,
+        'due_day_rule': dueDayRule?.toJson(),
+        'statement_day_inclusion': statementDayInclusion,
+      };
+
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account',
+        operation: 'update',
+        entityId: accountId,
+        baseSeq: existing.lastSeq,
+        dependsOn: dependsOn,
+        payload: payload,
+        timestamp: timestamp,
+        allowCoalesce: coalescePending,
+      );
+
+      return (await findAccount(instanceId, userId, accountId))!;
+    });
+  }
+
+  /// Archives an account locally and atomically enqueues a personal-domain Outbox mutation.
+  /// When [archiveBoundSavingPlans] is true, active saving plans bound to this account
+  /// are archived locally in the SAME Drift transaction and carried atomically in the
+  /// single server `account:archive` mutation (§10.3).
+  Future<LocalAccount> archiveAccountOffline({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required String mutationId,
+    bool archiveBoundSavingPlans = false,
+    String? nowIso,
+  }) async {
+    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    return _db.transaction(() async {
+      final existing = await findAccount(instanceId, userId, accountId);
+      if (existing == null) {
+        throw const AccountStorageException(
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: '账户不存在',
+        );
+      }
+      if (existing.deletedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'TOMBSTONE_CONFLICT',
+          message: '账户已删除',
+        );
+      }
+
+      final accountDeps = await _latestPendingMutationIdsForEntity(
+        instanceId,
+        userId,
+        accountId,
+      );
+      final txDeps = await _outbox
+          .findActiveTransactionMutationsReferencingAccount(
+            instanceId: instanceId,
+            userId: userId,
+            accountId: accountId,
+          );
+      final dependsOn = <String>{...accountDeps, ...txDeps}.toList();
+      final archivedAt = existing.archivedAt ?? timestamp;
+
+      await (_db.update(_db.localAccounts)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(accountId),
+          ))
+          .write(
+            LocalAccountsCompanion(
+              archivedAt: Value(archivedAt),
+              updatedAt: Value(timestamp),
+            ),
+          );
+
+      final boundPlanDeps = <String>[];
+      if (archiveBoundSavingPlans) {
+        final boundPlans =
+            await (_db.select(_db.localSavingPlans)..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      t.accountId.equals(accountId) &
+                      t.status.equals('active') &
+                      t.deletedAt.isNull(),
+                ))
+                .get();
+        if (boundPlans.isNotEmpty) {
+          boundPlanDeps.addAll(
+            await _outbox.findActiveMutationIdsForEntities(
+              instanceId: instanceId,
+              userId: userId,
+              entityIds: [for (final p in boundPlans) p.id],
+            ),
+          );
+          await (_db.update(_db.localSavingPlans)..where(
+                (t) =>
+                    t.instanceId.equals(instanceId) &
+                    t.userId.equals(userId) &
+                    t.accountId.equals(accountId) &
+                    t.status.equals('active') &
+                    t.deletedAt.isNull(),
+              ))
+              .write(
+                LocalSavingPlansCompanion(
+                  status: const Value('archived'),
+                  updatedAt: Value(timestamp),
+                ),
+              );
+        }
+      }
+
+      final allDependsOn = <String>{...dependsOn, ...boundPlanDeps}.toList();
+
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account',
+        operation: 'archive',
+        entityId: accountId,
+        baseSeq: existing.lastSeq,
+        dependsOn: allDependsOn,
+        payload: {
+          'base_seq': existing.lastSeq,
+          if (archiveBoundSavingPlans) 'archive_bound_saving_plans': true,
+        },
+        timestamp: timestamp,
+        allowCoalesce: false,
+      );
+
+      return (await findAccount(instanceId, userId, accountId))!;
+    });
+  }
+
+  /// Soft-deletes an unreferenced account locally and atomically enqueues an Outbox mutation.
+  /// Rejects with `ENTITY_REFERENCED_ARCHIVE_ONLY` when [hasReferences] is true.
+  Future<LocalAccount> deleteAccountOffline({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required String mutationId,
+    required bool hasReferences,
+    String? nowIso,
+  }) async {
+    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    return _db.transaction(() async {
+      final existing = await findAccount(instanceId, userId, accountId);
+      if (existing == null) {
+        throw const AccountStorageException(
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: '账户不存在',
+        );
+      }
+      if (existing.deletedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'TOMBSTONE_CONFLICT',
+          message: '账户已删除',
+        );
+      }
+      final hasLocalTxRef =
+          await (_db.select(_db.localTransactions)
+                ..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      (t.accountId.equals(accountId) |
+                          t.toAccountId.equals(accountId)),
+                )
+                ..limit(1))
+              .getSingleOrNull();
+      if (hasReferences || hasLocalTxRef != null) {
+        throw const AccountStorageException(
+          errorCode: 'ENTITY_REFERENCED_ARCHIVE_ONLY',
+          message: '该账户已被流水、对账调整、存钱计划或周期任务引用，仅可归档',
+        );
+      }
+
+      final dependsOn = await _latestPendingMutationIdsForEntity(
+        instanceId,
+        userId,
+        accountId,
+      );
+
+      await (_db.update(_db.localAccounts)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(accountId),
+          ))
+          .write(
+            LocalAccountsCompanion(
+              deletedAt: Value(timestamp),
+              updatedAt: Value(timestamp),
+            ),
+          );
+
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account',
+        operation: 'delete',
+        entityId: accountId,
+        baseSeq: existing.lastSeq,
+        dependsOn: dependsOn,
+        payload: {'base_seq': existing.lastSeq},
+        timestamp: timestamp,
+        allowCoalesce: false,
+      );
+
+      return (await findAccount(instanceId, userId, accountId))!;
+    });
+  }
+
+  /// Upserts server-synced accounts WITHOUT enqueuing any outbox mutation.
+  Future<void> upsertSyncedAccounts({
+    required String instanceId,
+    required String userId,
+    required List<AccountDto> accounts,
+  }) async {
+    await _db.transaction(() async {
+      for (final dto in accounts) {
+        await _db
+            .into(_db.localAccounts)
+            .insertOnConflictUpdate(
+              LocalAccountsCompanion.insert(
+                id: dto.id,
+                instanceId: instanceId,
+                userId: userId,
+                accountGroup: dto.accountGroup,
+                subType: dto.subType,
+                iconKey: dto.iconKey,
+                name: dto.name,
+                note: Value(dto.note),
+                includeInNetWorth: Value(dto.includeInNetWorth),
+                openingBalanceCent: Value(dto.openingBalanceCent),
+                openingEffectiveDate: Value(dto.openingEffectiveDate),
+                accountBalanceVersion: Value(dto.accountBalanceVersion),
+                sort: Value(dto.sort),
+                creditLimitCent: Value(dto.creditLimitCent),
+                statementDay: Value(dto.statementDay),
+                dueDayRuleType: Value(dto.dueDayRule?.ruleType),
+                dueDayRuleValue: Value(dto.dueDayRule?.value),
+                statementDayInclusion: Value(dto.statementDayInclusion),
+                debtBaselineState: Value(dto.debtBaselineState),
+                baselineStatementDate: Value(dto.baselineStatementDate),
+                openingBilledDebtCent: Value(dto.openingBilledDebtCent),
+                archivedAt: Value(dto.archivedAt),
+                createdAt: dto.createdAt,
+                updatedAt: dto.updatedAt,
+                deletedAt: Value(dto.deletedAt),
+                lastSeq: Value(dto.lastSeq),
+              ),
+            );
+      }
+    });
+  }
+
+  Future<bool> _existsActiveName(
+    String instanceId,
+    String userId,
+    String trimmedName, {
+    required String? excludeId,
+  }) async {
+    final rows =
+        await (_db.select(_db.localAccounts)..where(
+              (t) =>
+                  t.instanceId.equals(instanceId) &
+                  t.userId.equals(userId) &
+                  t.name.equals(trimmedName) &
+                  t.deletedAt.isNull(),
+            ))
+            .get();
+    if (excludeId == null) return rows.isNotEmpty;
+    return rows.any((r) => r.id != excludeId);
+  }
+
+  Future<List<String>> _latestPendingMutationIdsForEntity(
+    String instanceId,
+    String userId,
+    String entityId,
+  ) async {
+    final pending =
+        await (_db.select(_db.outboxMutations)
+              ..where(
+                (t) =>
+                    t.instanceId.equals(instanceId) &
+                    t.userId.equals(userId) &
+                    t.entityType.equals('account') &
+                    t.entityId.equals(entityId) &
+                    t.status.equals('pending'),
+              )
+              ..orderBy([(t) => OrderingTerm.desc(t.createdAt)])
+              ..limit(1))
+            .get();
+    return pending.map((m) => m.mutationId).toList(growable: false);
+  }
+
+  static String _normalizeRequired(String raw, String label, int maxLen) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.length > maxLen) {
+      throw AccountStorageException(
+        errorCode: 'VALIDATION_FAILED',
+        message: '$label长度需在 1-$maxLen 个字符之间',
+      );
+    }
+    return trimmed;
+  }
+
+  static String? _normalizeNote(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.length > 200) {
+      throw const AccountStorageException(
+        errorCode: 'VALIDATION_FAILED',
+        message: '备注最多 200 字',
+      );
+    }
+    return trimmed;
+  }
+
+  static void _validateAmount(int amountCent) {
+    if (amountCent < -maxSingleAmountCent || amountCent > maxSingleAmountCent) {
+      throw const AccountStorageException(
+        errorCode: 'AMOUNT_OUT_OF_RANGE',
+        message: '金额超出允许范围（±¥999,999,999.99）',
+      );
+    }
+  }
+}

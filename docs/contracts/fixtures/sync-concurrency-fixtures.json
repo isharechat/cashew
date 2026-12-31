@@ -1,0 +1,221 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Independent dual-domain sync, entity-dependency Outbox, consistent sync_round_id migration, conflict staging, and concurrency fixtures derived from docs/design.md §6, §7.4, §8.2, §17-4, §17-5.",
+  "scenarios": {
+    "offline_create_account_spend_archive": {
+      "design_ref": "docs/design.md §6.3, §17-4",
+      "description": "Offline user creates account A (user scope), records expense using A in ledger L (ledger scope), then archives A (user scope). Entity-dependency scheduling (depends_on) executes 1->2->3 cleanly; naive user-scope-first ordering would execute 1->3->2 and falsely reject item 2 with ACCOUNT_ARCHIVED.",
+      "outbox_items": [
+        {
+          "outbox_id": "1_create_account_a",
+          "mutation_id": "10000000-0000-4000-8000-000000000001",
+          "scope": "user",
+          "entity_type": "account",
+          "operation": "create",
+          "entity_id": "aaaaaaaa-0000-4000-8000-000000000001",
+          "depends_on": []
+        },
+        {
+          "outbox_id": "2_spend_on_account_a",
+          "mutation_id": "10000000-0000-4000-8000-000000000002",
+          "scope": "ledger",
+          "entity_type": "transaction",
+          "operation": "create",
+          "entity_id": "bbbbbbbb-0000-4000-8000-000000000002",
+          "ledger_id": "cccccccc-0000-4000-8000-000000000001",
+          "depends_on": ["1_create_account_a"]
+        },
+        {
+          "outbox_id": "3_archive_account_a",
+          "mutation_id": "10000000-0000-4000-8000-000000000003",
+          "scope": "user",
+          "entity_type": "account",
+          "operation": "update",
+          "entity_id": "aaaaaaaa-0000-4000-8000-000000000001",
+          "depends_on": ["1_create_account_a", "2_spend_on_account_a"]
+        }
+      ],
+      "expected_dependency_push_order": [
+        "1_create_account_a",
+        "2_spend_on_account_a",
+        "3_archive_account_a"
+      ],
+      "naive_user_first_broken_order": [
+        "1_create_account_a",
+        "3_archive_account_a",
+        "2_spend_on_account_a"
+      ],
+      "naive_user_first_failure_error_code": "ACCOUNT_ARCHIVED",
+      "expected_final_statuses": {
+        "1_create_account_a": "accepted",
+        "2_spend_on_account_a": "accepted",
+        "3_archive_account_a": "accepted"
+      }
+    },
+    "migration_four_read_timings_no_fk_gap": {
+      "design_ref": "docs/design.md §6.2, §7.4, §17-4",
+      "description": "Account X starts with 100.00 (10000 cents) expense in ledger A. Ledger A migrates to ledger B (tombstone in A, new UUID in B, zero FK gap because categories & account X already exist on Device 2). Naive unsynchronized cross-ledger reads produce 4 timings (two of which corrupt balance to 200.00 or 0.00). Single consistent sync_round_id + single drift SQLite transaction guarantees ONLY consistent 100.00.",
+      "initial_account_x_opening_cent": 50000,
+      "migrated_expense_cent": 10000,
+      "four_read_timings": [
+        {
+          "timing": "A_old_B_old",
+          "ledger_a_has_expense": true,
+          "ledger_b_has_expense": false,
+          "observed_account_spend_cent": 10000,
+          "observed_account_x_balance_cent": 40000,
+          "consistent": true
+        },
+        {
+          "timing": "A_old_B_new",
+          "ledger_a_has_expense": true,
+          "ledger_b_has_expense": true,
+          "observed_account_spend_cent": 20000,
+          "observed_account_x_balance_cent": 30000,
+          "consistent": false,
+          "failure_mode": "double_count_200_yuan"
+        },
+        {
+          "timing": "A_new_B_old",
+          "ledger_a_has_expense": false,
+          "ledger_b_has_expense": false,
+          "observed_account_spend_cent": 0,
+          "observed_account_x_balance_cent": 50000,
+          "consistent": false,
+          "failure_mode": "zero_count_0_yuan"
+        },
+        {
+          "timing": "A_new_B_new",
+          "ledger_a_has_expense": false,
+          "ledger_b_has_expense": true,
+          "observed_account_spend_cent": 10000,
+          "observed_account_x_balance_cent": 40000,
+          "consistent": true
+        }
+      ],
+      "sync_round_allowed_observed_spend_cents": [10000],
+      "sync_round_allowed_observed_balances_cent": [40000],
+      "mid_sync_crash_recovery_invariant": "Restarting real file-backed SQLite after kill during staging or commit leaves balance strictly equal to 40000 (never 30000 or 50000)."
+    },
+    "conflict_references_unsynced_account_b": {
+      "design_ref": "docs/design.md §6.4, §17-4",
+      "description": "Device 1 creates account B and updates expense X to reference account B (ledger_seq=12). Device 2 offline edits X's note at base_seq=11 before pulling account B. Push returns BASE_SEQ_CONFLICT with server_record referencing unknown account B. Device 2 must stage server_record and apply it atomically with the subsequent sync_round_id consistent snapshot so SQLite FK is never broken.",
+      "device2_initial_local_account_ids": [
+        "aaaaaaaa-0000-4000-8000-000000000010"
+      ],
+      "device2_offline_mutation": {
+        "mutation_id": "20000000-0000-4000-8000-000000000001",
+        "scope": "ledger",
+        "entity_type": "transaction",
+        "operation": "update",
+        "entity_id": "dddddddd-0000-4000-8000-000000000001",
+        "base_seq": "11",
+        "payload": {
+          "account_id": "aaaaaaaa-0000-4000-8000-000000000010",
+          "note": "设备乙离线修改备注"
+        }
+      },
+      "push_conflict_receipt": {
+        "mutation_id": "20000000-0000-4000-8000-000000000001",
+        "entity_type": "transaction",
+        "entity_id": "dddddddd-0000-4000-8000-000000000001",
+        "status": "conflict",
+        "error_code": "BASE_SEQ_CONFLICT",
+        "retryable": false,
+        "server_deleted": false,
+        "server_record": {
+          "id": "dddddddd-0000-4000-8000-000000000001",
+          "account_id": "aaaaaaaa-0000-4000-8000-000000000099",
+          "last_seq": "12",
+          "note": "设备甲改到新建账户 B"
+        }
+      },
+      "expected": {
+        "write_server_record_immediately_before_round": false,
+        "stage_server_record_until_sync_round_commit": true,
+        "isolate_conflict_draft_out_of_outbox": true,
+        "unrelated_outbox_items_continue_pushing": true,
+        "sqlite_foreign_key_violations": 0,
+        "post_round_local_account_ids": [
+          "aaaaaaaa-0000-4000-8000-000000000010",
+          "aaaaaaaa-0000-4000-8000-000000000099"
+        ]
+      }
+    },
+    "concurrent_refund_overlimit": {
+      "design_ref": "docs/design.md §5.4, §6.1, §6.4, §17-4",
+      "description": "Two devices concurrently push 60.00 (6000 cent) refunds against the same 100.00 (10000 cent) expense. Unified lock order + lock re-check guarantees at most ONE succeeds and the losing device rolls back its optimistic local create into pending conflicts.",
+      "original_expense_id": "eeeeeeee-0000-4000-8000-000000000001",
+      "original_expense_amount_cent": 10000,
+      "concurrent_requests": [
+        {
+          "device": "device_1",
+          "mutation_id": "30000000-0000-4000-8000-000000000001",
+          "refund_id": "ffffffff-0000-4000-8000-000000000001",
+          "amount_cent": 6000
+        },
+        {
+          "device": "device_2",
+          "mutation_id": "30000000-0000-4000-8000-000000000002",
+          "refund_id": "ffffffff-0000-4000-8000-000000000002",
+          "amount_cent": 6000
+        }
+      ],
+      "expected": {
+        "max_accepted_count": 1,
+        "winner_cumulative_refunded_cent": 6000,
+        "loser_status": "rejected",
+        "loser_error_code": "REFUND_AMOUNT_EXCEEDS_ORIGINAL",
+        "loser_retryable": false,
+        "loser_rolls_back_local_optimistic_create": true,
+        "loser_moves_draft_to_pending_conflicts": true
+      }
+    },
+    "keep_local_new_mutation_id_and_tombstone_collision": {
+      "design_ref": "docs/design.md §6.4, §17-4",
+      "original_mutation_id": "40000000-0000-4000-8000-000000000001",
+      "original_base_seq": "10",
+      "server_latest_seq": "14",
+      "keep_local_retry_mutation_id": "40000000-0000-4000-8000-000000000002",
+      "keep_local_retry_base_seq": "14",
+      "reusing_old_mutation_id_error_code": "IDEMPOTENCY_PAYLOAD_MISMATCH",
+      "tombstone_error_code": "TOMBSTONE_CONFLICT",
+      "tombstone_allow_keep_local_overwrite": false,
+      "tombstone_allowed_resolutions": ["discard", "save_as_new_record"]
+    },
+    "clear_ledger_command_replay_and_stale_content_epoch": {
+      "design_ref": "docs/design.md §6.3, §6.5, §7.4, §17-5",
+      "clear_command_id": "50000000-0000-4000-8000-000000000001",
+      "pre_clear_content_epoch": "1",
+      "post_clear_content_epoch": "2",
+      "post_clear_new_txn_id": "51111111-0000-4000-8000-000000000001",
+      "replay_response": {
+        "command_id": "50000000-0000-4000-8000-000000000001",
+        "idempotent_replay": true,
+        "new_content_epoch": "2"
+      },
+      "expected": {
+        "post_clear_new_txn_preserved": true,
+        "stale_offline_draft_error_code": "CONTENT_EPOCH_MISMATCH",
+        "stale_recurring_task_error_code": "CONTENT_EPOCH_MISMATCH",
+        "stale_linked_transfer_error_code": "CONTENT_EPOCH_MISMATCH"
+      }
+    },
+    "stale_reconciliation_baseline_non_overridable": {
+      "design_ref": "docs/design.md §5.5, §8.2, §17-3",
+      "client_seen_balance_cent": 10000,
+      "client_baseline_account_version": "5",
+      "client_target_balance_cent": 9000,
+      "concurrent_other_device_expense_cent": 3000,
+      "server_current_account_version": "6",
+      "expected": {
+        "server_true_balance_cent": 7000,
+        "http_status": 409,
+        "error_code": "ACCOUNT_BALANCE_VERSION_MISMATCH",
+        "retryable": false,
+        "allow_keep_local_override": false,
+        "forbidden_corrupted_balance_cent": 6000
+      }
+    }
+  }
+}

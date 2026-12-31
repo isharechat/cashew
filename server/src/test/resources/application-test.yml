@@ -1,0 +1,10 @@
+cashew:
+  auth:
+    jwt-secret: test-cashew-jwt-signing-secret-key-at-least-32-bytes-long-2026
+    access-token-ttl-seconds: 900
+    refresh-token-ttl-seconds: 2592000
+    open-registration: false
+  bootstrap:
+    admin-email: ""
+    admin-password: ""
+    admin-nickname: "管理员"

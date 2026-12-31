@@ -1,0 +1,787 @@
+package com.cashew.recurring;
+
+import com.cashew.account.AccountRecord;
+import com.cashew.auth.AuthenticatedUser;
+import com.cashew.common.ApiException;
+import com.cashew.common.ErrorCode;
+import com.cashew.common.TimeFormatters;
+import com.cashew.common.Uint64Strings;
+import com.cashew.common.WriteTransactionLockOrderer;
+import com.cashew.ledger.LedgerAccountService;
+import com.cashew.meta.AppMeta;
+import com.cashew.meta.AppMetaRepository;
+import com.cashew.transaction.TransactionRepository;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.sql.Date;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.YearMonth;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * Personal-domain Recurring Tasks CRUD & execution-position logic (docs/design.md §5.6 & §9).
+ */
+@Service
+public class RecurringTaskService {
+
+    public static final ZoneId BIZ_ZONE = ZoneId.of("Asia/Shanghai");
+    public static final long MAX_AMOUNT_CENT = 99_999_999_999L;
+
+    private final JdbcClient db;
+    private final TransactionRepository transactionRepository;
+    private final LedgerAccountService ledgerAccountService;
+    private final AppMetaRepository appMetaRepository;
+    private final WriteTransactionLockOrderer locks;
+    private final ObjectMapper objectMapper;
+    private final Clock clock;
+
+    public RecurringTaskService(
+            JdbcClient db,
+            TransactionRepository transactionRepository,
+            LedgerAccountService ledgerAccountService,
+            AppMetaRepository appMetaRepository,
+            WriteTransactionLockOrderer locks,
+            ObjectMapper objectMapper,
+            Clock clock
+    ) {
+        this.db = db;
+        this.transactionRepository = transactionRepository;
+        this.ledgerAccountService = ledgerAccountService;
+        this.appMetaRepository = appMetaRepository;
+        this.locks = locks;
+        this.objectMapper = objectMapper;
+        this.clock = clock;
+    }
+
+    public record RecurringTaskDto(
+            @JsonProperty("id") UUID id,
+            @JsonProperty("user_id") UUID userId,
+            @JsonProperty("name") String name,
+            @JsonProperty("ledger_id") UUID ledgerId,
+            @JsonProperty("detached_ledger_name") String detachedLedgerName,
+            @JsonProperty("detached_category_name") String detachedCategoryName,
+            @JsonProperty("txn_template") JsonNode txnTemplate,
+            @JsonProperty("rule") JsonNode rule,
+            @JsonProperty("start_date") String startDate,
+            @JsonProperty("end_date") String endDate,
+            @JsonProperty("enabled") boolean enabled,
+            @JsonProperty("next_run_at") String nextRunAt,
+            @JsonProperty("last_generated_occurrence") String lastGeneratedOccurrence,
+            @JsonProperty("paused_reason") String pausedReason,
+            @JsonProperty("created_at") OffsetDateTime createdAt,
+            @JsonProperty("updated_at") OffsetDateTime updatedAt,
+            @JsonProperty("deleted_at") OffsetDateTime deletedAt,
+            @JsonProperty("last_seq") String lastSeq
+    ) {}
+
+    public record RecurringTaskListResponse(
+            @JsonProperty("recurring_tasks") List<RecurringTaskDto> recurringTasks
+    ) {}
+
+    public record CreateRecurringTaskRequest(
+            @JsonProperty("id") @NotNull UUID id,
+            @JsonProperty("mutation_id") @NotNull UUID mutationId,
+            @JsonProperty("instance_id") @NotNull UUID instanceId,
+            @JsonProperty("sync_epoch") @NotBlank String syncEpoch,
+            @JsonProperty("name") @NotBlank String name,
+            @JsonProperty("ledger_id") @NotNull UUID ledgerId,
+            @JsonProperty("referenced_ledger_membership_epoch") String referencedLedgerMembershipEpoch,
+            @JsonProperty("referenced_ledger_content_epoch") String referencedLedgerContentEpoch,
+            @JsonProperty("txn_template") @NotNull JsonNode txnTemplate,
+            @JsonProperty("rule") @NotNull JsonNode rule,
+            @JsonProperty("start_date") @NotBlank String startDate,
+            @JsonProperty("end_date") String endDate
+    ) {}
+
+    public record UpdateRecurringTaskRequest(
+            @JsonProperty("mutation_id") @NotNull UUID mutationId,
+            @JsonProperty("instance_id") @NotNull UUID instanceId,
+            @JsonProperty("sync_epoch") @NotBlank String syncEpoch,
+            @JsonProperty("base_seq") @NotBlank String baseSeq,
+            @JsonProperty("name") @NotBlank String name,
+            @JsonProperty("ledger_id") UUID ledgerId,
+            @JsonProperty("referenced_ledger_membership_epoch") String referencedLedgerMembershipEpoch,
+            @JsonProperty("referenced_ledger_content_epoch") String referencedLedgerContentEpoch,
+            @JsonProperty("txn_template") @NotNull JsonNode txnTemplate,
+            @JsonProperty("rule") @NotNull JsonNode rule,
+            @JsonProperty("start_date") @NotBlank String startDate,
+            @JsonProperty("end_date") String endDate
+    ) {}
+
+    public record StateChangeRequest(
+            @JsonProperty("mutation_id") @NotNull UUID mutationId,
+            @JsonProperty("instance_id") @NotNull UUID instanceId,
+            @JsonProperty("sync_epoch") @NotBlank String syncEpoch,
+            @JsonProperty("base_seq") @NotBlank String baseSeq,
+            @JsonProperty("referenced_ledger_membership_epoch") String referencedLedgerMembershipEpoch,
+            @JsonProperty("referenced_ledger_content_epoch") String referencedLedgerContentEpoch
+    ) {}
+
+    public RecurringTaskListResponse list(AuthenticatedUser actor) {
+        List<RecurringTaskDto> rows = db.sql("""
+                SELECT id, user_id, name, ledger_id, detached_ledger_name, detached_category_name,
+                       txn_template::text AS txn_template, rule::text AS rule,
+                       start_date, end_date, enabled, next_run_at, last_generated_occurrence,
+                       paused_reason, created_at, updated_at, deleted_at, last_seq
+                FROM recurring_tasks
+                WHERE user_id = :uid AND deleted_at IS NULL
+                ORDER BY enabled DESC, created_at DESC, id ASC
+                """).param("uid", actor.user().id()).query((rs, row) -> mapDto(rs, objectMapper)).list();
+        return new RecurringTaskListResponse(rows);
+    }
+
+    public RecurringTaskDto create(AuthenticatedUser actor, CreateRecurringTaskRequest req) {
+        UUID userId = actor.user().id();
+        validateMeta(req.instanceId(), req.syncEpoch());
+        return locks.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(
+                        templateAccountIds(req.txnTemplate()), List.of(userId),
+                        req.ledgerId() == null ? List.of() : List.of(req.ledgerId())),
+                locked -> createInLockedTx(
+                        userId, req.id(), req.name(), req.ledgerId(),
+                        req.referencedLedgerMembershipEpoch(), req.referencedLedgerContentEpoch(),
+                        req.txnTemplate(), req.rule(), req.startDate(), req.endDate(), true, locked)
+        );
+    }
+
+    public RecurringTaskDto update(AuthenticatedUser actor, UUID taskId, UpdateRecurringTaskRequest req) {
+        UUID userId = actor.user().id();
+        validateMeta(req.instanceId(), req.syncEpoch());
+        return locks.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(
+                        templateAccountIds(req.txnTemplate()), List.of(userId),
+                        req.ledgerId() == null ? List.of() : List.of(req.ledgerId())),
+                locked -> updateInLockedTx(
+                        userId, taskId, req.baseSeq(), req.name(), req.ledgerId(),
+                        req.referencedLedgerMembershipEpoch(), req.referencedLedgerContentEpoch(),
+                        req.txnTemplate(), req.rule(), req.startDate(), req.endDate(), null, locked)
+        );
+    }
+
+    /**
+     * The accounts a recurring task template targets. They MUST be part of the
+     * lock set (§6.1) so a concurrent archive cannot slip in between the
+     * "account must be active" check and the task write (§5.6).
+     */
+    private List<UUID> templateAccountIds(JsonNode txnTemplate) {
+        if (txnTemplate == null || !txnTemplate.isObject()) {
+            return List.of();
+        }
+        List<UUID> ids = new ArrayList<>();
+        addTemplateAccountId(ids, txnTemplate, "account_id");
+        addTemplateAccountId(ids, txnTemplate, "to_account_id");
+        return ids;
+    }
+
+    private void addTemplateAccountId(List<UUID> ids, JsonNode template, String field) {
+        if (!template.has(field) || template.get(field).isNull()) {
+            return;
+        }
+        try {
+            ids.add(UUID.fromString(template.get(field).asText().trim()));
+        } catch (IllegalArgumentException ex) {
+            // Invalid UUID is reported by the template validation with a
+            // field-specific error, so it must not abort the lock planning.
+        }
+    }
+
+    public RecurringTaskDto pause(AuthenticatedUser actor, UUID taskId, StateChangeRequest req) {
+        UUID userId = actor.user().id();
+        validateMeta(req.instanceId(), req.syncEpoch());
+        return locks.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(userId), List.of()),
+                locked -> pauseInLockedTx(userId, taskId, req.baseSeq(), locked)
+        );
+    }
+
+    public RecurringTaskDto resume(AuthenticatedUser actor, UUID taskId, StateChangeRequest req) {
+        UUID userId = actor.user().id();
+        validateMeta(req.instanceId(), req.syncEpoch());
+        return locks.execute(
+                () -> {
+                    var task = requireActiveTask(userId, taskId, req.baseSeq());
+                    return WriteTransactionLockOrderer.LockPlan.of(
+                            templateAccountIds(task.txnTemplate()), List.of(userId),
+                            task.ledgerId() == null ? List.of() : List.of(task.ledgerId()));
+                },
+                locked -> resumeInLockedTx(
+                        userId, taskId, req.baseSeq(),
+                        req.referencedLedgerMembershipEpoch(), req.referencedLedgerContentEpoch(), locked)
+        );
+    }
+
+    public RecurringTaskDto delete(AuthenticatedUser actor, UUID taskId, StateChangeRequest req) {
+        UUID userId = actor.user().id();
+        validateMeta(req.instanceId(), req.syncEpoch());
+        return locks.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(userId), List.of()),
+                locked -> deleteInLockedTx(userId, taskId, req.baseSeq(), locked)
+        );
+    }
+
+    public RecurringTaskDto createInLockedTx(
+            UUID userId,
+            UUID id,
+            String rawName,
+            UUID ledgerId,
+            String refMemEpoch,
+            String refContentEpoch,
+            JsonNode txnTemplate,
+            JsonNode rule,
+            String startDateRaw,
+            String endDateRaw,
+            boolean enabled,
+            WriteTransactionLockOrderer.LockedResources locked
+    ) {
+        String name = normalizeName(rawName);
+        LocalDate startDate = parseDate(startDateRaw, "start_date");
+        LocalDate endDate = endDateRaw == null || endDateRaw.isBlank() ? null : parseDate(endDateRaw, "end_date");
+        if (endDate != null && endDate.isBefore(startDate)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "end_date cannot precede start_date");
+        }
+        validateRule(rule);
+        if (ledgerId == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "ledger_id is required");
+        }
+        validateTemplateAndTargets(userId, ledgerId, refMemEpoch, refContentEpoch, txnTemplate, enabled, locked);
+
+        LocalDate today = LocalDate.now(clock.withZone(BIZ_ZONE));
+        LocalDate nextRun = enabled ? firstOccurrenceOnOrAfter(rule, startDate.isBefore(today) ? today : startDate) : null;
+        if (nextRun != null && endDate != null && nextRun.isAfter(endDate)) {
+            nextRun = null;
+        }
+
+        Instant now = clock.instant();
+        long seq = locked.incrementUserSeq(userId, now);
+        db.sql("""
+                INSERT INTO recurring_tasks (
+                    id, user_id, name, ledger_id, detached_ledger_name, detached_category_name,
+                    txn_template, rule, start_date, end_date, enabled,
+                    next_run_at, last_generated_occurrence, paused_reason,
+                    created_at, updated_at, deleted_at, last_seq
+                ) VALUES (
+                    :id, :uid, :name, :lid, NULL, NULL,
+                    CAST(:tpl AS jsonb), CAST(:rule AS jsonb), :sdate, :edate, :enabled,
+                    :nextRun, NULL, :pausedReason,
+                    :now, :now, NULL, :seq
+                )
+                """)
+                .param("id", id)
+                .param("uid", userId)
+                .param("name", name)
+                .param("lid", ledgerId)
+                .param("tpl", objectMapper.writeValueAsString(txnTemplate))
+                .param("rule", objectMapper.writeValueAsString(rule))
+                .param("sdate", Date.valueOf(startDate))
+                .param("edate", endDate == null ? null : Date.valueOf(endDate))
+                .param("enabled", enabled)
+                .param("nextRun", nextRun == null ? null : Date.valueOf(nextRun))
+                .param("pausedReason", enabled ? null : "manual_pause")
+                .param("now", Timestamp.from(now))
+                .param("seq", seq)
+                .update();
+
+        return findById(id).orElseThrow();
+    }
+
+    public RecurringTaskDto updateInLockedTx(
+            UUID userId,
+            UUID taskId,
+            String baseSeq,
+            String rawName,
+            UUID ledgerId,
+            String refMemEpoch,
+            String refContentEpoch,
+            JsonNode txnTemplate,
+            JsonNode rule,
+            String startDateRaw,
+            String endDateRaw,
+            Boolean requestedEnabled,
+            WriteTransactionLockOrderer.LockedResources locked
+    ) {
+        RecurringTaskDto existing = findById(taskId)
+                .filter(t -> t.userId().equals(userId))
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Recurring task not found"));
+        if (existing.deletedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Recurring task is deleted");
+        }
+        if (baseSeq != null && !existing.lastSeq().equals(baseSeq)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT, "base_seq mismatch");
+        }
+
+        String name = normalizeName(rawName);
+        LocalDate startDate = parseDate(startDateRaw, "start_date");
+        LocalDate endDate = endDateRaw == null || endDateRaw.isBlank() ? null : parseDate(endDateRaw, "end_date");
+        if (endDate != null && endDate.isBefore(startDate)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "end_date cannot precede start_date");
+        }
+        validateRule(rule);
+
+        boolean nextEnabled = requestedEnabled != null ? requestedEnabled : existing.enabled();
+        validateTemplateAndTargets(userId, ledgerId, refMemEpoch, refContentEpoch, txnTemplate, nextEnabled, locked);
+
+        // Server maintains execution position: never rewind behind last_generated_occurrence or today on rule change!
+        LocalDate today = LocalDate.now(clock.withZone(BIZ_ZONE));
+        LocalDate floor = startDate.isAfter(today) ? startDate : today;
+        if (existing.lastGeneratedOccurrence() != null) {
+            LocalDate afterLast = LocalDate.parse(existing.lastGeneratedOccurrence()).plusDays(1);
+            if (afterLast.isAfter(floor)) floor = afterLast;
+        }
+        LocalDate nextRun = nextEnabled ? firstOccurrenceOnOrAfter(rule, floor) : null;
+        if (nextRun != null && endDate != null && nextRun.isAfter(endDate)) {
+            nextRun = null;
+        }
+        String pausedReason = nextEnabled ? null : (existing.pausedReason() != null ? existing.pausedReason() : "manual_pause");
+
+        Instant now = clock.instant();
+        long seq = locked.incrementUserSeq(userId, now);
+        db.sql("""
+                UPDATE recurring_tasks
+                SET name = :name, ledger_id = :lid,
+                    detached_ledger_name = CASE WHEN :lid IS NOT NULL THEN NULL ELSE detached_ledger_name END,
+                    detached_category_name = CASE WHEN :lid IS NOT NULL THEN NULL ELSE detached_category_name END,
+                    txn_template = CAST(:tpl AS jsonb), rule = CAST(:rule AS jsonb),
+                    start_date = :sdate, end_date = :edate, enabled = :enabled,
+                    next_run_at = :nextRun, paused_reason = :pausedReason,
+                    updated_at = :now, last_seq = :seq
+                WHERE id = :id
+                """)
+                .param("name", name)
+                .param("lid", ledgerId)
+                .param("tpl", objectMapper.writeValueAsString(txnTemplate))
+                .param("rule", objectMapper.writeValueAsString(rule))
+                .param("sdate", Date.valueOf(startDate))
+                .param("edate", endDate == null ? null : Date.valueOf(endDate))
+                .param("enabled", nextEnabled)
+                .param("nextRun", nextRun == null ? null : Date.valueOf(nextRun))
+                .param("pausedReason", pausedReason)
+                .param("now", Timestamp.from(now))
+                .param("seq", seq)
+                .param("id", taskId)
+                .update();
+
+        return findById(taskId).orElseThrow();
+    }
+
+    public RecurringTaskDto pauseInLockedTx(
+            UUID userId, UUID taskId, String baseSeq, WriteTransactionLockOrderer.LockedResources locked) {
+        RecurringTaskDto existing = requireActiveTask(userId, taskId, baseSeq);
+        Instant now = clock.instant();
+        long seq = locked.incrementUserSeq(userId, now);
+        db.sql("""
+                UPDATE recurring_tasks
+                SET enabled = FALSE, paused_reason = 'manual_pause', next_run_at = NULL,
+                    updated_at = :now, last_seq = :seq
+                WHERE id = :id
+                """).param("now", Timestamp.from(now)).param("seq", seq).param("id", existing.id()).update();
+        return findById(taskId).orElseThrow();
+    }
+
+    public RecurringTaskDto resumeInLockedTx(
+            UUID userId, UUID taskId, String baseSeq, String refMemEpoch, String refContentEpoch,
+            WriteTransactionLockOrderer.LockedResources locked) {
+        RecurringTaskDto existing = requireActiveTask(userId, taskId, baseSeq);
+        if (existing.ledgerId() == null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.RECURRING_TARGET_DETACHED,
+                    "Please select a valid target ledger before resuming");
+        }
+        validateRule(existing.rule());
+        validateTemplateAndTargets(userId, existing.ledgerId(), refMemEpoch, refContentEpoch, existing.txnTemplate(), true, locked);
+
+        // §9: Resume advances next_run_at to today or next valid occurrence without backfilling paused window!
+        LocalDate today = LocalDate.now(clock.withZone(BIZ_ZONE));
+        LocalDate startDate = LocalDate.parse(existing.startDate());
+        LocalDate floor = startDate.isAfter(today) ? startDate : today;
+        if (existing.lastGeneratedOccurrence() != null) {
+            LocalDate afterLast = LocalDate.parse(existing.lastGeneratedOccurrence()).plusDays(1);
+            if (afterLast.isAfter(floor)) floor = afterLast;
+        }
+        LocalDate nextRun = firstOccurrenceOnOrAfter(existing.rule(), floor);
+        if (existing.endDate() != null && nextRun.isAfter(LocalDate.parse(existing.endDate()))) {
+            nextRun = null;
+        }
+
+        Instant now = clock.instant();
+        long seq = locked.incrementUserSeq(userId, now);
+        db.sql("""
+                UPDATE recurring_tasks
+                SET enabled = TRUE, paused_reason = NULL, next_run_at = :nextRun,
+                    updated_at = :now, last_seq = :seq
+                WHERE id = :id
+                """)
+                .param("nextRun", nextRun == null ? null : Date.valueOf(nextRun))
+                .param("now", Timestamp.from(now))
+                .param("seq", seq)
+                .param("id", existing.id())
+                .update();
+        return findById(taskId).orElseThrow();
+    }
+
+    public RecurringTaskDto deleteInLockedTx(
+            UUID userId, UUID taskId, String baseSeq, WriteTransactionLockOrderer.LockedResources locked) {
+        RecurringTaskDto existing = requireActiveTask(userId, taskId, baseSeq);
+        Instant now = clock.instant();
+        long seq = locked.incrementUserSeq(userId, now);
+        db.sql("""
+                UPDATE recurring_tasks
+                SET enabled = FALSE, next_run_at = NULL, deleted_at = :now, updated_at = :now, last_seq = :seq
+                WHERE id = :id
+                """).param("now", Timestamp.from(now)).param("seq", seq).param("id", existing.id()).update();
+        return findById(taskId).orElseThrow();
+    }
+
+    public Optional<RecurringTaskDto> findById(UUID id) {
+        return db.sql("""
+                SELECT id, user_id, name, ledger_id, detached_ledger_name, detached_category_name,
+                       txn_template::text AS txn_template, rule::text AS rule,
+                       start_date, end_date, enabled, next_run_at, last_generated_occurrence,
+                       paused_reason, created_at, updated_at, deleted_at, last_seq
+                FROM recurring_tasks WHERE id = :id
+                """).param("id", id).query((rs, row) -> mapDto(rs, objectMapper)).optional();
+    }
+
+    public static RecurringTaskDto mapDto(java.sql.ResultSet rs, ObjectMapper om) throws java.sql.SQLException {
+        return new RecurringTaskDto(
+                rs.getObject("id", UUID.class),
+                rs.getObject("user_id", UUID.class),
+                rs.getString("name"),
+                rs.getObject("ledger_id", UUID.class),
+                rs.getString("detached_ledger_name"),
+                rs.getString("detached_category_name"),
+                om.readTree(rs.getString("txn_template")),
+                om.readTree(rs.getString("rule")),
+                rs.getObject("start_date", LocalDate.class).toString(),
+                rs.getObject("end_date", LocalDate.class) == null ? null : rs.getObject("end_date", LocalDate.class).toString(),
+                rs.getBoolean("enabled"),
+                rs.getObject("next_run_at", LocalDate.class) == null ? null : rs.getObject("next_run_at", LocalDate.class).toString(),
+                rs.getObject("last_generated_occurrence", LocalDate.class) == null ? null : rs.getObject("last_generated_occurrence", LocalDate.class).toString(),
+                rs.getString("paused_reason"),
+                TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("created_at").toInstant()),
+                TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("updated_at").toInstant()),
+                rs.getTimestamp("deleted_at") == null ? null : TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("deleted_at").toInstant()),
+                Uint64Strings.format(rs.getLong("last_seq"))
+        );
+    }
+
+    /**
+     * Exact recurrence date calculation per docs/design.md §5.6:
+     * - daily: every day
+     * - weekly: ISO day_of_week (1=Mon..7=Sun)
+     * - monthly: day_of_month (1..31), clamped to month length (31st -> Feb 28/29 -> Mar 31)
+     * - yearly: (month, day), Feb 29 -> Feb 28 in non-leap years
+     */
+    public static LocalDate firstOccurrenceOnOrAfter(JsonNode rule, LocalDate fromDate) {
+        String freq = rule.path("frequency").asText("monthly");
+        return switch (freq) {
+            case "daily" -> fromDate;
+            case "weekly" -> {
+                int targetDow = Math.clamp(rule.path("day_of_week").asInt(1), 1, 7);
+                int diff = (targetDow - fromDate.getDayOfWeek().getValue() + 7) % 7;
+                yield fromDate.plusDays(diff);
+            }
+            case "monthly" -> {
+                int dom = Math.clamp(rule.path("day_of_month").asInt(1), 1, 31);
+                YearMonth ym = YearMonth.from(fromDate);
+                LocalDate candidate = ym.atDay(Math.min(dom, ym.lengthOfMonth()));
+                if (candidate.isBefore(fromDate)) {
+                    YearMonth nextYm = ym.plusMonths(1);
+                    candidate = nextYm.atDay(Math.min(dom, nextYm.lengthOfMonth()));
+                }
+                yield candidate;
+            }
+            case "yearly" -> {
+                int month = Math.clamp(readYearlyMonth(rule, 1), 1, 12);
+                int day = Math.clamp(readYearlyDay(rule, 1), 1, 31);
+                int year = fromDate.getYear();
+                LocalDate candidate = YearMonth.of(year, month).atDay(Math.min(day, YearMonth.of(year, month).lengthOfMonth()));
+                if (candidate.isBefore(fromDate)) {
+                    int nextYear = year + 1;
+                    candidate = YearMonth.of(nextYear, month).atDay(Math.min(day, YearMonth.of(nextYear, month).lengthOfMonth()));
+                }
+                yield candidate;
+            }
+            default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Unsupported frequency: " + freq);
+        };
+    }
+
+    public static LocalDate nextOccurrenceAfter(JsonNode rule, LocalDate prevOccurrence) {
+        String freq = rule.path("frequency").asText("monthly");
+        return switch (freq) {
+            case "daily" -> prevOccurrence.plusDays(1);
+            case "weekly" -> firstOccurrenceOnOrAfter(rule, prevOccurrence.plusDays(1));
+            case "monthly" -> {
+                int dom = Math.clamp(rule.path("day_of_month").asInt(1), 1, 31);
+                YearMonth nextYm = YearMonth.from(prevOccurrence).plusMonths(1);
+                yield nextYm.atDay(Math.min(dom, nextYm.lengthOfMonth()));
+            }
+            case "yearly" -> {
+                int month = Math.clamp(readYearlyMonth(rule, 1), 1, 12);
+                int day = Math.clamp(readYearlyDay(rule, 1), 1, 31);
+                int nextYear = prevOccurrence.getYear() + 1;
+                yield YearMonth.of(nextYear, month).atDay(Math.min(day, YearMonth.of(nextYear, month).lengthOfMonth()));
+            }
+            default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Unsupported frequency: " + freq);
+        };
+    }
+
+    private void validateRule(JsonNode rule) {
+        if (rule == null || !rule.isObject()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "rule object is required");
+        }
+        String freq = rule.path("frequency").asText("");
+        switch (freq) {
+            case "daily" -> {}
+            case "weekly" -> {
+                int dow = rule.path("day_of_week").asInt(-1);
+                if (dow < 1 || dow > 7) throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "day_of_week must be 1..7");
+            }
+            case "monthly" -> {
+                int dom = rule.path("day_of_month").asInt(-1);
+                if (dom < 1 || dom > 28) throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "day_of_month must be 1..28");
+            }
+            case "yearly" -> {
+                int m = readYearlyMonth(rule, -1);
+                int d = readYearlyDay(rule, -1);
+                if (m < 1 || m > 12 || d < 1 || d > 28) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "yearly month must be 1..12 and day must be 1..28");
+                }
+            }
+            default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid recurring frequency");
+        }
+    }
+
+    private static int readYearlyMonth(JsonNode rule, int fallback) {
+        if (rule.has("month_of_year") && !rule.get("month_of_year").isNull()) {
+            return rule.get("month_of_year").asInt(fallback);
+        }
+        return rule.path("month").asInt(fallback);
+    }
+
+    private static int readYearlyDay(JsonNode rule, int fallback) {
+        if (rule.has("day_of_year_month") && !rule.get("day_of_year_month").isNull()) {
+            return rule.get("day_of_year_month").asInt(fallback);
+        }
+        return rule.path("day").asInt(fallback);
+    }
+
+    private void validateTemplateAndTargets(
+            UUID userId,
+            UUID ledgerId,
+            String refMemEpoch,
+            String refContentEpoch,
+            JsonNode tpl,
+            boolean enabled,
+            WriteTransactionLockOrderer.LockedResources locked
+    ) {
+        if (tpl == null || !tpl.isObject()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "txn_template is required");
+        }
+        if (tpl.has("saving_plan_id") && !tpl.get("saving_plan_id").isNull() && !tpl.get("saving_plan_id").asText("").isBlank()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.RECURRING_SAVING_PLAN_FORBIDDEN,
+                    "Recurring tasks cannot bind saving_plan_id");
+        }
+        String type = tpl.path("type").asText("");
+        if ("refund".equals(type)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.RECURRING_REFUND_FORBIDDEN,
+                    "Recurring tasks cannot generate refund transactions");
+        }
+        if (!"expense".equals(type) && !"income".equals(type) && !"transfer".equals(type)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Unsupported recurring transaction type");
+        }
+        long amountCent = tpl.path("amount_cent").asLong(-1);
+        if (amountCent < 1L || amountCent > MAX_AMOUNT_CENT) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.AMOUNT_OUT_OF_RANGE, "amount_cent out of range");
+        }
+
+        UUID accountId = parseUuid(tpl.path("account_id").asText(null), "txn_template.account_id");
+        boolean ledgerHasBindings = ledgerId != null && ledgerAccountService.hasAnyBoundAccounts(ledgerId);
+        AccountRecord acc = requireBoundTaskAccount(userId, ledgerId, accountId, ledgerHasBindings, "income".equals(type), locked);
+
+        if ("transfer".equals(type)) {
+            UUID toAccountId = parseUuid(tpl.path("to_account_id").asText(null), "txn_template.to_account_id");
+            if (accountId.equals(toAccountId)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAME_ACCOUNT_TRANSFER_FORBIDDEN,
+                        "Source and destination accounts cannot be identical");
+            }
+            requireBoundTaskAccount(userId, ledgerId, toAccountId, ledgerHasBindings, true, locked);
+            if (tpl.has("category_id") && !tpl.get("category_id").isNull() && !tpl.get("category_id").asText("").isBlank()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Transfer cannot have category_id");
+            }
+            if (enabled && ledgerId == null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "ledger_id is required for transfer recurring tasks");
+            }
+            if (ledgerId != null) {
+                validateReferencedLedgerEpochs(userId, ledgerId, refMemEpoch, refContentEpoch);
+            }
+        } else if (enabled) {
+            if (ledgerId == null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "ledger_id is required for expense/income recurring tasks");
+            }
+            validateReferencedLedgerEpochs(userId, ledgerId, refMemEpoch, refContentEpoch);
+            UUID catId = parseUuid(tpl.path("category_id").asText(null), "txn_template.category_id");
+            var cat = db.sql("""
+                    SELECT ledger_id, kind, archived_at, deleted_at FROM categories WHERE id = :cid
+                    """).param("cid", catId).query((rs, row) -> new CatCheck(
+                    rs.getObject("ledger_id", UUID.class),
+                    rs.getString("kind"),
+                    rs.getTimestamp("archived_at") != null,
+                    rs.getTimestamp("deleted_at") != null
+            )).optional().orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Category not found"));
+            if (!ledgerId.equals(cat.ledgerId())) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.CROSS_LEDGER_REFERENCE_FORBIDDEN, "Category belongs to another ledger");
+            }
+            if (!type.equals(cat.kind())) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Category kind mismatch");
+            }
+            if (cat.deleted() || cat.archived()) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CATEGORY_ARCHIVED, "Category is archived or deleted");
+            }
+        }
+        // Keep acc referenced cleanly
+        if (acc.archivedAt() != null && enabled) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED, "Account is archived");
+        }
+    }
+
+    private record CatCheck(UUID ledgerId, String kind, boolean archived, boolean deleted) {}
+
+    private AccountRecord requireBoundTaskAccount(
+            UUID userId,
+            UUID ledgerId,
+            UUID accountId,
+            boolean ledgerHasBindings,
+            boolean allowMemberInflow,
+            WriteTransactionLockOrderer.LockedResources locked
+    ) {
+        AccountRecord acc = locked.account(accountId);
+        if (acc == null || acc.deletedAt() != null) {
+            throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+        }
+        boolean isOwn = acc.userId().equals(userId);
+        boolean isBound = ledgerHasBindings && ledgerAccountService.isAccountBoundToLedger(ledgerId, accountId);
+        if (!isOwn) {
+            if (!isBound) {
+                throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FOREIGN_ACCOUNT_FORBIDDEN,
+                        "Account does not belong to current user");
+            }
+            if (!allowMemberInflow) {
+                throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.ACCOUNT_INFLOW_ONLY,
+                        "Other members' bound accounts only accept inflows");
+            }
+        } else if (ledgerHasBindings && !isBound) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NOT_BOUND_TO_LEDGER,
+                    "Account is not bound to target ledger");
+        }
+        if (acc.archivedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED, "Account is archived");
+        }
+        return acc;
+    }
+
+    private void validateReferencedLedgerEpochs(UUID userId, UUID ledgerId, String refMemEpoch, String refContentEpoch) {
+        var mem = transactionRepository.findActiveLedgerMembership(ledgerId, userId)
+                .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN, "No access to referenced ledger"));
+        if (refMemEpoch != null && !Long.toString(mem.membershipEpoch()).equals(refMemEpoch)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH, "referenced_ledger_membership_epoch mismatch");
+        }
+        if (refContentEpoch != null && !Long.toString(mem.contentEpoch()).equals(refContentEpoch)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH, "referenced_ledger_content_epoch mismatch");
+        }
+    }
+
+    /**
+     * §5.6: a recurring task may only target an active, owned account.
+     *
+     * The account row MUST already be locked by the caller (§6.1 lock order) so a
+     * concurrent archive cannot commit between this check and the task write.
+     */
+    private AccountRecord requireActiveOwnedAccount(
+            UUID userId,
+            UUID accountId,
+            WriteTransactionLockOrderer.LockedResources locked
+    ) {
+        AccountRecord acc = locked.account(accountId);
+        if (acc == null) {
+            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FOREIGN_ACCOUNT_FORBIDDEN, "Account not found");
+        }
+        if (!acc.userId().equals(userId)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FOREIGN_ACCOUNT_FORBIDDEN, "Account belongs to another user");
+        }
+        if (acc.deletedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Account is deleted");
+        }
+        if (acc.archivedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED, "Account is archived");
+        }
+        return acc;
+    }
+
+    private RecurringTaskDto requireActiveTask(UUID userId, UUID taskId, String baseSeq) {
+        RecurringTaskDto existing = findById(taskId)
+                .filter(t -> t.userId().equals(userId))
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Recurring task not found"));
+        if (existing.deletedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Recurring task is deleted");
+        }
+        if (baseSeq != null && !existing.lastSeq().equals(baseSeq)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT, "base_seq mismatch");
+        }
+        return existing;
+    }
+
+    private void validateMeta(UUID instanceId, String syncEpoch) {
+        AppMeta meta = appMetaRepository.getMeta();
+        if (!meta.instanceId().equals(instanceId)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.INSTANCE_ID_MISMATCH, "instance_id mismatch");
+        }
+        if (!Long.toString(meta.syncEpoch()).equals(syncEpoch)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.SYNC_EPOCH_MISMATCH, "sync_epoch mismatch");
+        }
+    }
+
+    private static String normalizeName(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "name is required");
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() > 64) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "name exceeds max length");
+        }
+        return trimmed;
+    }
+
+    private static LocalDate parseDate(String raw, String field) {
+        try {
+            return LocalDate.parse(raw.trim());
+        } catch (DateTimeParseException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid date for " + field);
+        }
+    }
+
+    private static UUID parseUuid(String raw, String field) {
+        if (raw == null || raw.isBlank()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, field + " is required");
+        }
+        try {
+            return UUID.fromString(raw.trim());
+        } catch (IllegalArgumentException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid UUID for " + field);
+        }
+    }
+}

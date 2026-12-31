@@ -1,0 +1,747 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Shared JSON request/response serialization fixtures validated directly against docs/contracts/openapi.yaml schemas. Consumed by both Spring Boot (Jackson) and Flutter (Dart) contract tests to guarantee zero wire-format drift.",
+  "samples": [
+    {
+      "id": "meta_ok",
+      "schema": "MetaResponse",
+      "direction": "response",
+      "endpoint": "GET /api/v1/meta",
+      "payload": {
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "protocol_version": 1,
+        "minimum_client_version": "1.0.0",
+        "sync_epoch": "1",
+        "health": "ok",
+        "timezone": "Asia/Shanghai",
+        "currency": "CNY",
+        "open_registration": false
+      }
+    },
+    {
+      "id": "auth_register_request",
+      "schema": "RegisterRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/auth/register",
+      "payload": {
+        "email": "Alice@Example.com",
+        "password": "StrongPassword!2026",
+        "nickname": "钱小满用户",
+        "invite_code": "CASHEW-INV-2026"
+      }
+    },
+    {
+      "id": "auth_register_response",
+      "schema": "AuthRegisterResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/auth/register",
+      "payload": {
+        "access_token": "eyJhbGciOiJIUzI1NiJ9.mock_access.sig",
+        "refresh_token": "rt_0123456789abcdef",
+        "token_type": "Bearer",
+        "expires_in_seconds": 900,
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "sync_epoch": "1",
+        "auth_epoch": "1",
+        "user": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "email": "alice@example.com",
+          "nickname": "钱小满用户",
+          "is_admin": false,
+          "created_at": "2026-03-01T08:00:00+08:00"
+        },
+        "initial_ledger": {
+          "ledger": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "日常账本",
+            "ledger_type": "daily",
+            "cover_key": "cover_electric_blue",
+            "is_initial": true,
+            "ledger_version": "1",
+            "content_epoch": "1",
+            "created_at": "2026-03-01T08:00:00+08:00",
+            "updated_at": "2026-03-01T08:00:00+08:00",
+            "deleted_at": null
+          },
+          "membership": {
+            "ledger_id": "22222222-2222-4222-8222-222222222222",
+            "user_id": "11111111-1111-4111-8111-111111111111",
+            "nickname": "钱小满用户",
+            "role": "owner",
+            "status": "active",
+            "membership_epoch": "1",
+            "hidden_at": null,
+            "joined_at": "2026-03-01T08:00:00+08:00"
+          }
+        }
+      }
+    },
+    {
+      "id": "sync_handshake_request",
+      "schema": "SyncHandshakeRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/sync/handshake",
+      "payload": {
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "client_protocol_version": 1,
+        "client_version": "1.0.0",
+        "client_sync_epoch": "1",
+        "known_ledger_ids": [
+          "22222222-2222-4222-8222-222222222222",
+          "22222222-2222-4222-8222-222222222299"
+        ]
+      }
+    },
+    {
+      "id": "sync_handshake_response_with_64bit_boundary",
+      "schema": "SyncHandshakeResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/sync/handshake",
+      "payload": {
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "protocol_version": 1,
+        "minimum_client_version": "1.0.0",
+        "sync_epoch": "1",
+        "auth_epoch": "2",
+        "server_time": "2026-03-15T10:30:00+08:00",
+        "sync_epoch_changed": false,
+        "user_latest_seq": "9223372036854775807",
+        "ledgers": [
+          {
+            "ledger_id": "22222222-2222-4222-8222-222222222222",
+            "name": "日常账本",
+            "role": "owner",
+            "membership_epoch": "1",
+            "ledger_version": "42",
+            "content_epoch": "1",
+            "hidden_at": null,
+            "latest_seq": "105"
+          }
+        ],
+        "revoked_ledger_ids": [
+          "22222222-2222-4222-8222-222222222299"
+        ]
+      }
+    },
+    {
+      "id": "sync_push_request_dependency_ordered",
+      "schema": "SyncPushRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/sync/push",
+      "payload": {
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "sync_epoch": "1",
+        "mutations": [
+          {
+            "mutation_id": "33333333-3333-4333-8333-333333333301",
+            "scope": "user",
+            "entity_type": "account",
+            "operation": "create",
+            "entity_id": "44444444-4444-4444-8444-444444444401",
+            "ledger_id": null,
+            "base_seq": null,
+            "membership_epoch": null,
+            "content_epoch": null,
+            "referenced_ledger_id": null,
+            "referenced_ledger_membership_epoch": null,
+            "referenced_ledger_content_epoch": null,
+            "payload": {
+              "account_group": "fund",
+              "sub_type": "bank_card",
+              "icon_key": "bank_cmb",
+              "name": "招行储蓄卡",
+              "include_in_net_worth": true,
+              "opening_balance_cent": 99999999999,
+              "opening_effective_date": "2026-03-10"
+            }
+          },
+          {
+            "mutation_id": "33333333-3333-4333-8333-333333333302",
+            "scope": "user",
+            "entity_type": "transaction",
+            "operation": "create",
+            "entity_id": "55555555-5555-4555-8555-555555555501",
+            "ledger_id": null,
+            "base_seq": null,
+            "membership_epoch": null,
+            "content_epoch": null,
+            "referenced_ledger_id": "22222222-2222-4222-8222-222222222222",
+            "referenced_ledger_membership_epoch": "1",
+            "referenced_ledger_content_epoch": "1",
+            "payload": {
+              "type": "transfer",
+              "amount_cent": 10000,
+              "account_id": "44444444-4444-4444-8444-444444444401",
+              "to_account_id": "44444444-4444-4444-8444-444444444402",
+              "ledger_id": "22222222-2222-4222-8222-222222222222",
+              "biz_date": "2026-03-10",
+              "biz_time": "12:30"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "sync_push_response_mixed_receipts",
+      "schema": "SyncPushResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/sync/push",
+      "payload": {
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "sync_epoch": "1",
+        "results": [
+          {
+            "mutation_id": "33333333-3333-4333-8333-333333333301",
+            "entity_type": "account",
+            "entity_id": "44444444-4444-4444-8444-444444444401",
+            "status": "accepted",
+            "assigned_seq": "15",
+            "account_balance_versions": {
+              "44444444-4444-4444-8444-444444444401": "1"
+            },
+            "error_code": null,
+            "message": null,
+            "retryable": null,
+            "server_deleted": null,
+            "server_record": null
+          },
+          {
+            "mutation_id": "33333333-3333-4333-8333-333333333302",
+            "entity_type": "transaction",
+            "entity_id": "55555555-5555-4555-8555-555555555501",
+            "status": "conflict",
+            "assigned_seq": null,
+            "account_balance_versions": null,
+            "error_code": "BASE_SEQ_CONFLICT",
+            "message": "Record updated by another device",
+            "retryable": false,
+            "server_deleted": false,
+            "server_record": {
+              "id": "55555555-5555-4555-8555-555555555501",
+              "account_id": "44444444-4444-4444-8444-444444444499",
+              "last_seq": "16"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "sync_round_response",
+      "schema": "SyncRoundResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/sync/rounds",
+      "payload": {
+        "sync_round_id": "66666666-6666-4666-8666-666666666601",
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "sync_epoch": "1",
+        "user_high_watermark": "25",
+        "ledgers": [
+          {
+            "ledger_id": "22222222-2222-4222-8222-222222222222",
+            "membership_epoch": "1",
+            "content_epoch": "1",
+            "ledger_version": "42",
+            "high_watermark": "105"
+          }
+        ],
+        "account_balance_versions": {
+          "44444444-4444-4444-8444-444444444401": "7"
+        },
+        "expires_at": "2026-03-15T10:35:00+08:00"
+      }
+    },
+    {
+      "id": "sync_pull_user_response_form3_and_form4",
+      "schema": "SyncPullUserResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/sync/pull/user",
+      "payload": {
+        "snapshot_id": "77777777-7777-4777-8777-777777777701",
+        "sync_round_id": "66666666-6666-4666-8666-666666666601",
+        "scope": "user",
+        "sync_epoch": "1",
+        "high_watermark": "25",
+        "latest_seq": "25",
+        "expires_at": "2026-03-15T10:35:00+08:00",
+        "has_more": false,
+        "next_page_token": null,
+        "account_balance_versions": {
+          "44444444-4444-4444-8444-444444444401": "7"
+        },
+        "items": [
+          {
+            "entity_type": "transaction",
+            "seq": "24",
+            "deleted": false,
+            "record": {
+              "id": "55555555-5555-4555-8555-555555555503",
+              "scope": "user",
+              "owner_user_id": "11111111-1111-4111-8111-111111111111",
+              "ledger_id": "22222222-2222-4222-8222-222222222222",
+              "author_detached": false,
+              "account_masked": false,
+              "type": "transfer",
+              "amount_cent": 10000,
+              "account_id": "44444444-4444-4444-8444-444444444401",
+              "to_account_id": "44444444-4444-4444-8444-444444444402",
+              "category_id": null,
+              "original_transaction_id": null,
+              "recurring_task_id": null,
+              "planned_occurrence": null,
+              "saving_plan_id": "88888888-8888-4888-8888-888888888801",
+              "origin_ledger_id": null,
+              "origin_transaction_id": null,
+              "detached_ledger_name": null,
+              "detached_category_name": null,
+              "detached_at": null,
+              "note": "形态3个人互转存入计划",
+              "source": "manual",
+              "import_source_id": null,
+              "biz_date": "2026-03-10",
+              "biz_time": "14:00",
+              "created_by": "11111111-1111-4111-8111-111111111111",
+              "created_at": "2026-03-10T14:00:00+08:00",
+              "updated_at": "2026-03-10T14:00:00+08:00",
+              "deleted_at": null,
+              "last_seq": "24"
+            }
+          },
+          {
+            "entity_type": "transaction",
+            "seq": "25",
+            "deleted": false,
+            "record": {
+              "id": "55555555-5555-4555-8555-555555555504",
+              "scope": "user",
+              "owner_user_id": "11111111-1111-4111-8111-111111111111",
+              "ledger_id": null,
+              "author_detached": false,
+              "account_masked": false,
+              "type": "income",
+              "amount_cent": 30000,
+              "account_id": "44444444-4444-4444-8444-444444444401",
+              "to_account_id": null,
+              "category_id": null,
+              "original_transaction_id": null,
+              "recurring_task_id": null,
+              "planned_occurrence": null,
+              "saving_plan_id": "88888888-8888-4888-8888-888888888801",
+              "origin_ledger_id": "22222222-2222-4222-8222-222222222299",
+              "origin_transaction_id": "55555555-5555-4555-8555-555555555599",
+              "detached_ledger_name": "家庭共享账本",
+              "detached_category_name": "工资",
+              "detached_at": "2026-03-14T18:00:00+08:00",
+              "note": "形态4离队个人归档并继承存钱计划",
+              "source": "manual",
+              "import_source_id": null,
+              "biz_date": "2026-03-05",
+              "biz_time": "09:00",
+              "created_by": "11111111-1111-4111-8111-111111111111",
+              "created_at": "2026-03-05T09:00:00+08:00",
+              "updated_at": "2026-03-14T18:00:00+08:00",
+              "deleted_at": null,
+              "last_seq": "25"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "sync_pull_ledger_response_form1_masked_and_form2",
+      "schema": "SyncPullLedgerResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/sync/pull/ledger",
+      "payload": {
+        "snapshot_id": "77777777-7777-4777-8777-777777777702",
+        "sync_round_id": "66666666-6666-4666-8666-666666666601",
+        "scope": "ledger",
+        "ledger_id": "22222222-2222-4222-8222-222222222222",
+        "sync_epoch": "1",
+        "membership_epoch": "1",
+        "content_epoch": "1",
+        "ledger_version": "42",
+        "high_watermark": "105",
+        "latest_seq": "105",
+        "expires_at": "2026-03-15T10:35:00+08:00",
+        "has_more": false,
+        "next_page_token": null,
+        "items": [
+          {
+            "entity_type": "transaction",
+            "seq": "103",
+            "deleted": false,
+            "record": {
+              "id": "55555555-5555-4555-8555-555555555511",
+              "scope": "ledger",
+              "owner_user_id": "11111111-1111-4111-8111-111111111111",
+              "ledger_id": "22222222-2222-4222-8222-222222222222",
+              "author_detached": false,
+              "account_masked": false,
+              "type": "expense",
+              "amount_cent": 99999999999,
+              "account_id": "44444444-4444-4444-8444-444444444401",
+              "to_account_id": null,
+              "category_id": "99999999-9999-4999-8999-999999999901",
+              "original_transaction_id": null,
+              "recurring_task_id": null,
+              "planned_occurrence": null,
+              "saving_plan_id": null,
+              "origin_ledger_id": null,
+              "origin_transaction_id": null,
+              "detached_ledger_name": null,
+              "detached_category_name": null,
+              "detached_at": null,
+              "note": "形态1本人正常账本支出（最大单笔金额边界）",
+              "source": "manual",
+              "import_source_id": null,
+              "biz_date": "2026-03-10",
+              "biz_time": "12:00",
+              "created_by": "11111111-1111-4111-8111-111111111111",
+              "created_at": "2026-03-10T12:00:00+08:00",
+              "updated_at": "2026-03-10T12:00:00+08:00",
+              "deleted_at": null,
+              "last_seq": "103"
+            }
+          },
+          {
+            "entity_type": "transaction",
+            "seq": "104",
+            "deleted": false,
+            "record": {
+              "id": "55555555-5555-4555-8555-555555555512",
+              "scope": "ledger",
+              "owner_user_id": "11111111-1111-4111-8111-111111111122",
+              "ledger_id": "22222222-2222-4222-8222-222222222222",
+              "author_detached": false,
+              "account_masked": true,
+              "type": "expense",
+              "amount_cent": 4500,
+              "account_id": null,
+              "to_account_id": null,
+              "category_id": "99999999-9999-4999-8999-999999999901",
+              "original_transaction_id": null,
+              "recurring_task_id": null,
+              "planned_occurrence": null,
+              "saving_plan_id": null,
+              "origin_ledger_id": null,
+              "origin_transaction_id": null,
+              "detached_ledger_name": null,
+              "detached_category_name": null,
+              "detached_at": null,
+              "note": "共享账本他人流水脱敏投影",
+              "source": "manual",
+              "import_source_id": null,
+              "biz_date": "2026-03-11",
+              "biz_time": "19:30",
+              "created_by": "11111111-1111-4111-8111-111111111122",
+              "created_at": "2026-03-11T19:30:00+08:00",
+              "updated_at": "2026-03-11T19:30:00+08:00",
+              "deleted_at": null,
+              "last_seq": "104"
+            }
+          },
+          {
+            "entity_type": "transaction",
+            "seq": "105",
+            "deleted": false,
+            "record": {
+              "id": "55555555-5555-4555-8555-555555555513",
+              "scope": "ledger",
+              "owner_user_id": "11111111-1111-4111-8111-111111111133",
+              "ledger_id": "22222222-2222-4222-8222-222222222222",
+              "author_detached": true,
+              "account_masked": false,
+              "type": "expense",
+              "amount_cent": 8800,
+              "account_id": null,
+              "to_account_id": null,
+              "category_id": "99999999-9999-4999-8999-999999999901",
+              "original_transaction_id": null,
+              "recurring_task_id": null,
+              "planned_occurrence": null,
+              "saving_plan_id": null,
+              "origin_ledger_id": null,
+              "origin_transaction_id": null,
+              "detached_ledger_name": null,
+              "detached_category_name": null,
+              "detached_at": null,
+              "note": "形态2已退出成员冻结只读历史",
+              "source": "manual",
+              "import_source_id": null,
+              "biz_date": "2026-03-01",
+              "biz_time": null,
+              "created_by": "11111111-1111-4111-8111-111111111133",
+              "created_at": "2026-03-01T10:00:00+08:00",
+              "updated_at": "2026-03-12T10:00:00+08:00",
+              "deleted_at": null,
+              "last_seq": "105"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "cmd_class1_create_ledger",
+      "schema": "CreateLedgerCommandRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/ledgers",
+      "payload": {
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "sync_epoch": "1",
+        "command_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+        "name": "旅行账本",
+        "ledger_type": "travel",
+        "cover_key": "cover_ocean_wave"
+      }
+    },
+    {
+      "id": "cmd_class2_join_ledger",
+      "schema": "JoinLedgerCommandRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/ledgers/join",
+      "payload": {
+        "sync_epoch": "1",
+        "command_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02",
+        "invite_code": "LEDGER-JOIN-XYZ9"
+      }
+    },
+    {
+      "id": "cmd_class3_update_ledger",
+      "schema": "UpdateLedgerCommandRequest",
+      "direction": "request",
+      "endpoint": "PATCH /api/v1/ledgers/{ledger_id}",
+      "payload": {
+        "command_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03",
+        "sync_epoch": "1",
+        "membership_epoch": "1",
+        "expected_ledger_version": "42",
+        "name": "家庭日常账本",
+        "cover_key": "cover_sunset_glass",
+        "ledger_type": "family"
+      }
+    },
+    {
+      "id": "cmd_class4_clear_or_delete_ledger",
+      "schema": "DestructiveLedgerCommandRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/ledgers/{ledger_id}/clear-transactions",
+      "payload": {
+        "command_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa04",
+        "sync_epoch": "1",
+        "membership_epoch": "1",
+        "expected_ledger_version": "42",
+        "content_epoch": "1"
+      }
+    },
+    {
+      "id": "cmd_class5_migrate_ledger",
+      "schema": "MigrateLedgerCommandRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/ledgers/{ledger_id}/migrate",
+      "payload": {
+        "command_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa05",
+        "sync_epoch": "1",
+        "target_ledger_id": "22222222-2222-4222-8222-222222222233",
+        "source_membership_epoch": "1",
+        "source_expected_ledger_version": "42",
+        "source_content_epoch": "1",
+        "target_membership_epoch": "1",
+        "target_expected_ledger_version": "10",
+        "target_content_epoch": "1",
+        "unarchive_matching_target_categories": true
+      }
+    },
+    {
+      "id": "reconciliation_create_request",
+      "schema": "CreateAccountAdjustmentRequest",
+      "direction": "request",
+      "endpoint": "POST /api/v1/accounts/{account_id}/adjustments",
+      "payload": {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01",
+        "command_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02",
+        "instance_id": "00000000-0000-4000-8000-000000000001",
+        "sync_epoch": "1",
+        "sync_round_id": "66666666-6666-4666-8666-666666666601",
+        "target_balance_cent": "0",
+        "effective_date": "2026-03-10",
+        "reason": "信用卡清零对账",
+        "baseline_account_version": "7"
+      }
+    },
+    {
+      "id": "reconciliation_create_response",
+      "schema": "AccountAdjustmentResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/accounts/{account_id}/adjustments",
+      "payload": {
+        "adjustment": {
+          "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01",
+          "user_id": "11111111-1111-4111-8111-111111111111",
+          "account_id": "44444444-4444-4444-8444-444444444401",
+          "delta_cent": "10000",
+          "target_balance_cent": "0",
+          "effective_date": "2026-03-10",
+          "reason": "信用卡清零对账",
+          "baseline_account_version": "7",
+          "created_at": "2026-03-10T09:00:00+08:00",
+          "updated_at": "2026-03-10T09:00:00+08:00",
+          "deleted_at": null,
+          "last_seq": "26"
+        },
+        "new_account_balance_version": "8"
+      }
+    },
+    {
+      "id": "saving_plan_dto",
+      "schema": "SavingPlanDto",
+      "direction": "response",
+      "endpoint": "POST /api/v1/saving-plans",
+      "payload": {
+        "id": "88888888-8888-4888-8888-888888888801",
+        "user_id": "11111111-1111-4111-8111-111111111111",
+        "name": "应急基金",
+        "icon": "shield_savings",
+        "target_amount_cent": 1000000,
+        "account_id": "44444444-4444-4444-8444-444444444401",
+        "start_date": "2026-01-01",
+        "end_date": "2026-12-31",
+        "status": "active",
+        "created_at": "2026-01-01T08:00:00+08:00",
+        "updated_at": "2026-01-01T08:00:00+08:00",
+        "deleted_at": null,
+        "last_seq": "10"
+      }
+    },
+    {
+      "id": "recurring_task_detached_paused_dto",
+      "schema": "RecurringTaskDto",
+      "direction": "response",
+      "endpoint": "GET /api/v1/recurring-tasks",
+      "payload": {
+        "id": "cccccccc-cccc-4ccc-8ccc-cccccccccc01",
+        "user_id": "11111111-1111-4111-8111-111111111111",
+        "name": "每月房租",
+        "ledger_id": null,
+        "detached_ledger_name": "家庭共享账本",
+        "detached_category_name": "住房",
+        "txn_template": {
+          "type": "expense",
+          "amount_cent": 350000,
+          "account_id": "44444444-4444-4444-8444-444444444401",
+          "to_account_id": null,
+          "category_id": null,
+          "note": "月度房租"
+        },
+        "rule": {
+          "frequency": "monthly",
+          "day_of_week": null,
+          "day_of_month": 28,
+          "month_of_year": null,
+          "day_of_year_month": null
+        },
+        "start_date": "2026-01-28",
+        "end_date": null,
+        "enabled": false,
+        "next_run_at": "2026-03-28",
+        "last_generated_occurrence": "2026-02-28",
+        "paused_reason": "ledger_deleted",
+        "created_at": "2026-01-01T08:00:00+08:00",
+        "updated_at": "2026-03-14T18:00:00+08:00",
+        "deleted_at": null,
+        "last_seq": "27"
+      }
+    },
+    {
+      "id": "csv_precheck_response_with_errors",
+      "schema": "CsvPrecheckResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/ledgers/{ledger_id}/csv/precheck",
+      "payload": {
+        "can_import": false,
+        "total_data_rows": 7,
+        "insert_count": 3,
+        "skip_duplicate_count": 2,
+        "error_count": 2,
+        "requires_unkeyed_confirmation": false,
+        "unkeyed_row_count": 0,
+        "opening_date_warnings": [
+          {
+            "account_id": "11111111-1111-4111-8111-111111111111",
+            "account_name": "储蓄卡",
+            "current_opening_effective_date": "2026-03-01",
+            "earliest_import_biz_date": "2026-02-15",
+            "current_opening_balance_cent": 100000,
+            "affected_line_numbers": [2],
+            "balance_before_shift_cent": "100000",
+            "balance_if_keep_opening_cent": "98000",
+            "suggested_opening_balance_cent": "102000",
+            "csv_rows_delta_cent": "-2000"
+          }
+        ],
+        "errors": [
+          {
+            "line_number": 4,
+            "field": "account_name",
+            "error_code": "CSV_SHARED_MASKED_EXPORT_NOT_IMPORTABLE",
+            "message": "第 4 行为共享账本脱敏导出行，禁止盲目导入并归属当前用户"
+          },
+          {
+            "line_number": 8,
+            "field": "refund_original_key",
+            "error_code": "CSV_DUPLICATE_KEY_FIELD_MISMATCH",
+            "message": "第 8 行命中相同 effective_key，但退款原单标识与库内记录不一致"
+          }
+        ]
+      }
+    },
+    {
+      "id": "csv_import_response",
+      "schema": "CsvImportResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/ledgers/{ledger_id}/csv/import",
+      "payload": {
+        "command_id": "dddddddd-dddd-4ddd-8ddd-dddddddddd01",
+        "idempotent_replay": false,
+        "inserted_count": 4,
+        "skipped_duplicate_count": 0,
+        "assigned_seq_start": "106",
+        "assigned_seq_end": "109",
+        "new_ledger_version": "43",
+        "account_balance_versions": {
+          "44444444-4444-4444-8444-444444444401": "9"
+        }
+      }
+    },
+    {
+      "id": "error_non_retryable_reconcile_mismatch",
+      "schema": "ErrorResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/accounts/{account_id}/adjustments",
+      "payload": {
+        "error_code": "ACCOUNT_BALANCE_VERSION_MISMATCH",
+        "message": "账户余额基线已变更，请先同步最新账单后重新核对余额",
+        "retryable": false,
+        "request_id": "req-20260315-0001",
+        "timestamp": "2026-03-15T10:40:00+08:00",
+        "details": {
+          "expected_baseline_account_version": "5",
+          "current_account_balance_version": "6"
+        }
+      }
+    },
+    {
+      "id": "error_retryable_lock_timeout",
+      "schema": "ErrorResponse",
+      "direction": "response",
+      "endpoint": "POST /api/v1/sync/push",
+      "payload": {
+        "error_code": "LOCK_TIMEOUT",
+        "message": "并发写入锁超时，请稍后自动重试",
+        "retryable": true,
+        "request_id": "req-20260315-0002",
+        "timestamp": "2026-03-15T10:41:00+08:00",
+        "details": null
+      }
+    }
+  ]
+}

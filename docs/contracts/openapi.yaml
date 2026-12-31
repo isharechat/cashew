@@ -1,0 +1,5448 @@
+openapi: 3.1.0
+info:
+  title: Cashew (金小满) v1.0 Dual-Domain HTTP API Contract
+  version: 1.0.0
+  description: |
+    Authoritative dual-domain HTTP JSON contract shared by Cashew Server
+    (Spring Boot 4.1.4 / Java 21 / PostgreSQL 16) and Cashew Client
+    (Flutter 3.50.3 / Dart 3.14.3 / drift 2.36.0).
+
+    Core Transport Conventions (docs/design.md §2, §4, §5, §6, §7, §8, §10, §13):
+    - All JSON property names are strictly `snake_case`.
+    - Currency is fixed to `CNY`; business timezone is fixed to `Asia/Shanghai`.
+    - Single-record monetary values use exact integer cents (`BIGINT`, max `99,999,999,999` cents = ¥999,999,999.99).
+    - 64-bit monotonic sequences, versions, epochs (`*_seq`, `*_version`, `*_epoch`, `high_watermark`, `latest_seq`)
+      are serialized as canonical base-10 unsigned decimal strings (`Uint64String`) to prevent IEEE-754 precision loss.
+    - 64-bit signed aggregate cent totals and reconciliation balances/deltas (`target_balance_cent`, `delta_cent`,
+      `current_balance_cent`) are serialized as canonical base-10 signed decimal strings (`SignedInt64String`).
+    - Business calendar dates use `YYYY-MM-DD` (`BizDate`); minute-precision local times use `HH:mm` (`BizTime`);
+      system audit timestamps use ISO-8601 with explicit timezone offset or `Z` (`IsoTimestamp`).
+    - All protected endpoints require Bearer JWT (`Authorization: Bearer <access_token>`) and enforce live
+      `auth_epoch` + database authorization checks on every request (never trusting stale JWT roles).
+
+servers:
+  - url: https://cashew.example.com
+    description: Self-hosted HTTPS reverse-proxy deployment endpoint
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Meta
+    description: Server instance identity, protocol version negotiation, and health
+  - name: Auth
+    description: Registration, login, rotating revocable refresh tokens, password security
+  - name: AdminInvites
+    description: Administrator-managed registration invite codes
+  - name: Sync
+    description: Dual-domain handshake, entity-dependency push, consistent sync_round_id bounded snapshot pull
+  - name: Ledgers
+    description: Online idempotent ledger lifecycle, membership, hiding, clear, delete, and migration commands
+  - name: Accounts
+    description: Personal-domain accounts, credit card opening split confirmation, and online reconciliation
+  - name: Categories
+    description: Ledger-domain two-level expense/income categories
+  - name: Transactions
+    description: Direct transaction CRUD mirroring sync push domain invariants
+  - name: SavingPlans
+    description: Personal-domain saving plans
+  - name: RecurringTasks
+    description: Personal-domain recurring task configurations (server cron is sole generator)
+  - name: Csv
+    description: RFC 4180 CSV precheck, atomic 5000-row import, formula-safe and privacy-masked export
+
+paths:
+  # ===========================================================================
+  # 1. Meta & Discovery (Public)
+  # ===========================================================================
+  /api/v1/meta:
+    get:
+      tags: [Meta]
+      operationId: getMeta
+      summary: Public server instance identity, protocol compatibility, and health check
+      security: []
+      responses:
+        "200":
+          description: Server metadata and health status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MetaResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
+  # ===========================================================================
+  # 2. Authentication & Session Lifecycle
+  # ===========================================================================
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerUser
+      summary: Register account with email/password/nickname (+ invite code unless open registration) and atomically create initial daily ledger
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Account and initial ledger created atomically
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthRegisterResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: loginUser
+      summary: Authenticate with email and password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authenticated session tokens and server instance/epoch metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokenResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshTokens
+      summary: Rotate refresh token and issue fresh access + refresh tokens
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshTokenRequest"
+      responses:
+        "200":
+          description: Rotated tokens
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokenResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logoutUser
+      summary: Revoke current device refresh token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LogoutRequest"
+      responses:
+        "200":
+          description: Session revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimpleSuccessResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Get authenticated user profile (created_at drives days-used derivation)
+      responses:
+        "200":
+          description: Current user profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfileResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/v1/auth/change-password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change password and revoke all device refresh tokens for this user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+      responses:
+        "200":
+          description: Password updated and all device sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangePasswordResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  # ===========================================================================
+  # 3. Admin Registration Invite Codes
+  # ===========================================================================
+  /api/v1/admin/registration-invites:
+    get:
+      tags: [AdminInvites]
+      operationId: listRegistrationInvites
+      summary: List registration invite codes (admin only)
+      responses:
+        "200":
+          description: Registration invite code list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegistrationInviteListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+    post:
+      tags: [AdminInvites]
+      operationId: createRegistrationInvite
+      summary: Create reusable registration invite code (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRegistrationInviteRequest"
+      responses:
+        "201":
+          description: Registration invite created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegistrationInviteDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/admin/registration-invites/{invite_id}/revoke:
+    post:
+      tags: [AdminInvites]
+      operationId: revokeRegistrationInvite
+      summary: Revoke registration invite code (admin only)
+      parameters:
+        - $ref: "#/components/parameters/InviteIdParam"
+      responses:
+        "200":
+          description: Registration invite revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegistrationInviteDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  # ===========================================================================
+  # 4. Dual-Domain Sync Protocol
+  # ===========================================================================
+  /api/v1/sync/handshake:
+    post:
+      tags: [Sync]
+      operationId: syncHandshake
+      summary: Validate instance_id, protocol version, auth_epoch, sync_epoch and return active ledger manifest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncHandshakeRequest"
+      responses:
+        "200":
+          description: Active sync state and ledger manifest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncHandshakeResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "426":
+          $ref: "#/components/responses/UpgradeRequiredError"
+
+  /api/v1/sync/push:
+    post:
+      tags: [Sync]
+      operationId: syncPush
+      summary: Push up to 100 entity-dependency-ordered mutations with per-item execution, idempotency, and unified lock order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncPushRequest"
+      responses:
+        "200":
+          description: Per-mutation receipts (push receipts must NEVER advance client pull cursors)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncPushResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/sync/rounds:
+    post:
+      tags: [Sync]
+      operationId: openSyncRound
+      summary: Open single PostgreSQL consistent-view sync_round_id freezing user_seq, ledger version vectors, and account_balance_versions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenSyncRoundRequest"
+      responses:
+        "201":
+          description: Consistent sync round snapshot metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncRoundResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/sync/pull/user:
+    post:
+      tags: [Sync]
+      operationId: syncPullUserScope
+      summary: Pull bounded user-scope snapshot page (<= 500 items) bound to sync_round_id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncPullUserRequest"
+      responses:
+        "200":
+          description: Bounded user-scope page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncPullUserResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "410":
+          $ref: "#/components/responses/GoneError"
+
+  /api/v1/sync/pull/ledger:
+    post:
+      tags: [Sync]
+      operationId: syncPullLedgerScope
+      summary: Pull bounded ledger-scope snapshot page (<= 500 items) bound to sync_round_id with per-page re-authorization and privacy masking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncPullLedgerRequest"
+      responses:
+        "200":
+          description: Bounded ledger-scope page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncPullLedgerResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "410":
+          $ref: "#/components/responses/GoneError"
+
+  # ===========================================================================
+  # 5. Ledgers & Tiered Idempotent Online Commands (5 Classes)
+  # ===========================================================================
+  /api/v1/ledgers:
+    get:
+      tags: [Ledgers]
+      operationId: listLedgers
+      summary: List ledgers where current user is an active member (includes personal hidden_at)
+      responses:
+        "200":
+          description: Active ledger memberships
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    post:
+      tags: [Ledgers]
+      operationId: createLedger
+      summary: "[Command Class 1] Create ledger with preset 2-level categories (requires instance_id, sync_epoch, command_id)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateLedgerCommandRequest"
+      responses:
+        "201":
+          description: Ledger created (or idempotent replay summary)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/join:
+    post:
+      tags: [Ledgers]
+      operationId: joinLedgerByInvite
+      summary: "[Command Class 2] Join shared ledger via invite code (requires invite_code, sync_epoch, command_id)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JoinLedgerCommandRequest"
+      responses:
+        "200":
+          description: Joined ledger with freshly issued membership_epoch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}:
+    patch:
+      tags: [Ledgers]
+      operationId: updateLedgerMetadata
+      summary: "[Command Class 3] Owner updates ledger name/cover_key/ledger_type without overwriting categories"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateLedgerCommandRequest"
+      responses:
+        "200":
+          description: Ledger updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/hide:
+    post:
+      tags: [Ledgers]
+      operationId: setLedgerHidden
+      summary: "[Command Class 3] Toggle personal ledger_member.hidden_at without affecting other members or balances"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HideLedgerCommandRequest"
+      responses:
+        "200":
+          description: Personal hidden preference updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/members:
+    get:
+      tags: [Ledgers]
+      operationId: listLedgerMembers
+      summary: List active members and roles of a ledger
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: Ledger members
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerMemberListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/ledgers/{ledger_id}/accounts:
+    get:
+      tags: [Ledgers]
+      operationId: listLedgerBoundAccounts
+      summary: List accounts bound to a ledger (includes read-only real balance & credit limit for member accounts)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: Ledger bound accounts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerBoundAccountListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+    post:
+      tags: [Ledgers]
+      operationId: bindLedgerAccount
+      summary: "[Command Class 3] Bind caller's own active personal account to a ledger"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BindLedgerAccountCommandRequest"
+      responses:
+        "200":
+          description: Account bound to ledger (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerBoundAccountCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/accounts/{account_id}/unbind:
+    post:
+      tags: [Ledgers]
+      operationId: unbindLedgerAccount
+      summary: "[Command Class 3] Unbind an account from a ledger (account owner or ledger owner)"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+        - $ref: "#/components/parameters/AccountIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UnbindLedgerAccountCommandRequest"
+      responses:
+        "200":
+          description: Account unbound from ledger (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerBoundAccountCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/invites:
+    get:
+      tags: [Ledgers]
+      operationId: listLedgerInvites
+      summary: Owner lists ledger invite codes
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: Ledger invites
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerInviteListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+    post:
+      tags: [Ledgers]
+      operationId: createLedgerInvite
+      summary: "[Command Class 3] Owner generates reusable ledger invite code"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateLedgerInviteCommandRequest"
+      responses:
+        "201":
+          description: Ledger invite created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerInviteCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/invites/{invite_id}/revoke:
+    post:
+      tags: [Ledgers]
+      operationId: revokeLedgerInvite
+      summary: "[Command Class 3] Owner revokes ledger invite code"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+        - $ref: "#/components/parameters/InviteIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StandardLedgerCommandBase"
+      responses:
+        "200":
+          description: Ledger invite revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerInviteCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/members/{target_user_id}/remove:
+    post:
+      tags: [Ledgers]
+      operationId: removeLedgerMember
+      summary: "[Command Class 3] Owner removes member; single-tx archives private txns (Form 4), detaches transfers, pauses recurring tasks, freezes ledger copies (Form 2)"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+        - $ref: "#/components/parameters/TargetUserIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StandardLedgerCommandBase"
+      responses:
+        "200":
+          description: Member removed and personal archive completed atomically
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MembershipMutationCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/leave:
+    post:
+      tags: [Ledgers]
+      operationId: leaveLedger
+      summary: "[Command Class 3] Member voluntarily leaves ledger (blocked for last owner); single-tx archives personal records; safe idempotent replay after exit"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StandardLedgerCommandBase"
+      responses:
+        "200":
+          description: Left ledger safely (idempotent replay returns summary without privileged ledger data)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MembershipMutationCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/transfer-ownership:
+    post:
+      tags: [Ledgers]
+      operationId: transferLedgerOwnership
+      summary: "[Command Class 3] Single-tx transfer of owner role to another active member"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferOwnershipCommandRequest"
+      responses:
+        "200":
+          description: Ownership transferred
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/clear-transactions/preview:
+    post:
+      tags: [Ledgers]
+      operationId: previewClearLedgerTransactions
+      summary: Preview impact of clearing all transactions in a ledger and obtain version/content_epoch confirmation tokens
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: Clear impact preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearLedgerPreviewResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/ledgers/{ledger_id}/clear-transactions:
+    post:
+      tags: [Ledgers]
+      operationId: clearLedgerTransactions
+      summary: "[Command Class 4] Idempotently soft-delete all ledger txns, detach operator transfers, bump ledger_version + content_epoch + account_balance_versions"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DestructiveLedgerCommandRequest"
+      responses:
+        "200":
+          description: Ledger transactions cleared (or safe idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearLedgerCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/delete/preview:
+    post:
+      tags: [Ledgers]
+      operationId: previewDeleteLedger
+      summary: Preview impact of deleting ledger across all members (including zero-txn members with transfers or recurring tasks)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: Delete impact preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteLedgerPreviewResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/ledgers/{ledger_id}/delete:
+    post:
+      tags: [Ledgers]
+      operationId: deleteLedger
+      summary: "[Command Class 4] Idempotently delete ledger, archiving all members' private txns, detaching transfers, pausing recurring tasks in one transaction"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DestructiveLedgerCommandRequest"
+      responses:
+        "200":
+          description: Ledger deleted safely (or idempotent replay summary without deleted details)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteLedgerCommandResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/migrate/preview:
+    post:
+      tags: [Ledgers]
+      operationId: previewMigrateLedger
+      summary: Preview impact of migrating source ledger A into target ledger B (owner of both, A != B)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MigrateLedgerPreviewRequest"
+      responses:
+        "200":
+          description: Migration impact preview with both A and B version/epoch tokens
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MigrateLedgerPreviewResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/ledgers/{ledger_id}/migrate:
+    post:
+      tags: [Ledgers]
+      operationId: migrateLedger
+      summary: "[Command Class 5] Atomically migrate all txns from ledger A to ledger B with dual-ledger version/epoch preconditions and zero net account balance change"
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MigrateLedgerCommandRequest"
+      responses:
+        "200":
+          description: Migration completed atomically (or safe idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MigrateLedgerCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  # ===========================================================================
+  # 6. Personal Accounts, Credit Card Opening Split & Online Reconciliation
+  # ===========================================================================
+  /api/v1/accounts:
+    get:
+      tags: [Accounts]
+      operationId: listAccounts
+      summary: List personal-domain accounts belonging to current user
+      responses:
+        "200":
+          description: User's personal accounts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    post:
+      tags: [Accounts]
+      operationId: createAccount
+      summary: Create personal-domain account (locks user_seq_counter; 0-balance -> null opening_effective_date, non-zero -> client creation biz_date)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAccountRequest"
+      responses:
+        "201":
+          description: Account created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/accounts/{account_id}:
+    patch:
+      tags: [Accounts]
+      operationId: updateAccount
+      summary: Update personal account metadata or opening balance (opening balance change bumps account_balance_version; metadata-only change bumps last_seq only)
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateAccountRequest"
+      responses:
+        "200":
+          description: Account updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+    delete:
+      tags: [Accounts]
+      operationId: deleteAccount
+      summary: Soft-delete unreferenced account (rejected with ENTITY_REFERENCED_ARCHIVE_ONLY if referenced by txns, adjustments, saving plans, or recurring tasks)
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OptimisticDeleteRequest"
+      responses:
+        "200":
+          description: Account soft-deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/accounts/{account_id}/archive:
+    post:
+      tags: [Accounts]
+      operationId: archiveAccount
+      summary: Archive personal account (blocks new references, auto-pauses recurring tasks, retains historical balance)
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArchiveEntityRequest"
+      responses:
+        "200":
+          description: Account archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/accounts/{account_id}/credit-card-split:
+    post:
+      tags: [Accounts]
+      operationId: confirmCreditCardOpeningSplit
+      summary: Confirm credit card opening billed debt split (0 <= opening_billed_debt_cent <= max(0, -opening_balance_cent))
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConfirmCreditCardSplitRequest"
+      responses:
+        "200":
+          description: Credit card debt baseline confirmed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/accounts/{account_id}/adjustments:
+    get:
+      tags: [Accounts]
+      operationId: listAccountAdjustments
+      summary: List reconciliation adjustments for a personal account
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+      responses:
+        "200":
+          description: Reconciliation adjustments
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountAdjustmentListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    post:
+      tags: [Accounts]
+      operationId: createAccountAdjustment
+      summary: Online target-balance reconciliation (server recomputes delta_cent under lock; stale baseline_account_version is non-overridable 409)
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAccountAdjustmentRequest"
+      responses:
+        "201":
+          description: Adjustment created and account_balance_version incremented
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountAdjustmentResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/accounts/{account_id}/adjustments/{adjustment_id}:
+    delete:
+      tags: [Accounts]
+      operationId: deleteAccountAdjustment
+      summary: Soft-delete reconciliation adjustment (adjustments are immutable; soft-delete bumps account_balance_version and user_seq)
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+        - $ref: "#/components/parameters/AdjustmentIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteAccountAdjustmentRequest"
+      responses:
+        "200":
+          description: Adjustment soft-deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountAdjustmentResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  # ===========================================================================
+  # 7. Categories (Ledger Scope)
+  # ===========================================================================
+  /api/v1/ledgers/{ledger_id}/categories:
+    get:
+      tags: [Categories]
+      operationId: listLedgerCategories
+      summary: List two-level expense/income categories of a ledger
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: Ledger categories
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoryListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+    post:
+      tags: [Categories]
+      operationId: createLedgerCategory
+      summary: Owner creates level-1 or level-2 category (enforcing UNIQUE NULLS NOT DISTINCT on level-1 names)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCategoryRequest"
+      responses:
+        "201":
+          description: Category created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoryDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/categories/{category_id}:
+    patch:
+      tags: [Categories]
+      operationId: updateLedgerCategory
+      summary: Owner updates category name/icon/sort (forbids cycles, level-3 nesting, demoting parent with children)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+        - $ref: "#/components/parameters/CategoryIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateCategoryRequest"
+      responses:
+        "200":
+          description: Category updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoryDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+    delete:
+      tags: [Categories]
+      operationId: deleteLedgerCategory
+      summary: Owner soft-deletes category only when having zero active sub-categories and zero references from txns/recurring tasks
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+        - $ref: "#/components/parameters/CategoryIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LedgerOptimisticDeleteRequest"
+      responses:
+        "200":
+          description: Category soft-deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoryDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/categories/{category_id}/archive:
+    post:
+      tags: [Categories]
+      operationId: archiveLedgerCategory
+      summary: Owner archives category (cascades level-1 archive to active level-2 children and pauses affected recurring tasks)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+        - $ref: "#/components/parameters/CategoryIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LedgerArchiveEntityRequest"
+      responses:
+        "200":
+          description: Category archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoryArchiveResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  # ===========================================================================
+  # 8. Transactions (Direct Endpoints Sharing Sync Mutation Engine)
+  # ===========================================================================
+  /api/v1/ledgers/{ledger_id}/transactions:
+    get:
+      tags: [Transactions]
+      operationId: listLedgerTransactions
+      summary: List ledger-scope transactions (applies privacy masking for non-creators)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: Ledger transactions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/transactions:
+    post:
+      tags: [Transactions]
+      operationId: createTransaction
+      summary: Create expense/income/refund (ledger scope) or personal transfer (user scope) under unified lock order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTransactionRequest"
+      responses:
+        "201":
+          description: Transaction created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionMutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/transactions/{transaction_id}:
+    patch:
+      tags: [Transactions]
+      operationId: updateTransaction
+      summary: Update transaction (type immutable; creator-only; refund original_transaction_id immutable; respects refund headroom & frozen history)
+      parameters:
+        - $ref: "#/components/parameters/TransactionIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTransactionRequest"
+      responses:
+        "200":
+          description: Transaction updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionMutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+    delete:
+      tags: [Transactions]
+      operationId: deleteTransaction
+      summary: Soft-delete transaction (creator-only; blocks deleting expense with active refunds; restores headroom when deleting refund)
+      parameters:
+        - $ref: "#/components/parameters/TransactionIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteTransactionRequest"
+      responses:
+        "200":
+          description: Transaction soft-deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionMutationResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  # ===========================================================================
+  # 9. Saving Plans (Personal Scope)
+  # ===========================================================================
+  /api/v1/saving-plans:
+    get:
+      tags: [SavingPlans]
+      operationId: listSavingPlans
+      summary: List current user's personal saving plans
+      responses:
+        "200":
+          description: Saving plans
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SavingPlanListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    post:
+      tags: [SavingPlans]
+      operationId: createSavingPlan
+      summary: Create personal saving plan (per-user unique name, positive target_amount_cent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSavingPlanRequest"
+      responses:
+        "201":
+          description: Saving plan created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SavingPlanDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/saving-plans/{saving_plan_id}:
+    patch:
+      tags: [SavingPlans]
+      operationId: updateSavingPlan
+      summary: Update personal saving plan (rejects date/account edits that invalidate existing linked deposits)
+      parameters:
+        - $ref: "#/components/parameters/SavingPlanIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSavingPlanRequest"
+      responses:
+        "200":
+          description: Saving plan updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SavingPlanDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+    delete:
+      tags: [SavingPlans]
+      operationId: deleteSavingPlan
+      summary: Soft-delete saving plan (releases unique name after deletion)
+      parameters:
+        - $ref: "#/components/parameters/SavingPlanIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OptimisticDeleteRequest"
+      responses:
+        "200":
+          description: Saving plan soft-deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SavingPlanDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/saving-plans/{saving_plan_id}/archive:
+    post:
+      tags: [SavingPlans]
+      operationId: archiveSavingPlan
+      summary: Archive saving plan (retains history, stops new deposit associations)
+      parameters:
+        - $ref: "#/components/parameters/SavingPlanIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArchiveEntityRequest"
+      responses:
+        "200":
+          description: Saving plan archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SavingPlanDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  # ===========================================================================
+  # 10. Recurring Tasks (Personal Scope; Server Cron is Sole Generator)
+  # ===========================================================================
+  /api/v1/recurring-tasks:
+    get:
+      tags: [RecurringTasks]
+      operationId: listRecurringTasks
+      summary: List current user's personal recurring tasks
+      responses:
+        "200":
+          description: Recurring tasks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringTaskListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    post:
+      tags: [RecurringTasks]
+      operationId: createRecurringTask
+      summary: Create recurring task (disallows refund and saving_plan_id; validates referenced ledger membership_epoch/content_epoch)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRecurringTaskRequest"
+      responses:
+        "201":
+          description: Recurring task created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringTaskDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/recurring-tasks/{recurring_task_id}:
+    patch:
+      tags: [RecurringTasks]
+      operationId: updateRecurringTask
+      summary: Update recurring task configuration (never rewinds server execution position next_run_at/last_generated_occurrence)
+      parameters:
+        - $ref: "#/components/parameters/RecurringTaskIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRecurringTaskRequest"
+      responses:
+        "200":
+          description: Recurring task updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringTaskDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+    delete:
+      tags: [RecurringTasks]
+      operationId: deleteRecurringTask
+      summary: Soft-delete recurring task (retains recurring_occurrence_log permanently)
+      parameters:
+        - $ref: "#/components/parameters/RecurringTaskIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OptimisticDeleteRequest"
+      responses:
+        "200":
+          description: Recurring task soft-deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringTaskDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/recurring-tasks/{recurring_task_id}/pause:
+    post:
+      tags: [RecurringTasks]
+      operationId: pauseRecurringTask
+      summary: Manually pause recurring task (sets enabled=false, paused_reason=manual_pause)
+      parameters:
+        - $ref: "#/components/parameters/RecurringTaskIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecurringTaskStateChangeRequest"
+      responses:
+        "200":
+          description: Recurring task paused
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringTaskDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/recurring-tasks/{recurring_task_id}/resume:
+    post:
+      tags: [RecurringTasks]
+      operationId: resumeRecurringTask
+      summary: Resume paused recurring task (advances next_run_at to next valid date >= today without backfilling paused range)
+      parameters:
+        - $ref: "#/components/parameters/RecurringTaskIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecurringTaskStateChangeRequest"
+      responses:
+        "200":
+          description: Recurring task resumed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringTaskDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  # ===========================================================================
+  # 11. CSV Precheck, Atomic Import (<= 5000 rows), and Masked/Safe Export
+  # ===========================================================================
+  /api/v1/ledgers/{ledger_id}/csv/precheck:
+    post:
+      tags: [Csv]
+      operationId: precheckLedgerCsvImport
+      summary: Owner prechecks ledger CSV file (<= 5000 rows, full-file refund dependency graph, unified effective_key matching, full-field conflict check, reversible category path decoding)
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/CsvUploadForm"
+      responses:
+        "200":
+          description: Precheck report with exact line numbers for errors, skips, and warnings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CsvPrecheckResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/ledgers/{ledger_id}/csv/import:
+    post:
+      tags: [Csv]
+      operationId: importLedgerCsv
+      summary: Owner commits ledger CSV import (<= 5000 rows) in ONE transaction with seq+N segment reservation and lock re-validation
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/CsvLedgerImportForm"
+      responses:
+        "200":
+          description: Atomic CSV import summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CsvImportResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/ledgers/{ledger_id}/csv/export:
+    get:
+      tags: [Csv]
+      operationId: exportLedgerCsv
+      summary: Owner or member exports all non-deleted ledger txns with unified effective_key, formula-injection escaping, and other-member private account/plan masking
+      parameters:
+        - $ref: "#/components/parameters/LedgerIdParam"
+      responses:
+        "200":
+          description: UTF-8 RFC 4180 CSV file
+          content:
+            text/csv:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/personal/transfers/csv/precheck:
+    post:
+      tags: [Csv]
+      operationId: precheckPersonalTransfersCsvImport
+      summary: Precheck personal transfers CSV (validates linked_ledger_id disambiguation for duplicate ledger names and unified effective_key)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/CsvUploadForm"
+      responses:
+        "200":
+          description: Personal transfer CSV precheck report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CsvPrecheckResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/v1/personal/transfers/csv/import:
+    post:
+      tags: [Csv]
+      operationId: importPersonalTransfersCsv
+      summary: Atomically import personal transfers CSV (<= 5000 rows) with seq+N segment reservation
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/CsvPersonalImportForm"
+      responses:
+        "200":
+          description: Atomic personal transfer CSV import summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CsvImportResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/personal/transfers/csv/export:
+    get:
+      tags: [Csv]
+      operationId: exportPersonalTransfersCsv
+      summary: Export all non-deleted personal transfers (including optional linked_ledger_name and linked_ledger_id) with formula-injection protection
+      responses:
+        "200":
+          description: UTF-8 RFC 4180 CSV file
+          content:
+            text/csv:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+# =============================================================================
+# Reusable Components
+# =============================================================================
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access JWT verified against signing key AND persisted server auth_epoch
+
+  parameters:
+    LedgerIdParam:
+      name: ledger_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    AccountIdParam:
+      name: account_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    AdjustmentIdParam:
+      name: adjustment_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    CategoryIdParam:
+      name: category_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    TransactionIdParam:
+      name: transaction_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    SavingPlanIdParam:
+      name: saving_plan_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    RecurringTaskIdParam:
+      name: recurring_task_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    InviteIdParam:
+      name: invite_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    TargetUserIdParam:
+      name: target_user_id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Uuid"
+
+  responses:
+    BadRequestError:
+      description: Validation or business rule failure
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnauthorizedError:
+      description: Missing/invalid credentials, expired token, revoked refresh, or auth_epoch mismatch
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ForbiddenError:
+      description: Insufficient permissions (zero unauthorized object details leaked per §7.2)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFoundError:
+      description: Target resource does not exist or is invisible to caller
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ConflictError:
+      description: Optimistic concurrency, epoch/version mismatch, duplicate key, or constraint conflict
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    GoneError:
+      description: Bounded snapshot ticket expired or invalidated; restart full sync round
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UpgradeRequiredError:
+      description: Client version or protocol version unsupported by server
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServiceUnavailableError:
+      description: Server or PostgreSQL temporarily unavailable (retryable)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    # -------------------------------------------------------------------------
+    # Core Primitives & Enumerations
+    # -------------------------------------------------------------------------
+    Uuid:
+      type: string
+      format: uuid
+      pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+
+    BizDate:
+      type: string
+      format: date
+      pattern: "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+      description: Local business calendar date in fixed Asia/Shanghai timezone (YYYY-MM-DD)
+
+    BizTime:
+      type: string
+      pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+      description: Minute-precision local business time in Asia/Shanghai (HH:mm)
+
+    IsoTimestamp:
+      type: string
+      format: date-time
+      pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+      description: Absolute ISO-8601 timestamp with explicit timezone offset or Z
+
+    Uint64String:
+      type: string
+      format: int64
+      pattern: "^(0|[1-9][0-9]{0,18})$"
+      description: Canonical non-negative 64-bit integer serialized as decimal string (0 .. 9223372036854775807)
+
+    SignedInt64String:
+      type: string
+      format: int64
+      pattern: "^(0|-?[1-9][0-9]{0,18})$"
+      description: Canonical signed 64-bit integer serialized as decimal string (-9223372036854775808 .. 9223372036854775807)
+
+    PositiveAmountCent:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 99999999999
+      description: Positive single-record amount in integer cents (¥0.01 .. ¥999,999,999.99)
+
+    NonNegativeSingleAmountCent:
+      type: integer
+      format: int64
+      minimum: 0
+      maximum: 99999999999
+      description: Non-negative single-record amount in integer cents (¥0.00 .. ¥999,999,999.99)
+
+    SignedSingleAmountCent:
+      type: integer
+      format: int64
+      minimum: -99999999999
+      maximum: 99999999999
+      description: Signed single-record amount in integer cents (-¥999,999,999.99 .. +¥999,999,999.99)
+
+    CurrencyCode:
+      type: string
+      enum: ["CNY"]
+
+    TimezoneId:
+      type: string
+      enum: ["Asia/Shanghai"]
+
+    LedgerType:
+      type: string
+      enum: ["daily", "travel", "side_hustle", "family", "custom"]
+
+    LedgerRole:
+      type: string
+      enum: ["owner", "member"]
+
+    LedgerMemberStatus:
+      type: string
+      enum: ["active", "removed", "left"]
+
+    CategoryKind:
+      type: string
+      enum: ["expense", "income"]
+
+    AccountGroup:
+      type: string
+      enum: ["fund", "credit"]
+
+    AccountSubType:
+      type: string
+      enum:
+        - cash
+        - wechat
+        - alipay
+        - bank_card
+        - credit_card
+        - huabei
+        - jiebei
+        - jd_baitiao
+        - meituan_yuefu
+        - douyin_yuefu
+        - wechat_fenfu
+
+    DueDayRuleType:
+      type: string
+      enum: ["fixed_day", "days_after_statement"]
+
+    StatementDayInclusion:
+      type: string
+      enum: ["previous_cycle", "next_cycle"]
+
+    DebtBaselineState:
+      type: string
+      enum: ["pending_split", "confirmed"]
+
+    TransactionScope:
+      type: string
+      enum: ["ledger", "user"]
+
+    TransactionType:
+      type: string
+      enum: ["expense", "income", "transfer", "refund"]
+
+    TransactionSource:
+      type: string
+      enum: ["manual", "recurring", "csv"]
+
+    SavingPlanStatus:
+      type: string
+      enum: ["active", "archived"]
+
+    RecurringFrequency:
+      type: string
+      enum: ["daily", "weekly", "monthly", "yearly"]
+
+    RecurringPausedReason:
+      type: string
+      enum:
+        - manual_pause
+        - account_archived
+        - account_unbound
+        - category_archived
+        - ledger_deleted
+        - ledger_migrated
+        - ledger_revoked
+
+    SyncEntityType:
+      type: string
+      enum: ["account", "saving_plan", "recurring_task", "category", "transaction"]
+
+    SyncOperation:
+      type: string
+      enum: ["create", "update", "archive", "delete"]
+
+    SyncPushItemStatus:
+      type: string
+      enum: ["accepted", "idempotent_replay", "conflict", "rejected"]
+
+    ErrorCode:
+      type: string
+      enum:
+        - AUTH_INVALID_CREDENTIALS
+        - AUTH_TOKEN_EXPIRED
+        - AUTH_EPOCH_MISMATCH
+        - AUTH_REFRESH_REVOKED
+        - AUTH_REGISTRATION_CLOSED
+        - AUTH_INVITE_INVALID
+        - AUTH_EMAIL_ALREADY_EXISTS
+        - AUTH_FORBIDDEN
+        - PROTOCOL_VERSION_UNSUPPORTED
+        - INSTANCE_ID_MISMATCH
+        - SYNC_EPOCH_MISMATCH
+        - MEMBERSHIP_EPOCH_MISMATCH
+        - CONTENT_EPOCH_MISMATCH
+        - LEDGER_VERSION_MISMATCH
+        - BASE_SEQ_CONFLICT
+        - TOMBSTONE_CONFLICT
+        - IDEMPOTENCY_PAYLOAD_MISMATCH
+        - SNAPSHOT_EXPIRED
+        - SYNC_ROUND_INCONSISTENT
+        - LOCK_TIMEOUT
+        - SERVICE_UNAVAILABLE
+        - RESOURCE_NOT_FOUND
+        - VALIDATION_FAILED
+        - AMOUNT_OUT_OF_RANGE
+        - SUMMARY_OVERFLOW
+        - OPENING_EFFECTIVE_DATE_VIOLATION
+        - ACCOUNT_NAME_CONFLICT
+        - ENTITY_REFERENCED_ARCHIVE_ONLY
+        - ACCOUNT_ARCHIVED
+        - CATEGORY_ARCHIVED
+        - CATEGORY_NAME_CONFLICT
+        - CATEGORY_DEPTH_EXCEEDED
+        - CATEGORY_CYCLE_FORBIDDEN
+        - CATEGORY_HAS_ACTIVE_CHILDREN
+        - CROSS_LEDGER_REFERENCE_FORBIDDEN
+        - FOREIGN_ACCOUNT_FORBIDDEN
+        - ACCOUNT_NOT_BOUND_TO_LEDGER
+        - ACCOUNT_INFLOW_ONLY
+        - SAME_ACCOUNT_TRANSFER_FORBIDDEN
+        - REFUND_AMOUNT_EXCEEDS_ORIGINAL
+        - REFUND_ORIGINAL_HAS_ACTIVE_REFUNDS
+        - REFUND_ORIGINAL_INVALID
+        - REFUND_DATE_BEFORE_ORIGINAL
+        - REFUND_ORIGINAL_IMMUTABLE
+        - TRANSACTION_TYPE_IMMUTABLE
+        - TRANSACTION_FROZEN_READ_ONLY
+        - TRANSACTION_CREATOR_ONLY
+        - ACCOUNT_BALANCE_VERSION_MISMATCH
+        - ADJUSTMENT_ZERO_DELTA
+        - ADJUSTMENT_IMMUTABLE
+        - INVALID_OPENING_BILLED_DEBT
+        - CREDIT_CARD_RULE_INCOMPLETE
+        - SAVING_PLAN_NAME_CONFLICT
+        - SAVING_PLAN_INACTIVE
+        - SAVING_PLAN_BINDING_MISMATCH
+        - SAVING_PLAN_EXISTING_DEPOSIT_MISMATCH
+        - RECURRING_REFUND_FORBIDDEN
+        - RECURRING_SAVING_PLAN_FORBIDDEN
+        - RECURRING_TARGET_DETACHED
+        - LAST_OWNER_PROTECTED
+        - SHARED_LEDGER_CONTAINS_OTHER_MEMBERS_TXNS
+        - LEDGER_MIGRATE_SAME_LEDGER
+        - LEDGER_INVITE_INVALID
+        - CSV_ROW_LIMIT_EXCEEDED
+        - CSV_HEADER_INVALID
+        - CSV_SYNTAX_ERROR
+        - CSV_DUPLICATE_KEY_FIELD_MISMATCH
+        - CSV_MISSING_REFERENCE
+        - CSV_AMBIGUOUS_LEDGER_NAME
+        - CSV_SHARED_MASKED_EXPORT_NOT_IMPORTABLE
+        - CSV_CATEGORY_PATH_INVALID
+        - CSV_OPENING_EFFECTIVE_DATE_CONFLICT
+        - CSV_UNKEYED_CONFIRMATION_REQUIRED
+
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - error_code
+        - message
+        - retryable
+        - request_id
+        - timestamp
+      properties:
+        error_code:
+          $ref: "#/components/schemas/ErrorCode"
+        message:
+          type: string
+        retryable:
+          type: boolean
+          description: True ONLY for transient errors (e.g. LOCK_TIMEOUT, SERVICE_UNAVAILABLE); false for auth/epoch/constraint/conflict errors
+        request_id:
+          type: string
+        timestamp:
+          $ref: "#/components/schemas/IsoTimestamp"
+        details:
+          type: ["object", "null"]
+          additionalProperties: true
+          description: Structured diagnostics; MUST be null or omit object data on 403 AUTH_FORBIDDEN per §7.2
+
+    SimpleSuccessResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+
+    # -------------------------------------------------------------------------
+    # Meta & Auth DTOs
+    # -------------------------------------------------------------------------
+    MetaResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - protocol_version
+        - minimum_client_version
+        - sync_epoch
+        - health
+        - timezone
+        - currency
+        - open_registration
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        protocol_version:
+          type: integer
+          minimum: 1
+        minimum_client_version:
+          type: string
+          pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        health:
+          type: string
+          enum: ["ok", "degraded"]
+        timezone:
+          $ref: "#/components/schemas/TimezoneId"
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
+        open_registration:
+          type: boolean
+
+    UserProfileDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - email
+        - nickname
+        - is_admin
+        - created_at
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        email:
+          type: string
+          format: email
+        nickname:
+          type: string
+          minLength: 1
+          maxLength: 64
+        is_admin:
+          type: boolean
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+
+    UserProfileResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - user
+        - auth_epoch
+        - instance_id
+        - sync_epoch
+      properties:
+        user:
+          $ref: "#/components/schemas/UserProfileDto"
+        auth_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+        - nickname
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+        nickname:
+          type: string
+          minLength: 1
+          maxLength: 64
+        invite_code:
+          type: ["string", "null"]
+          maxLength: 64
+
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 1
+
+    RefreshTokenRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - refresh_token
+      properties:
+        refresh_token:
+          type: string
+          minLength: 1
+
+    LogoutRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - refresh_token
+      properties:
+        refresh_token:
+          type: string
+          minLength: 1
+
+    ChangePasswordRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - current_password
+        - new_password
+      properties:
+        current_password:
+          type: string
+          minLength: 1
+        new_password:
+          type: string
+          minLength: 8
+          maxLength: 128
+
+    ChangePasswordResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ok
+        - revoked_all_sessions
+      properties:
+        ok:
+          type: boolean
+        revoked_all_sessions:
+          type: boolean
+
+    AuthTokenResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - access_token
+        - refresh_token
+        - token_type
+        - expires_in_seconds
+        - instance_id
+        - sync_epoch
+        - auth_epoch
+        - user
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+        token_type:
+          type: string
+          enum: ["Bearer"]
+        expires_in_seconds:
+          type: integer
+          minimum: 60
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        auth_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        user:
+          $ref: "#/components/schemas/UserProfileDto"
+
+    AuthRegisterResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - access_token
+        - refresh_token
+        - token_type
+        - expires_in_seconds
+        - instance_id
+        - sync_epoch
+        - auth_epoch
+        - user
+        - initial_ledger
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+        token_type:
+          type: string
+          enum: ["Bearer"]
+        expires_in_seconds:
+          type: integer
+          minimum: 60
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        auth_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        user:
+          $ref: "#/components/schemas/UserProfileDto"
+        initial_ledger:
+          $ref: "#/components/schemas/LedgerSummaryDto"
+
+    CreateRegistrationInviteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        expires_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        note:
+          type: ["string", "null"]
+          maxLength: 120
+
+    RegistrationInviteDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - code
+        - created_by
+        - created_at
+        - expires_at
+        - revoked_at
+        - used_count
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        code:
+          type: string
+        note:
+          type: ["string", "null"]
+        created_by:
+          $ref: "#/components/schemas/Uuid"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        expires_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        revoked_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        used_count:
+          type: integer
+          minimum: 0
+
+    RegistrationInviteListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - invites
+      properties:
+        invites:
+          type: array
+          items:
+            $ref: "#/components/schemas/RegistrationInviteDto"
+
+    # -------------------------------------------------------------------------
+    # Domain Entity DTOs (Dual-Domain Models)
+    # -------------------------------------------------------------------------
+    CreditCardDueDayRule:
+      type: object
+      additionalProperties: false
+      required:
+        - rule_type
+        - value
+      properties:
+        rule_type:
+          $ref: "#/components/schemas/DueDayRuleType"
+        value:
+          type: integer
+          minimum: 1
+          maximum: 31
+          description: "1..31 for fixed_day; 1..28 for days_after_statement"
+
+    AccountDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - user_id
+        - account_group
+        - sub_type
+        - icon_key
+        - name
+        - note
+        - include_in_net_worth
+        - opening_balance_cent
+        - opening_effective_date
+        - account_balance_version
+        - sort
+        - credit_limit_cent
+        - statement_day
+        - due_day_rule
+        - statement_day_inclusion
+        - debt_baseline_state
+        - baseline_statement_date
+        - opening_billed_debt_cent
+        - archived_at
+        - created_at
+        - updated_at
+        - deleted_at
+        - last_seq
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        user_id:
+          $ref: "#/components/schemas/Uuid"
+        account_group:
+          $ref: "#/components/schemas/AccountGroup"
+        sub_type:
+          $ref: "#/components/schemas/AccountSubType"
+        icon_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        note:
+          type: ["string", "null"]
+          maxLength: 200
+        include_in_net_worth:
+          type: boolean
+        opening_balance_cent:
+          $ref: "#/components/schemas/SignedSingleAmountCent"
+        opening_effective_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        account_balance_version:
+          $ref: "#/components/schemas/Uint64String"
+        sort:
+          type: integer
+        credit_limit_cent:
+          oneOf:
+            - $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+            - type: "null"
+        statement_day:
+          type: ["integer", "null"]
+          minimum: 1
+          maximum: 31
+        due_day_rule:
+          oneOf:
+            - $ref: "#/components/schemas/CreditCardDueDayRule"
+            - type: "null"
+        statement_day_inclusion:
+          oneOf:
+            - $ref: "#/components/schemas/StatementDayInclusion"
+            - type: "null"
+        debt_baseline_state:
+          oneOf:
+            - $ref: "#/components/schemas/DebtBaselineState"
+            - type: "null"
+        baseline_statement_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        opening_billed_debt_cent:
+          oneOf:
+            - $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+            - type: "null"
+        archived_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        last_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    AccountAdjustmentDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - user_id
+        - account_id
+        - delta_cent
+        - target_balance_cent
+        - effective_date
+        - reason
+        - baseline_account_version
+        - created_at
+        - updated_at
+        - deleted_at
+        - last_seq
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        user_id:
+          $ref: "#/components/schemas/Uuid"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        delta_cent:
+          $ref: "#/components/schemas/SignedInt64String"
+        target_balance_cent:
+          $ref: "#/components/schemas/SignedInt64String"
+        effective_date:
+          $ref: "#/components/schemas/BizDate"
+        reason:
+          type: ["string", "null"]
+          maxLength: 200
+        baseline_account_version:
+          $ref: "#/components/schemas/Uint64String"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        last_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    LedgerDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - ledger_type
+        - cover_key
+        - is_initial
+        - ledger_version
+        - content_epoch
+        - created_at
+        - updated_at
+        - deleted_at
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        ledger_type:
+          $ref: "#/components/schemas/LedgerType"
+        cover_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        is_initial:
+          type: boolean
+        ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+
+    LedgerMemberDto:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - user_id
+        - nickname
+        - role
+        - status
+        - membership_epoch
+        - hidden_at
+        - joined_at
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        user_id:
+          $ref: "#/components/schemas/Uuid"
+        nickname:
+          type: string
+        role:
+          $ref: "#/components/schemas/LedgerRole"
+        status:
+          $ref: "#/components/schemas/LedgerMemberStatus"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        hidden_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        joined_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+
+    LedgerSummaryDto:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger
+        - membership
+      properties:
+        ledger:
+          $ref: "#/components/schemas/LedgerDto"
+        membership:
+          $ref: "#/components/schemas/LedgerMemberDto"
+
+    CategoryDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - ledger_id
+        - kind
+        - parent_id
+        - name
+        - icon
+        - sort
+        - archived_at
+        - created_at
+        - updated_at
+        - deleted_at
+        - last_seq
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        kind:
+          $ref: "#/components/schemas/CategoryKind"
+        parent_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        icon:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          description: Built-in icon key or emoji (<=64 chars), or compact data:image/(png|jpeg|webp);base64,... custom icon URI (<=65536 chars).
+        sort:
+          type: integer
+        archived_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        last_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    TransactionDto:
+      type: object
+      additionalProperties: false
+      description: |
+        Unified representation of all 4 transaction forms + shared-ledger masked projection:
+        - Form 1 (Normal ledger): scope=ledger, author_detached=false, account_masked=false, account_id!=null
+        - Masked projection (Other member reading Form 1): scope=ledger, author_detached=false, account_masked=true, account_id=null, saving_plan_id=null
+        - Form 2 (Exited member frozen history): scope=ledger, author_detached=true, account_masked=false, account_id=null, saving_plan_id=null
+        - Form 3 (Personal transfer): scope=user, type=transfer, account_id!=null, to_account_id!=null, ledger_id optional
+        - Form 4 (Personal archive): scope=user, type in [expense,income,refund], ledger_id=null, account_id!=null, origin_* & detached_* populated
+      required:
+        - id
+        - scope
+        - owner_user_id
+        - ledger_id
+        - author_detached
+        - account_masked
+        - type
+        - amount_cent
+        - account_id
+        - to_account_id
+        - category_id
+        - original_transaction_id
+        - recurring_task_id
+        - planned_occurrence
+        - saving_plan_id
+        - origin_ledger_id
+        - origin_transaction_id
+        - detached_ledger_name
+        - detached_category_name
+        - detached_at
+        - note
+        - source
+        - import_source_id
+        - biz_date
+        - biz_time
+        - created_by
+        - created_at
+        - updated_at
+        - deleted_at
+        - last_seq
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        scope:
+          $ref: "#/components/schemas/TransactionScope"
+        owner_user_id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        author_detached:
+          type: boolean
+        account_masked:
+          type: boolean
+          description: True ONLY when non-creator reads Form 1 in a shared ledger (distinct from author_detached=true)
+        type:
+          $ref: "#/components/schemas/TransactionType"
+        amount_cent:
+          $ref: "#/components/schemas/PositiveAmountCent"
+        account_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        to_account_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        category_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        original_transaction_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        recurring_task_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        planned_occurrence:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        saving_plan_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        origin_ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        origin_transaction_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        detached_ledger_name:
+          type: ["string", "null"]
+        detached_category_name:
+          type: ["string", "null"]
+        detached_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        note:
+          type: ["string", "null"]
+          maxLength: 500
+        source:
+          $ref: "#/components/schemas/TransactionSource"
+        import_source_id:
+          type: ["string", "null"]
+          maxLength: 128
+        biz_date:
+          $ref: "#/components/schemas/BizDate"
+        biz_time:
+          oneOf:
+            - $ref: "#/components/schemas/BizTime"
+            - type: "null"
+        created_by:
+          $ref: "#/components/schemas/Uuid"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        last_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    SavingPlanDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - user_id
+        - name
+        - icon
+        - target_amount_cent
+        - account_id
+        - start_date
+        - end_date
+        - status
+        - created_at
+        - updated_at
+        - deleted_at
+        - last_seq
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        user_id:
+          $ref: "#/components/schemas/Uuid"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        icon:
+          type: string
+          minLength: 1
+          maxLength: 64
+        target_amount_cent:
+          $ref: "#/components/schemas/PositiveAmountCent"
+        account_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        start_date:
+          $ref: "#/components/schemas/BizDate"
+        end_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        status:
+          $ref: "#/components/schemas/SavingPlanStatus"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        last_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    RecurringTxnTemplate:
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - amount_cent
+        - account_id
+      properties:
+        type:
+          type: string
+          enum: ["expense", "income", "transfer"]
+          description: Refund is strictly forbidden in recurring tasks
+        amount_cent:
+          $ref: "#/components/schemas/PositiveAmountCent"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        to_account_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        category_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+          description: Nullable for transfer or when task is auto-paused due to detached ledger
+        note:
+          type: ["string", "null"]
+          maxLength: 500
+
+    RecurringRule:
+      type: object
+      additionalProperties: false
+      required:
+        - frequency
+      properties:
+        frequency:
+          $ref: "#/components/schemas/RecurringFrequency"
+        day_of_week:
+          type: ["integer", "null"]
+          minimum: 1
+          maximum: 7
+          description: "Required when frequency=weekly (1=Monday .. 7=Sunday)"
+        day_of_month:
+          type: ["integer", "null"]
+          minimum: 1
+          maximum: 28
+          description: "Required when frequency=monthly (1..28 to ensure every month has the date)"
+        month_of_year:
+          type: ["integer", "null"]
+          minimum: 1
+          maximum: 12
+          description: "Required when frequency=yearly"
+        day_of_year_month:
+          type: ["integer", "null"]
+          minimum: 1
+          maximum: 28
+          description: "Required when frequency=yearly (1..28 to ensure every month has the date)"
+
+    RecurringTaskDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - user_id
+        - name
+        - ledger_id
+        - detached_ledger_name
+        - detached_category_name
+        - txn_template
+        - rule
+        - start_date
+        - end_date
+        - enabled
+        - next_run_at
+        - last_generated_occurrence
+        - paused_reason
+        - created_at
+        - updated_at
+        - deleted_at
+        - last_seq
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        user_id:
+          $ref: "#/components/schemas/Uuid"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        detached_ledger_name:
+          type: ["string", "null"]
+        detached_category_name:
+          type: ["string", "null"]
+        txn_template:
+          $ref: "#/components/schemas/RecurringTxnTemplate"
+        rule:
+          $ref: "#/components/schemas/RecurringRule"
+        start_date:
+          $ref: "#/components/schemas/BizDate"
+        end_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        enabled:
+          type: boolean
+        next_run_at:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        last_generated_occurrence:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        paused_reason:
+          oneOf:
+            - $ref: "#/components/schemas/RecurringPausedReason"
+            - type: "null"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        last_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    # -------------------------------------------------------------------------
+    # Sync Protocol Schemas
+    # -------------------------------------------------------------------------
+    SyncHandshakeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - client_protocol_version
+        - client_version
+        - client_sync_epoch
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        client_protocol_version:
+          type: integer
+          minimum: 1
+        client_version:
+          type: string
+        client_sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        known_ledger_ids:
+          type: array
+          items:
+            $ref: "#/components/schemas/Uuid"
+
+    LedgerManifestEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - name
+        - role
+        - membership_epoch
+        - ledger_version
+        - content_epoch
+        - hidden_at
+        - latest_seq
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        name:
+          type: string
+        role:
+          $ref: "#/components/schemas/LedgerRole"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        hidden_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        latest_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    SyncHandshakeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - protocol_version
+        - minimum_client_version
+        - sync_epoch
+        - auth_epoch
+        - server_time
+        - sync_epoch_changed
+        - user_latest_seq
+        - ledgers
+        - revoked_ledger_ids
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        protocol_version:
+          type: integer
+        minimum_client_version:
+          type: string
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        auth_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        server_time:
+          $ref: "#/components/schemas/IsoTimestamp"
+        sync_epoch_changed:
+          type: boolean
+        user_latest_seq:
+          $ref: "#/components/schemas/Uint64String"
+        ledgers:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerManifestEntry"
+        revoked_ledger_ids:
+          type: array
+          items:
+            $ref: "#/components/schemas/Uuid"
+
+    SyncMutationItem:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - scope
+        - entity_type
+        - operation
+        - entity_id
+        - payload
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        scope:
+          $ref: "#/components/schemas/TransactionScope"
+        entity_type:
+          $ref: "#/components/schemas/SyncEntityType"
+        operation:
+          $ref: "#/components/schemas/SyncOperation"
+        entity_id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        base_seq:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+          description: Required for update/delete; null for create
+        membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+          description: Required for ledger scope mutations
+        content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+          description: Required for ledger scope mutations
+        referenced_ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+          description: Required for user-scope mutations referencing a ledger (linked transfer or recurring_task)
+        referenced_ledger_membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        referenced_ledger_content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        payload:
+          type: object
+          additionalProperties: true
+
+    SyncPushRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - sync_epoch
+        - mutations
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        mutations:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/SyncMutationItem"
+
+    AccountBalanceVersionMap:
+      type: object
+      additionalProperties:
+        $ref: "#/components/schemas/Uint64String"
+      description: Map of account_id (UUID) -> account_balance_version (Uint64String)
+
+    SyncPushReceiptItem:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - entity_type
+        - entity_id
+        - status
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        entity_type:
+          $ref: "#/components/schemas/SyncEntityType"
+        entity_id:
+          $ref: "#/components/schemas/Uuid"
+        status:
+          $ref: "#/components/schemas/SyncPushItemStatus"
+        assigned_seq:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        account_balance_versions:
+          oneOf:
+            - $ref: "#/components/schemas/AccountBalanceVersionMap"
+            - type: "null"
+        error_code:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorCode"
+            - type: "null"
+        message:
+          type: ["string", "null"]
+        retryable:
+          type: ["boolean", "null"]
+        server_deleted:
+          type: ["boolean", "null"]
+        server_record:
+          type: ["object", "null"]
+          additionalProperties: true
+          description: Included ONLY on conflict when caller retains read permission (§7.2); masked if shared non-owner; client MUST stage cross-domain unknown references until sync_round_id commit
+
+    SyncPushResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - sync_epoch
+        - results
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncPushReceiptItem"
+
+    OpenSyncRoundRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - sync_epoch
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        ledger_ids:
+          type: array
+          items:
+            $ref: "#/components/schemas/Uuid"
+
+    SyncRoundLedgerVector:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - membership_epoch
+        - content_epoch
+        - ledger_version
+        - high_watermark
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        high_watermark:
+          $ref: "#/components/schemas/Uint64String"
+
+    SyncRoundResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - sync_round_id
+        - instance_id
+        - sync_epoch
+        - user_high_watermark
+        - ledgers
+        - account_balance_versions
+        - expires_at
+      properties:
+        sync_round_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        user_high_watermark:
+          $ref: "#/components/schemas/Uint64String"
+        ledgers:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncRoundLedgerVector"
+        account_balance_versions:
+          $ref: "#/components/schemas/AccountBalanceVersionMap"
+        expires_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+
+    SyncPullUserRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - sync_epoch
+        - sync_round_id
+        - since_seq
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        sync_round_id:
+          $ref: "#/components/schemas/Uuid"
+        since_seq:
+          $ref: "#/components/schemas/Uint64String"
+        snapshot_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        page_token:
+          type: ["string", "null"]
+        page_size:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 500
+
+    SyncUserDeltaItem:
+      type: object
+      additionalProperties: false
+      required:
+        - entity_type
+        - seq
+        - deleted
+        - record
+      properties:
+        entity_type:
+          type: string
+          enum: ["account", "account_adjustment", "saving_plan", "recurring_task", "transaction"]
+        seq:
+          $ref: "#/components/schemas/Uint64String"
+        deleted:
+          type: boolean
+        record:
+          oneOf:
+            - $ref: "#/components/schemas/AccountDto"
+            - $ref: "#/components/schemas/AccountAdjustmentDto"
+            - $ref: "#/components/schemas/SavingPlanDto"
+            - $ref: "#/components/schemas/RecurringTaskDto"
+            - $ref: "#/components/schemas/TransactionDto"
+
+    SyncPullUserResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - snapshot_id
+        - sync_round_id
+        - scope
+        - sync_epoch
+        - high_watermark
+        - latest_seq
+        - expires_at
+        - has_more
+        - next_page_token
+        - account_balance_versions
+        - items
+      properties:
+        snapshot_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_round_id:
+          $ref: "#/components/schemas/Uuid"
+        scope:
+          type: string
+          enum: ["user"]
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        high_watermark:
+          $ref: "#/components/schemas/Uint64String"
+        latest_seq:
+          $ref: "#/components/schemas/Uint64String"
+        expires_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        has_more:
+          type: boolean
+        next_page_token:
+          type: ["string", "null"]
+        account_balance_versions:
+          $ref: "#/components/schemas/AccountBalanceVersionMap"
+        items:
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/SyncUserDeltaItem"
+
+    SyncPullLedgerRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - instance_id
+        - sync_epoch
+        - sync_round_id
+        - ledger_id
+        - membership_epoch
+        - content_epoch
+        - since_seq
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        sync_round_id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        since_seq:
+          $ref: "#/components/schemas/Uint64String"
+        snapshot_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        page_token:
+          type: ["string", "null"]
+        page_size:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 500
+
+    SyncLedgerDeltaItem:
+      type: object
+      additionalProperties: false
+      required:
+        - entity_type
+        - seq
+        - deleted
+        - record
+      properties:
+        entity_type:
+          type: string
+          enum: ["ledger", "ledger_member", "category", "transaction"]
+        seq:
+          $ref: "#/components/schemas/Uint64String"
+        deleted:
+          type: boolean
+        record:
+          oneOf:
+            - $ref: "#/components/schemas/LedgerDto"
+            - $ref: "#/components/schemas/LedgerMemberDto"
+            - $ref: "#/components/schemas/CategoryDto"
+            - $ref: "#/components/schemas/TransactionDto"
+
+    SyncPullLedgerResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - snapshot_id
+        - sync_round_id
+        - scope
+        - ledger_id
+        - sync_epoch
+        - membership_epoch
+        - content_epoch
+        - ledger_version
+        - high_watermark
+        - latest_seq
+        - expires_at
+        - has_more
+        - next_page_token
+        - items
+      properties:
+        snapshot_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_round_id:
+          $ref: "#/components/schemas/Uuid"
+        scope:
+          type: string
+          enum: ["ledger"]
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        high_watermark:
+          $ref: "#/components/schemas/Uint64String"
+        latest_seq:
+          $ref: "#/components/schemas/Uint64String"
+        expires_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        has_more:
+          type: boolean
+        next_page_token:
+          type: ["string", "null"]
+        items:
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/SyncLedgerDeltaItem"
+        bound_accounts:
+          type: array
+          description: Current accounts bound to this ledger (including read-only member accounts with real server-computed balances)
+          items:
+            $ref: "#/components/schemas/LedgerBoundAccountDto"
+
+    # -------------------------------------------------------------------------
+    # Online Ledger Commands (5 Classes)
+    # -------------------------------------------------------------------------
+    LedgerListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ledgers
+      properties:
+        ledgers:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerSummaryDto"
+
+    CreateLedgerCommandRequest:
+      type: object
+      additionalProperties: false
+      description: Command Class 1 preconditions
+      required:
+        - instance_id
+        - sync_epoch
+        - command_id
+        - name
+        - ledger_type
+        - cover_key
+      properties:
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        ledger_type:
+          $ref: "#/components/schemas/LedgerType"
+        cover_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+
+    JoinLedgerCommandRequest:
+      type: object
+      additionalProperties: false
+      description: Command Class 2 preconditions
+      required:
+        - sync_epoch
+        - command_id
+        - invite_code
+      properties:
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        invite_code:
+          type: string
+          minLength: 1
+          maxLength: 64
+
+    StandardLedgerCommandBase:
+      type: object
+      additionalProperties: false
+      description: Command Class 3 preconditions
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+
+    UpdateLedgerCommandRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        cover_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        ledger_type:
+          $ref: "#/components/schemas/LedgerType"
+
+    HideLedgerCommandRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+        - hidden
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        hidden:
+          type: boolean
+
+    CreateLedgerInviteCommandRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        expires_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+
+    TransferOwnershipCommandRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+        - new_owner_user_id
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        new_owner_user_id:
+          $ref: "#/components/schemas/Uuid"
+
+    DestructiveLedgerCommandRequest:
+      type: object
+      additionalProperties: false
+      description: Command Class 4 preconditions (clear-transactions / delete-ledger)
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+        - content_epoch
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+
+    MigrateLedgerPreviewRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - target_ledger_id
+      properties:
+        target_ledger_id:
+          $ref: "#/components/schemas/Uuid"
+
+    MigrateLedgerCommandRequest:
+      type: object
+      additionalProperties: false
+      description: Command Class 5 preconditions (dual-ledger A -> B atomic migration)
+      required:
+        - command_id
+        - sync_epoch
+        - target_ledger_id
+        - source_membership_epoch
+        - source_expected_ledger_version
+        - source_content_epoch
+        - target_membership_epoch
+        - target_expected_ledger_version
+        - target_content_epoch
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        target_ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        source_membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        source_expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        source_content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        target_membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        target_expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        target_content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        unarchive_matching_target_categories:
+          type: boolean
+          default: true
+
+    LedgerCommandResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - ledger
+        - membership
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        ledger:
+          $ref: "#/components/schemas/LedgerDto"
+        membership:
+          $ref: "#/components/schemas/LedgerMemberDto"
+
+    LedgerMemberListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - ledger_version
+        - members
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerMemberDto"
+
+    LedgerBoundAccountDto:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - account_id
+        - owner_user_id
+        - owner_nickname
+        - bound_by_user_id
+        - account_group
+        - sub_type
+        - icon_key
+        - name
+        - note
+        - current_balance_cent
+        - credit_limit_cent
+        - archived_at
+        - created_at
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        owner_user_id:
+          $ref: "#/components/schemas/Uuid"
+        owner_nickname:
+          type: string
+          minLength: 1
+          maxLength: 64
+        bound_by_user_id:
+          $ref: "#/components/schemas/Uuid"
+        account_group:
+          $ref: "#/components/schemas/AccountGroup"
+        sub_type:
+          $ref: "#/components/schemas/AccountSubType"
+        icon_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        note:
+          type: ["string", "null"]
+          maxLength: 200
+        current_balance_cent:
+          type: integer
+          format: int64
+        credit_limit_cent:
+          oneOf:
+            - $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+            - type: "null"
+        archived_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+
+    LedgerBoundAccountListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - ledger_version
+        - accounts
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerBoundAccountDto"
+
+    BindLedgerAccountCommandRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+        - account_id
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+
+    UnbindLedgerAccountCommandRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+
+    LedgerBoundAccountCommandResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - ledger
+        - accounts
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        ledger:
+          $ref: "#/components/schemas/LedgerDto"
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerBoundAccountDto"
+
+    LedgerInviteDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - ledger_id
+        - code
+        - created_by
+        - created_at
+        - expires_at
+        - revoked_at
+        - used_count
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        code:
+          type: string
+        created_by:
+          $ref: "#/components/schemas/Uuid"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        expires_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        revoked_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        used_count:
+          type: integer
+          minimum: 0
+
+    LedgerInviteListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - invites
+      properties:
+        invites:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerInviteDto"
+
+    LedgerInviteCommandResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - ledger_version
+        - invite
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        invite:
+          $ref: "#/components/schemas/LedgerInviteDto"
+
+    MembershipMutationCommandResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - ledger_id
+        - target_user_id
+        - archived_transaction_count
+        - detached_transfer_count
+        - paused_recurring_task_count
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        target_user_id:
+          $ref: "#/components/schemas/Uuid"
+        ledger_version:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+          description: Omitted or null on post-exit idempotent replay when caller no longer holds membership
+        archived_transaction_count:
+          type: integer
+          minimum: 0
+        detached_transfer_count:
+          type: integer
+          minimum: 0
+        paused_recurring_task_count:
+          type: integer
+          minimum: 0
+
+    ClearLedgerPreviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - can_execute
+        - blocked_reason
+        - membership_epoch
+        - expected_ledger_version
+        - content_epoch
+        - transaction_count
+        - detached_transfer_count
+        - affected_account_count
+        - balance_recalculation_warning
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        can_execute:
+          type: boolean
+        blocked_reason:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorCode"
+            - type: "null"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        transaction_count:
+          type: integer
+          minimum: 0
+        detached_transfer_count:
+          type: integer
+          minimum: 0
+        affected_account_count:
+          type: integer
+          minimum: 0
+        balance_recalculation_warning:
+          type: boolean
+
+    ClearLedgerCommandResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - ledger_id
+        - new_ledger_version
+        - new_content_epoch
+        - cleared_transaction_count
+        - detached_transfer_count
+        - account_balance_versions
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        new_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        new_content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        cleared_transaction_count:
+          type: integer
+          minimum: 0
+        detached_transfer_count:
+          type: integer
+          minimum: 0
+        account_balance_versions:
+          $ref: "#/components/schemas/AccountBalanceVersionMap"
+
+    DeleteLedgerPreviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - can_execute
+        - membership_epoch
+        - expected_ledger_version
+        - content_epoch
+        - member_count
+        - transaction_count
+        - affected_transfer_count
+        - affected_recurring_task_count
+      properties:
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        can_execute:
+          type: boolean
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        member_count:
+          type: integer
+          minimum: 1
+        transaction_count:
+          type: integer
+          minimum: 0
+        affected_transfer_count:
+          type: integer
+          minimum: 0
+        affected_recurring_task_count:
+          type: integer
+          minimum: 0
+
+    DeleteLedgerCommandResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - ledger_id
+        - deleted
+        - archived_transaction_count
+        - detached_transfer_count
+        - paused_recurring_task_count
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        deleted:
+          type: boolean
+        archived_transaction_count:
+          type: integer
+          minimum: 0
+        detached_transfer_count:
+          type: integer
+          minimum: 0
+        paused_recurring_task_count:
+          type: integer
+          minimum: 0
+
+    MigrateLedgerPreviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - source_ledger_id
+        - target_ledger_id
+        - can_execute
+        - blocked_reason
+        - source_membership_epoch
+        - source_expected_ledger_version
+        - source_content_epoch
+        - target_membership_epoch
+        - target_expected_ledger_version
+        - target_content_epoch
+        - transaction_count
+        - categories_to_create_count
+        - categories_to_unarchive_count
+        - operator_transfers_to_repoint_count
+        - recurring_tasks_to_pause_count
+        - net_balance_delta_cent
+      properties:
+        source_ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        target_ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        can_execute:
+          type: boolean
+        blocked_reason:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorCode"
+            - type: "null"
+        source_membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        source_expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        source_content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        target_membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        target_expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        target_content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        transaction_count:
+          type: integer
+          minimum: 0
+        categories_to_create_count:
+          type: integer
+          minimum: 0
+        categories_to_unarchive_count:
+          type: integer
+          minimum: 0
+        operator_transfers_to_repoint_count:
+          type: integer
+          minimum: 0
+        recurring_tasks_to_pause_count:
+          type: integer
+          minimum: 0
+        net_balance_delta_cent:
+          $ref: "#/components/schemas/SignedInt64String"
+          description: Always "0" — migration conserves all personal account balances identically
+
+    MigrateLedgerCommandResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - source_ledger_id
+        - target_ledger_id
+        - source_new_ledger_version
+        - source_new_content_epoch
+        - target_new_ledger_version
+        - migrated_transaction_count
+        - created_category_count
+        - repointed_transfer_count
+        - paused_recurring_task_count
+        - updated_occurrence_log_count
+        - net_balance_delta_cent
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        source_ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        target_ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        source_new_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        source_new_content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        target_new_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        migrated_transaction_count:
+          type: integer
+          minimum: 0
+        created_category_count:
+          type: integer
+          minimum: 0
+        repointed_transfer_count:
+          type: integer
+          minimum: 0
+        paused_recurring_task_count:
+          type: integer
+          minimum: 0
+        updated_occurrence_log_count:
+          type: integer
+          minimum: 0
+        net_balance_delta_cent:
+          $ref: "#/components/schemas/SignedInt64String"
+
+    # -------------------------------------------------------------------------
+    # Accounts, Adjustments, Categories, Transactions, Plans, Recurring Requests
+    # -------------------------------------------------------------------------
+    AccountListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - accounts
+      properties:
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AccountDto"
+
+    CreateAccountRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - account_group
+        - sub_type
+        - icon_key
+        - name
+        - include_in_net_worth
+        - opening_balance_cent
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        account_group:
+          $ref: "#/components/schemas/AccountGroup"
+        sub_type:
+          $ref: "#/components/schemas/AccountSubType"
+        icon_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        note:
+          type: ["string", "null"]
+          maxLength: 200
+        include_in_net_worth:
+          type: boolean
+        opening_balance_cent:
+          $ref: "#/components/schemas/SignedSingleAmountCent"
+        opening_effective_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+          description: Must be null if opening_balance_cent == 0; defaults to client creation biz_date if non-zero
+        sort:
+          type: integer
+          default: 0
+        credit_limit_cent:
+          oneOf:
+            - $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+            - type: "null"
+        statement_day:
+          type: ["integer", "null"]
+          minimum: 1
+          maximum: 31
+        due_day_rule:
+          oneOf:
+            - $ref: "#/components/schemas/CreditCardDueDayRule"
+            - type: "null"
+        statement_day_inclusion:
+          oneOf:
+            - $ref: "#/components/schemas/StatementDayInclusion"
+            - type: "null"
+
+    UpdateAccountRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+        - name
+        - icon_key
+        - include_in_net_worth
+        - opening_balance_cent
+        - sort
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        icon_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        note:
+          type: ["string", "null"]
+          maxLength: 200
+        include_in_net_worth:
+          type: boolean
+        opening_balance_cent:
+          $ref: "#/components/schemas/SignedSingleAmountCent"
+        opening_effective_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        sort:
+          type: integer
+        credit_limit_cent:
+          oneOf:
+            - $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+            - type: "null"
+        statement_day:
+          type: ["integer", "null"]
+          minimum: 1
+          maximum: 31
+        due_day_rule:
+          oneOf:
+            - $ref: "#/components/schemas/CreditCardDueDayRule"
+            - type: "null"
+        statement_day_inclusion:
+          oneOf:
+            - $ref: "#/components/schemas/StatementDayInclusion"
+            - type: "null"
+
+    ConfirmCreditCardSplitRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+        - baseline_statement_date
+        - opening_billed_debt_cent
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        baseline_statement_date:
+          $ref: "#/components/schemas/BizDate"
+        opening_billed_debt_cent:
+          $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+
+    AccountAdjustmentListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - adjustments
+      properties:
+        adjustments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AccountAdjustmentDto"
+
+    CreateAccountAdjustmentRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - command_id
+        - instance_id
+        - sync_epoch
+        - sync_round_id
+        - target_balance_cent
+        - effective_date
+        - baseline_account_version
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        sync_round_id:
+          $ref: "#/components/schemas/Uuid"
+        target_balance_cent:
+          $ref: "#/components/schemas/SignedInt64String"
+        effective_date:
+          $ref: "#/components/schemas/BizDate"
+        reason:
+          type: ["string", "null"]
+          maxLength: 200
+        baseline_account_version:
+          $ref: "#/components/schemas/Uint64String"
+
+    DeleteAccountAdjustmentRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    AccountAdjustmentResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - adjustment
+        - new_account_balance_version
+      properties:
+        adjustment:
+          $ref: "#/components/schemas/AccountAdjustmentDto"
+        new_account_balance_version:
+          $ref: "#/components/schemas/Uint64String"
+
+    OptimisticDeleteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    ArchiveEntityRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        archive_bound_saving_plans:
+          type: boolean
+          default: false
+          description: Optional flag when archiving an account to atomically archive all active saving plans bound to it (§10.3).
+
+    LedgerOptimisticDeleteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - membership_epoch
+        - content_epoch
+        - base_seq
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    LedgerArchiveEntityRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - membership_epoch
+        - content_epoch
+        - base_seq
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    CategoryListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - categories
+      properties:
+        categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/CategoryDto"
+
+    CreateCategoryRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - membership_epoch
+        - content_epoch
+        - kind
+        - name
+        - icon
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        kind:
+          $ref: "#/components/schemas/CategoryKind"
+        parent_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        icon:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          description: Built-in icon key or emoji (<=64 chars), or compact data:image/(png|jpeg|webp);base64,... custom icon URI (<=65536 chars).
+        sort:
+          type: integer
+          default: 0
+
+    UpdateCategoryRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - membership_epoch
+        - content_epoch
+        - base_seq
+        - name
+        - icon
+        - sort
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        parent_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        icon:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          description: Built-in icon key or emoji (<=64 chars), or compact data:image/(png|jpeg|webp);base64,... custom icon URI (<=65536 chars).
+        sort:
+          type: integer
+
+    CategoryArchiveResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - category
+        - cascaded_child_ids
+        - paused_recurring_task_ids
+      properties:
+        category:
+          $ref: "#/components/schemas/CategoryDto"
+        cascaded_child_ids:
+          type: array
+          items:
+            $ref: "#/components/schemas/Uuid"
+        paused_recurring_task_ids:
+          type: array
+          items:
+            $ref: "#/components/schemas/Uuid"
+
+    TransactionListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - transactions
+      properties:
+        transactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/TransactionDto"
+
+    CreateTransactionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - scope
+        - type
+        - amount_cent
+        - account_id
+        - biz_date
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        scope:
+          $ref: "#/components/schemas/TransactionScope"
+        ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        type:
+          $ref: "#/components/schemas/TransactionType"
+        amount_cent:
+          $ref: "#/components/schemas/PositiveAmountCent"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        to_account_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        category_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        original_transaction_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        saving_plan_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        note:
+          type: ["string", "null"]
+          maxLength: 500
+        biz_date:
+          $ref: "#/components/schemas/BizDate"
+        biz_time:
+          oneOf:
+            - $ref: "#/components/schemas/BizTime"
+            - type: "null"
+
+    UpdateTransactionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+        - amount_cent
+        - account_id
+        - biz_date
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+          description: Mutable ONLY for personal transfers (Form 3); immutable for ledger txns
+        amount_cent:
+          $ref: "#/components/schemas/PositiveAmountCent"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        to_account_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        category_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        saving_plan_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        note:
+          type: ["string", "null"]
+          maxLength: 500
+        biz_date:
+          $ref: "#/components/schemas/BizDate"
+        biz_time:
+          oneOf:
+            - $ref: "#/components/schemas/BizTime"
+            - type: "null"
+
+    DeleteTransactionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+
+    TransactionMutationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - transaction
+        - account_balance_versions
+      properties:
+        transaction:
+          $ref: "#/components/schemas/TransactionDto"
+        account_balance_versions:
+          $ref: "#/components/schemas/AccountBalanceVersionMap"
+
+    SavingPlanListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - saving_plans
+      properties:
+        saving_plans:
+          type: array
+          items:
+            $ref: "#/components/schemas/SavingPlanDto"
+
+    CreateSavingPlanRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - name
+        - icon
+        - target_amount_cent
+        - account_id
+        - start_date
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        icon:
+          type: string
+          minLength: 1
+          maxLength: 64
+        target_amount_cent:
+          $ref: "#/components/schemas/PositiveAmountCent"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        start_date:
+          $ref: "#/components/schemas/BizDate"
+        end_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+
+    UpdateSavingPlanRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+        - name
+        - icon
+        - target_amount_cent
+        - account_id
+        - start_date
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        icon:
+          type: string
+          minLength: 1
+          maxLength: 64
+        target_amount_cent:
+          $ref: "#/components/schemas/PositiveAmountCent"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        start_date:
+          $ref: "#/components/schemas/BizDate"
+        end_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+
+    RecurringTaskListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - recurring_tasks
+      properties:
+        recurring_tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecurringTaskDto"
+
+    CreateRecurringTaskRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - name
+        - ledger_id
+        - txn_template
+        - rule
+        - start_date
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        ledger_id:
+          $ref: "#/components/schemas/Uuid"
+        referenced_ledger_membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        referenced_ledger_content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        txn_template:
+          $ref: "#/components/schemas/RecurringTxnTemplate"
+        rule:
+          $ref: "#/components/schemas/RecurringRule"
+        start_date:
+          $ref: "#/components/schemas/BizDate"
+        end_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+
+    UpdateRecurringTaskRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+        - name
+        - txn_template
+        - rule
+        - start_date
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        ledger_id:
+          oneOf:
+            - $ref: "#/components/schemas/Uuid"
+            - type: "null"
+        referenced_ledger_membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        referenced_ledger_content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        txn_template:
+          $ref: "#/components/schemas/RecurringTxnTemplate"
+        rule:
+          $ref: "#/components/schemas/RecurringRule"
+        start_date:
+          $ref: "#/components/schemas/BizDate"
+        end_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+
+    RecurringTaskStateChangeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - mutation_id
+        - instance_id
+        - sync_epoch
+        - base_seq
+      properties:
+        mutation_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        base_seq:
+          $ref: "#/components/schemas/Uint64String"
+        referenced_ledger_membership_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        referenced_ledger_content_epoch:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+
+    # -------------------------------------------------------------------------
+    # CSV Schemas
+    # -------------------------------------------------------------------------
+    CsvUploadForm:
+      type: object
+      required:
+        - file
+      properties:
+        file:
+          type: string
+          format: binary
+          description: UTF-8 (BOM tolerant) RFC 4180 CSV file, <= 5000 data rows
+
+    CsvOpeningDateAdjustment:
+      type: object
+      additionalProperties: false
+      required:
+        - account_id
+        - new_opening_effective_date
+        - new_opening_balance_cent
+      properties:
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        new_opening_effective_date:
+          $ref: "#/components/schemas/BizDate"
+        new_opening_balance_cent:
+          $ref: "#/components/schemas/SignedSingleAmountCent"
+
+    CsvLedgerImportForm:
+      type: object
+      required:
+        - file
+        - preview_id
+        - command_id
+        - instance_id
+        - sync_epoch
+        - membership_epoch
+        - expected_ledger_version
+        - content_epoch
+      properties:
+        preview_id:
+          type: string
+          description: Opaque fingerprint from the successful CSV precheck.
+        file:
+          type: string
+          format: binary
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        membership_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        expected_ledger_version:
+          $ref: "#/components/schemas/Uint64String"
+        content_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        confirm_unkeyed_fingerprint:
+          type: boolean
+          default: false
+        opening_date_adjustments_json:
+          type: ["string", "null"]
+          description: Optional JSON array of CsvOpeningDateAdjustment confirmed by user
+
+    CsvPersonalImportForm:
+      type: object
+      required:
+        - file
+        - preview_id
+        - command_id
+        - instance_id
+        - sync_epoch
+      properties:
+        preview_id:
+          type: string
+          description: Opaque fingerprint from the successful CSV precheck.
+        file:
+          type: string
+          format: binary
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        instance_id:
+          $ref: "#/components/schemas/Uuid"
+        sync_epoch:
+          $ref: "#/components/schemas/Uint64String"
+        confirm_unkeyed_fingerprint:
+          type: boolean
+          default: false
+        opening_date_adjustments_json:
+          type: ["string", "null"]
+
+    CsvLineError:
+      type: object
+      additionalProperties: false
+      required:
+        - line_number
+        - error_code
+        - message
+      properties:
+        line_number:
+          type: integer
+          minimum: 1
+          description: 1-based CSV row index (1 = header, 2+ = data rows)
+        field:
+          type: ["string", "null"]
+        error_code:
+          $ref: "#/components/schemas/ErrorCode"
+        message:
+          type: string
+
+    CsvOpeningDateWarning:
+      type: object
+      additionalProperties: false
+      required:
+        - account_id
+        - account_name
+        - current_opening_effective_date
+        - earliest_import_biz_date
+        - current_opening_balance_cent
+        - affected_line_numbers
+        - balance_before_shift_cent
+        - balance_if_keep_opening_cent
+        - suggested_opening_balance_cent
+        - csv_rows_delta_cent
+      properties:
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        account_name:
+          type: string
+        current_opening_effective_date:
+          $ref: "#/components/schemas/BizDate"
+        earliest_import_biz_date:
+          $ref: "#/components/schemas/BizDate"
+        current_opening_balance_cent:
+          $ref: "#/components/schemas/SignedSingleAmountCent"
+        affected_line_numbers:
+          type: array
+          items:
+            type: integer
+            minimum: 2
+        balance_before_shift_cent:
+          description: >
+            Account balance as of today BEFORE the opening effective date is moved.
+          $ref: "#/components/schemas/SignedInt64String"
+        balance_if_keep_opening_cent:
+          description: >
+            Account balance as of today AFTER the opening effective date is moved while the
+            opening balance is kept unchanged. Differs from balance_before_shift_cent when the
+            imported rows fall inside the moved validity window.
+          $ref: "#/components/schemas/SignedInt64String"
+        suggested_opening_balance_cent:
+          description: >
+            Opening balance that offsets entries before the old opening date. Later entries retain their normal effect.
+          $ref: "#/components/schemas/SignedInt64String"
+        csv_rows_delta_cent:
+          description: >
+            Signed balance effect of the imported rows that the shift newly admits.
+          $ref: "#/components/schemas/SignedInt64String"
+
+    CsvPrecheckResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - can_import
+        - total_data_rows
+        - insert_count
+        - skip_duplicate_count
+        - error_count
+        - requires_unkeyed_confirmation
+        - unkeyed_row_count
+        - opening_date_warnings
+        - errors
+      properties:
+        preview_id:
+          type: ["string", "null"]
+          description: Required for commit. Bound to file, user, resolved rows and affected account versions.
+        can_import:
+          type: boolean
+        total_data_rows:
+          type: integer
+          minimum: 0
+          maximum: 5000
+        insert_count:
+          type: integer
+          minimum: 0
+        skip_duplicate_count:
+          type: integer
+          minimum: 0
+        error_count:
+          type: integer
+          minimum: 0
+        requires_unkeyed_confirmation:
+          type: boolean
+        unkeyed_row_count:
+          type: integer
+          minimum: 0
+        opening_date_warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/CsvOpeningDateWarning"
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/CsvLineError"
+
+    CsvImportResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - command_id
+        - idempotent_replay
+        - inserted_count
+        - skipped_duplicate_count
+        - assigned_seq_start
+        - assigned_seq_end
+        - account_balance_versions
+      properties:
+        command_id:
+          $ref: "#/components/schemas/Uuid"
+        idempotent_replay:
+          type: boolean
+        inserted_count:
+          type: integer
+          minimum: 0
+        skipped_duplicate_count:
+          type: integer
+          minimum: 0
+        assigned_seq_start:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        assigned_seq_end:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        new_ledger_version:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        account_balance_versions:
+          $ref: "#/components/schemas/AccountBalanceVersionMap"

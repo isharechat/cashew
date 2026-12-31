@@ -1,0 +1,5 @@
+amount,biz_date,biz_time,type,account_name,to_account_name,linked_ledger_name,linked_ledger_id,category_path,refund_original_key,saving_plan_name,note,source,import_source_id
+10000.00,2026-03-05,09:00,收入,招行储蓄卡,,,,工资/月薪,,应急基金,三月薪资直存应急基金,manual,22222222-2222-4222-8222-222222222201
+5000.00,2026-03-10,14:30,转账,招行储蓄卡,余额宝,日常账本,aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1,,,应急基金,同名日常账本经linked_ledger_id消歧并计入计划,manual,22222222-2222-4222-8222-222222222202
+1200.00,2026-03-12,18:00,转账,招行储蓄卡,招行信用卡,日常账本,aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2,,,,还信用卡（挂靠第二个同名日常账本）,manual,22222222-2222-4222-8222-222222222203
+800.00,2026-03-14,,转账,支付宝,招行储蓄卡,,,,,,无挂靠账本的个人纯互转,manual,22222222-2222-4222-8222-222222222204

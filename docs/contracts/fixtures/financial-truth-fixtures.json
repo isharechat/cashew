@@ -1,0 +1,807 @@
+{
+  "schema_version": "1.0.0",
+  "timezone": "Asia/Shanghai",
+  "currency": "CNY",
+  "description": "Independent arithmetic truth fixtures derived directly from docs/design.md (§4, §5, §7, §8, §9, §10, §11, §12, §17). Both server (Java/PG16) and client (Flutter/Dart) tests MUST consume these exact integer-cent expectations without recomputing expected values via production code.",
+  "cases": {
+    "cross_ledger_same_card_balance": {
+      "design_ref": "docs/design.md §4.1, §4.2, §17-1, §17-2",
+      "as_of_date": "2026-03-15",
+      "accounts": [
+        {
+          "id": "acc_cmb_debit",
+          "name": "招行储蓄卡",
+          "account_group": "fund",
+          "include_in_net_worth": true,
+          "opening_balance_cent": 500000,
+          "opening_effective_date": "2026-03-01"
+        },
+        {
+          "id": "acc_alipay",
+          "name": "支付宝",
+          "account_group": "fund",
+          "include_in_net_worth": true,
+          "opening_balance_cent": 100000,
+          "opening_effective_date": "2026-03-01"
+        },
+        {
+          "id": "acc_cmb_cc",
+          "name": "招行信用卡",
+          "account_group": "credit",
+          "include_in_net_worth": true,
+          "opening_balance_cent": -20000,
+          "opening_effective_date": "2026-03-01"
+        },
+        {
+          "id": "acc_overpaid_cc",
+          "name": "交行溢缴信用卡",
+          "account_group": "credit",
+          "include_in_net_worth": true,
+          "opening_balance_cent": 15000,
+          "opening_effective_date": "2026-03-01"
+        },
+        {
+          "id": "acc_custodial",
+          "name": "代管父母卡",
+          "account_group": "fund",
+          "include_in_net_worth": false,
+          "opening_balance_cent": 900000,
+          "opening_effective_date": "2026-03-01"
+        }
+      ],
+      "transactions": [
+        {
+          "id": "tx1",
+          "scope": "ledger",
+          "ledger_id": "ledger_daily",
+          "type": "expense",
+          "amount_cent": 3500,
+          "account_id": "acc_cmb_debit",
+          "biz_date": "2026-03-05"
+        },
+        {
+          "id": "tx2",
+          "scope": "ledger",
+          "ledger_id": "ledger_travel",
+          "type": "expense",
+          "amount_cent": 12500,
+          "account_id": "acc_cmb_debit",
+          "biz_date": "2026-03-08"
+        },
+        {
+          "id": "tx3",
+          "scope": "user",
+          "ledger_id": "ledger_daily",
+          "type": "transfer",
+          "amount_cent": 10000,
+          "account_id": "acc_cmb_debit",
+          "to_account_id": "acc_alipay",
+          "biz_date": "2026-03-10"
+        },
+        {
+          "id": "tx4",
+          "scope": "ledger",
+          "ledger_id": "ledger_daily",
+          "type": "expense",
+          "amount_cent": 5000,
+          "account_id": "acc_custodial",
+          "biz_date": "2026-03-11"
+        },
+        {
+          "id": "tx5_future",
+          "scope": "ledger",
+          "ledger_id": "ledger_daily",
+          "type": "expense",
+          "amount_cent": 200000,
+          "account_id": "acc_cmb_debit",
+          "biz_date": "2026-03-25"
+        },
+        {
+          "id": "tx6",
+          "scope": "ledger",
+          "ledger_id": "ledger_daily",
+          "type": "income",
+          "amount_cent": 80000,
+          "account_id": "acc_alipay",
+          "biz_date": "2026-03-12"
+        }
+      ],
+      "expected": {
+        "account_balances_today_cent": {
+          "acc_cmb_debit": 474000,
+          "acc_alipay": 190000,
+          "acc_cmb_cc": -20000,
+          "acc_overpaid_cc": 15000,
+          "acc_custodial": 895000
+        },
+        "total_assets_cent": 679000,
+        "total_liabilities_cent": -20000,
+        "net_worth_cent": 659000,
+        "future_dated_excluded_from_today_balance_ids": ["tx5_future"],
+        "ledger_daily_month_report": {
+          "month": "2026-03",
+          "income_cent": 80000,
+          "expense_cent": 208500,
+          "balance_cent": -128500,
+          "transfer_excluded_from_income_expense": true
+        },
+        "after_delete_tx3_transfer": {
+          "acc_cmb_debit": 484000,
+          "acc_alipay": 180000,
+          "net_worth_cent": 659000
+        }
+      }
+    },
+    "opening_balance_and_effective_date": {
+      "design_ref": "docs/design.md §5.3, §17-2",
+      "zero_balance_account": {
+        "opening_balance_cent": 0,
+        "opening_effective_date": null,
+        "backfill_biz_date": "2020-01-15",
+        "allow_early_backfill": true
+      },
+      "nonzero_offline_account": {
+        "opening_balance_cent": 100000,
+        "client_created_biz_date": "2026-03-10",
+        "uploaded_biz_date": "2026-03-12",
+        "opening_effective_date": "2026-03-10",
+        "direct_early_tx_biz_date": "2026-03-05",
+        "direct_early_tx_error_code": "OPENING_EFFECTIVE_DATE_VIOLATION"
+      },
+      "guided_backfill_shift": {
+        "original_opening_effective_date": "2026-03-10",
+        "original_opening_balance_cent": 100000,
+        "backfill_biz_date": "2026-03-05",
+        "backfill_expense_cent": 20000,
+        "new_opening_effective_date": "2026-03-01",
+        "new_opening_balance_cent": 120000,
+        "expected_balance_after_shift_cent": 100000,
+        "illegal_forward_shift_date": "2026-03-06",
+        "illegal_forward_shift_error_code": "OPENING_EFFECTIVE_DATE_VIOLATION"
+      }
+    },
+    "refund_protection_and_reclassification": {
+      "design_ref": "docs/design.md §5.4, §8.3, §12, §17-1, §17-8",
+      "original_expense": {
+        "id": "exp_orig_1",
+        "amount_cent": 10000,
+        "category_id": "cat_dining",
+        "account_id": "acc_cc",
+        "biz_date": "2026-02-26"
+      },
+      "refunds": [
+        {
+          "id": "ref_1",
+          "original_transaction_id": "exp_orig_1",
+          "amount_cent": 4000,
+          "account_id": "acc_debit",
+          "biz_date": "2026-02-28"
+        },
+        {
+          "id": "ref_2",
+          "original_transaction_id": "exp_orig_1",
+          "amount_cent": 6000,
+          "account_id": "acc_cc",
+          "biz_date": "2026-03-02"
+        }
+      ],
+      "rejected_operations": [
+        {
+          "action": "create_refund_exceeding_original",
+          "amount_cent": 100,
+          "expected_error_code": "REFUND_AMOUNT_EXCEEDS_ORIGINAL"
+        },
+        {
+          "action": "create_refund_before_original_date",
+          "biz_date": "2026-02-25",
+          "expected_error_code": "REFUND_DATE_BEFORE_ORIGINAL"
+        },
+        {
+          "action": "delete_original_with_active_refunds",
+          "expected_error_code": "REFUND_ORIGINAL_HAS_ACTIVE_REFUNDS"
+        },
+        {
+          "action": "lower_original_below_cumulative_refunds",
+          "attempted_amount_cent": 9999,
+          "expected_error_code": "REFUND_AMOUNT_EXCEEDS_ORIGINAL"
+        },
+        {
+          "action": "change_refund_original_transaction_id",
+          "expected_error_code": "REFUND_ORIGINAL_IMMUTABLE"
+        }
+      ],
+      "expected": {
+        "feb_dining_net_expense_cent": 6000,
+        "mar_dining_net_expense_cent": -6000,
+        "mar_with_transport_2000_positive_denominator_cent": 2000,
+        "mar_with_transport_2000_transport_share": 1.0,
+        "mar_only_negative_donut_empty": true,
+        "refund1_offsets_credit_card_statement": false,
+        "refund2_offsets_credit_card_statement": true,
+        "after_delete_refund2_headroom_cent": 6000,
+        "after_reclassify_original_to_cat_shopping_refund1_category_id": "cat_shopping"
+      }
+    },
+    "credit_card_opening_split_and_reinstall": {
+      "design_ref": "docs/design.md §5.3, §8.1, §17-3",
+      "opening_balance_cent": -100000,
+      "statement_day": 5,
+      "due_day_rule": {
+        "rule_type": "fixed_day",
+        "value": 25
+      },
+      "statement_day_inclusion": "previous_cycle",
+      "opening_effective_date": "2026-03-06",
+      "as_of_date": "2026-03-10",
+      "baseline_statement_date": "2026-03-05",
+      "pending_split_expected": {
+        "debt_baseline_state": "pending_split",
+        "statement_due_status": "insufficient_data",
+        "display_label": "资料不足"
+      },
+      "valid_splits": [
+        {
+          "name": "split_800_200",
+          "opening_billed_debt_cent": 80000,
+          "expected_unbilled_opening_debt_cent": 20000,
+          "reinstalled_statement_due_cent": 80000,
+          "reinstalled_remaining_due_cent": 80000
+        },
+        {
+          "name": "split_300_700",
+          "opening_billed_debt_cent": 30000,
+          "expected_unbilled_opening_debt_cent": 70000,
+          "reinstalled_statement_due_cent": 30000,
+          "reinstalled_remaining_due_cent": 30000
+        }
+      ],
+      "invalid_splits": [
+        {
+          "name": "exceeds_opening_debt",
+          "opening_billed_debt_cent": 100001,
+          "expected_error_code": "INVALID_OPENING_BILLED_DEBT"
+        },
+        {
+          "name": "negative_billed_debt",
+          "opening_billed_debt_cent": -1,
+          "expected_error_code": "INVALID_OPENING_BILLED_DEBT"
+        }
+      ],
+      "next_cycle_graduation": {
+        "next_statement_date": "2026-04-05",
+        "cycle_spend_cent": 5000,
+        "cycle_repay_cent": 30000,
+        "expected_next_statement_due_cent": 75000
+      }
+    },
+    "credit_card_statement_100_baseline": {
+      "design_ref": "docs/design.md §8.1, §17-3",
+      "statement_date": "2026-03-05",
+      "due_date": "2026-03-25",
+      "as_of_date": "2026-03-15",
+      "credit_limit_cent": 50000,
+      "statement_balance_cent": -10000,
+      "statement_due_cent": 10000,
+      "post_statement_events": [
+        {
+          "id": "ev1_spend",
+          "kind": "spend",
+          "effective_date": "2026-03-06",
+          "biz_time": "10:00",
+          "created_at": "2026-03-06T10:00:00+08:00",
+          "amount_cent": 3000
+        },
+        {
+          "id": "ev2_repay",
+          "kind": "repayment",
+          "effective_date": "2026-03-08",
+          "biz_time": "14:00",
+          "created_at": "2026-03-08T14:00:00+08:00",
+          "amount_cent": 4000
+        },
+        {
+          "id": "ev3_refund",
+          "kind": "refund_to_card",
+          "effective_date": "2026-03-10",
+          "biz_time": "11:00",
+          "created_at": "2026-03-10T11:00:00+08:00",
+          "amount_cent": 1000
+        }
+      ],
+      "expected": {
+        "total_debt_cent": 8000,
+        "available_credit_cent": 42000,
+        "statement_due_cent": 10000,
+        "cash_repaid_cent": 5000,
+        "income_offset_cent": 0,
+        "adj_reduced_cent": 0,
+        "remaining_due_cent": 5000
+      },
+      "with_pre_statement_backfill": {
+        "backfill_date": "2026-03-02",
+        "backfill_spend_cent": 2000,
+        "expected": {
+          "total_debt_cent": 10000,
+          "available_credit_cent": 40000,
+          "statement_due_cent": 12000,
+          "cash_repaid_cent": 5000,
+          "income_offset_cent": 0,
+          "adj_reduced_cent": 0,
+          "remaining_due_cent": 7000
+        }
+      }
+    },
+    "credit_card_same_day_zero_adjust_then_spend": {
+      "design_ref": "docs/design.md §8.1, §8.2, §17-3",
+      "same_day_0900_adjust_then_1200_spend": {
+        "statement_date": "2026-03-05",
+        "due_date": "2026-03-25",
+        "as_of_date": "2026-03-26",
+        "statement_balance_cent": -10000,
+        "statement_due_cent": 10000,
+        "post_statement_events": [
+          {
+            "id": "adj_0900_zero",
+            "kind": "adjustment",
+            "effective_date": "2026-03-10",
+            "created_at": "2026-03-10T09:00:00+08:00",
+            "delta_cent": 10000,
+            "target_balance_cent": 0
+          },
+          {
+            "id": "spend_1200_30",
+            "kind": "spend",
+            "effective_date": "2026-03-10",
+            "biz_time": "12:00",
+            "created_at": "2026-03-10T12:00:00+08:00",
+            "amount_cent": 3000
+          }
+        ],
+        "expected": {
+          "total_debt_cent": 3000,
+          "statement_due_cent": 10000,
+          "cash_repaid_cent": 0,
+          "income_offset_cent": 0,
+          "adj_reduced_cent": 10000,
+          "remaining_due_cent": 0,
+          "is_overdue": false
+        }
+      },
+      "historical_date_end_of_day_adjust": {
+        "statement_date": "2026-03-05",
+        "statement_balance_cent": -10000,
+        "statement_due_cent": 10000,
+        "post_statement_events": [
+          {
+            "id": "spend_1800_30",
+            "kind": "spend",
+            "effective_date": "2026-03-10",
+            "biz_time": "18:00",
+            "created_at": "2026-03-10T18:00:00+08:00",
+            "amount_cent": 3000
+          },
+          {
+            "id": "adj_hist_eod",
+            "kind": "adjustment",
+            "effective_date": "2026-03-10",
+            "created_at": "2026-03-12T10:00:00+08:00",
+            "delta_cent": 8000,
+            "target_balance_cent": -5000
+          }
+        ],
+        "expected": {
+          "resolved_adjustment_event_time": "23:59:59",
+          "total_debt_cent": 5000,
+          "statement_due_cent": 10000,
+          "cash_repaid_cent": 0,
+          "income_offset_cent": 0,
+          "adj_reduced_cent": 5000,
+          "remaining_due_cent": 5000
+        }
+      },
+      "post_statement_increase_debt_20": {
+        "statement_date": "2026-03-05",
+        "statement_balance_cent": -10000,
+        "statement_due_cent": 10000,
+        "post_statement_events": [
+          {
+            "id": "adj_inc_debt_20",
+            "kind": "adjustment",
+            "effective_date": "2026-03-10",
+            "created_at": "2026-03-10T15:00:00+08:00",
+            "delta_cent": -2000,
+            "target_balance_cent": -12000
+          }
+        ],
+        "expected": {
+          "total_debt_cent": 12000,
+          "statement_due_cent": 10000,
+          "cash_repaid_cent": 0,
+          "income_offset_cent": 0,
+          "adj_reduced_cent": 0,
+          "remaining_due_cent": 10000
+        }
+      }
+    },
+    "credit_card_direct_income_100_and_limits": {
+      "design_ref": "docs/design.md §8.1, §17-3",
+      "direct_income_100": {
+        "statement_date": "2026-03-05",
+        "statement_balance_cent": -10000,
+        "statement_due_cent": 10000,
+        "post_statement_events": [
+          {
+            "id": "inc_100_to_cc",
+            "kind": "direct_income",
+            "effective_date": "2026-03-10",
+            "biz_time": "10:00",
+            "created_at": "2026-03-10T10:00:00+08:00",
+            "amount_cent": 10000
+          }
+        ],
+        "expected": {
+          "total_debt_cent": 0,
+          "statement_due_cent": 10000,
+          "cash_repaid_cent": 0,
+          "income_offset_cent": 10000,
+          "adj_reduced_cent": 0,
+          "remaining_due_cent": 0
+        }
+      },
+      "limit_edge_cases": [
+        {
+          "name": "zero_limit_no_divide_by_zero",
+          "credit_limit_cent": 0,
+          "balance_cent": -5000,
+          "expected_available_credit_cent": 0,
+          "expected_utilization_ratio_capped": 0.0,
+          "expected_is_over_limit": true
+        },
+        {
+          "name": "over_limit_capped_100pct",
+          "credit_limit_cent": 100000,
+          "balance_cent": -120000,
+          "expected_available_credit_cent": 0,
+          "expected_utilization_ratio_capped": 1.0,
+          "expected_is_over_limit": true
+        },
+        {
+          "name": "overpayment_zero_utilization",
+          "credit_limit_cent": 100000,
+          "balance_cent": 15000,
+          "expected_available_credit_cent": 100000,
+          "expected_utilization_ratio_capped": 0.0,
+          "expected_overpayment_cent": 15000
+        }
+      ],
+      "unconfigured_statement_day_degradation": {
+        "sub_type": "jiebei",
+        "statement_day": null,
+        "due_day_rule": null,
+        "credit_limit_cent": 200000,
+        "balance_cent": -40000,
+        "expected_billing_cycle_enabled": false,
+        "expected_current_debt_cent": 40000,
+        "expected_available_credit_cent": 160000
+      }
+    },
+    "credit_card_jan31_plus_28_same_day_and_overdue": {
+      "design_ref": "docs/design.md §8.1, §17-3",
+      "statement_day": 31,
+      "due_day_rule": {
+        "rule_type": "days_after_statement",
+        "value": 28
+      },
+      "cycle1_statement_date": "2025-01-31",
+      "countdown_check_date": "2025-02-23",
+      "overdue_check_date": "2025-03-02",
+      "expected": {
+        "cycle1_due_date": "2025-02-28",
+        "cycle2_statement_date": "2025-02-28",
+        "same_day_repayment_before_2359_applies_to": "cycle1_due_deadline",
+        "same_day_spend_with_previous_cycle_inclusion_applies_to": "cycle2_statement_2025_02_28",
+        "same_day_spend_with_next_cycle_inclusion_applies_to": "cycle3_statement_2025_03_31",
+        "countdown_days": 5,
+        "countdown_badge": "5天内还款",
+        "overdue_days": 2,
+        "cross_cycle_overdue_persists_until_old_balance_cleared": true
+      }
+    },
+    "credit_card_interest_free_tie_breaking": {
+      "design_ref": "docs/design.md §8.1, §17-3",
+      "purchase_date": "2026-03-10",
+      "cards": [
+        {
+          "id": "card_cmb",
+          "name": "招行白金卡",
+          "archived": false,
+          "statement_day": 9,
+          "due_day_rule": { "rule_type": "fixed_day", "value": 28 },
+          "statement_day_inclusion": "previous_cycle",
+          "credit_limit_cent": 5000000
+        },
+        {
+          "id": "card_icbc",
+          "name": "工行宇宙卡",
+          "archived": false,
+          "statement_day": 9,
+          "due_day_rule": { "rule_type": "fixed_day", "value": 28 },
+          "statement_day_inclusion": "previous_cycle",
+          "credit_limit_cent": 8000000
+        },
+        {
+          "id": "card_bocom",
+          "name": "交行标准卡",
+          "archived": false,
+          "statement_day": 9,
+          "due_day_rule": { "rule_type": "fixed_day", "value": 28 },
+          "statement_day_inclusion": "previous_cycle",
+          "credit_limit_cent": 5000000
+        },
+        {
+          "id": "card_short",
+          "name": "浦发加速卡",
+          "archived": false,
+          "statement_day": 15,
+          "due_day_rule": { "rule_type": "fixed_day", "value": 5 },
+          "statement_day_inclusion": "previous_cycle",
+          "credit_limit_cent": 10000000
+        },
+        {
+          "id": "card_archived",
+          "name": "已归档旧卡",
+          "archived": true,
+          "statement_day": 9,
+          "due_day_rule": { "rule_type": "fixed_day", "value": 28 },
+          "statement_day_inclusion": "previous_cycle",
+          "credit_limit_cent": 99000000
+        },
+        {
+          "id": "card_jiebei_no_stmt",
+          "name": "借呗",
+          "archived": false,
+          "statement_day": null,
+          "due_day_rule": null,
+          "statement_day_inclusion": null,
+          "credit_limit_cent": 2000000
+        }
+      ],
+      "expected_winner_id": "card_icbc",
+      "expected_ranking": [
+        { "id": "card_icbc", "interest_free_days": 49 },
+        { "id": "card_bocom", "interest_free_days": 49 },
+        { "id": "card_cmb", "interest_free_days": 49 },
+        { "id": "card_short", "interest_free_days": 26 }
+      ]
+    },
+    "member_exit_rejoin_exit_delete_ledger": {
+      "design_ref": "docs/design.md §5.4, §5.6, §7.3, §17-5",
+      "ledger_name": "家庭共享账本",
+      "participants": {
+        "alice": { "role": "owner" },
+        "bob": { "role": "member" },
+        "carol": { "role": "member", "ledger_transaction_count": 0 }
+      },
+      "initial_state": {
+        "bob_acc1_opening_cent": 100000,
+        "bob_income_linked_plan_cent": 30000,
+        "bob_refund_against_alice_expense_cent": 8000,
+        "bob_refund_original_category_name": "餐饮",
+        "bob_personal_transfer_out_cent": 10000,
+        "carol_linked_transfer_cent": 5000,
+        "carol_recurring_task_enabled": true,
+        "carol_recurring_generated_count": 0
+      },
+      "sequence": [
+        "bob_leaves_ledger",
+        "bob_rejoins_new_membership_epoch_and_adds_expense_5000_on_acc2",
+        "bob_archives_acc1_and_plan_then_leaves_again",
+        "alice_deletes_ledger"
+      ],
+      "expected": {
+        "initial_bob_acc_balance_cent": 128000,
+        "initial_bob_plan_saved_cent": 30000,
+        "step1_bob_acc_balance_cent": 128000,
+        "step1_bob_plan_saved_cent": 30000,
+        "step1_bob_archive_count": 2,
+        "step1_bob_refund_archive_detached_category_name": "餐饮",
+        "step1_bob_income_archive_preserves_saving_plan_id": true,
+        "step1_bob_transfer_ledger_id": null,
+        "step1_bob_transfer_detached_ledger_name": "家庭共享账本",
+        "step1_ledger_copy_author_detached": true,
+        "step1_ledger_copy_account_id": null,
+        "step2_rejoin_bob_acc_balance_cent": 128000,
+        "step2_old_form2_remains_frozen_read_only": true,
+        "step3_second_exit_bob_archive_count": 3,
+        "step3_second_exit_bob_acc_balance_cent": 128000,
+        "step3_archived_account_and_plan_exemption_honored": true,
+        "step4_delete_carol_transfer_ledger_id": null,
+        "step4_delete_carol_transfer_detached_ledger_name": "家庭共享账本",
+        "step4_delete_carol_recurring_enabled": false,
+        "step4_delete_carol_recurring_paused_reason": "ledger_deleted",
+        "step4_delete_carol_recurring_ledger_id": null,
+        "step4_delete_carol_recurring_category_id": null,
+        "step4_delete_carol_recurring_detached_ledger_name": "家庭共享账本",
+        "step4_delete_carol_recurring_detached_category_name": "餐饮"
+      }
+    },
+    "saving_plan_capped_overall_progress": {
+      "design_ref": "docs/design.md §10.2, §17-7",
+      "as_of_date": "2026-03-15",
+      "plans": [
+        {
+          "id": "plan_a",
+          "name": "应急基金",
+          "status": "active",
+          "target_amount_cent": 1000000,
+          "account_id": "acc_save",
+          "start_date": "2026-01-01",
+          "end_date": "2026-12-31"
+        },
+        {
+          "id": "plan_b",
+          "name": "旅行基金",
+          "status": "active",
+          "target_amount_cent": 1000000,
+          "account_id": "acc_save",
+          "start_date": "2026-01-01",
+          "end_date": "2026-12-31"
+        },
+        {
+          "id": "plan_archived",
+          "name": "去年已归档计划",
+          "status": "archived",
+          "target_amount_cent": 500000,
+          "account_id": "acc_save",
+          "start_date": "2025-01-01",
+          "end_date": "2025-12-31"
+        }
+      ],
+      "deposits": [
+        {
+          "id": "dep1",
+          "type": "income",
+          "amount_cent": 1000000,
+          "account_id": "acc_save",
+          "saving_plan_id": "plan_a",
+          "biz_date": "2026-03-05"
+        },
+        {
+          "id": "dep2",
+          "type": "transfer",
+          "amount_cent": 500000,
+          "to_account_id": "acc_save",
+          "saving_plan_id": "plan_a",
+          "biz_date": "2026-03-10"
+        },
+        {
+          "id": "dep_unlinked",
+          "type": "transfer",
+          "amount_cent": 300000,
+          "to_account_id": "acc_save",
+          "saving_plan_id": null,
+          "biz_date": "2026-03-11"
+        },
+        {
+          "id": "dep3_future",
+          "type": "transfer",
+          "amount_cent": 200000,
+          "to_account_id": "acc_save",
+          "saving_plan_id": "plan_b",
+          "biz_date": "2026-03-25"
+        },
+        {
+          "id": "dep4_archived_plan",
+          "type": "income",
+          "amount_cent": 500000,
+          "account_id": "acc_save",
+          "saving_plan_id": "plan_archived",
+          "biz_date": "2025-06-01"
+        }
+      ],
+      "expected": {
+        "plan_a_saved_cent": 1500000,
+        "plan_a_progress_bar_capped": 1.0,
+        "plan_a_reached": true,
+        "plan_b_saved_cent": 0,
+        "plan_b_future_deposit_cent": 200000,
+        "plan_b_reached": false,
+        "total_active_saved_cent": 1500000,
+        "total_active_target_cent": 2000000,
+        "total_active_capped_saved_cent": 1000000,
+        "overall_progress_ratio": 0.5,
+        "empty_active_plans_overall_progress_ratio": 0.0
+      }
+    },
+    "search_rejoin_dedup_and_transfer_category_empty": {
+      "design_ref": "docs/design.md §11, §17-5, §17-8",
+      "records": [
+        {
+          "id": "tx_bob_inc",
+          "scope": "ledger",
+          "ledger_id": "ledger_shared",
+          "author_detached": true,
+          "type": "income",
+          "amount_cent": 30000,
+          "account_id": null,
+          "category_id": "cat_salary"
+        },
+        {
+          "id": "arch_bob_inc",
+          "scope": "user",
+          "ledger_id": null,
+          "author_detached": false,
+          "origin_ledger_id": "ledger_shared",
+          "origin_transaction_id": "tx_bob_inc",
+          "type": "income",
+          "amount_cent": 30000,
+          "account_id": "acc_bob",
+          "detached_category_name": "工资"
+        },
+        {
+          "id": "tx_bob_trf",
+          "scope": "user",
+          "ledger_id": null,
+          "author_detached": false,
+          "type": "transfer",
+          "amount_cent": 10000,
+          "account_id": "acc_bob",
+          "to_account_id": "acc_bob_2"
+        },
+        {
+          "id": "arch_bob_ref",
+          "scope": "user",
+          "ledger_id": null,
+          "author_detached": false,
+          "origin_ledger_id": "ledger_shared",
+          "origin_transaction_id": "tx_bob_ref",
+          "type": "refund",
+          "amount_cent": 8000,
+          "account_id": "acc_bob",
+          "detached_category_name": "餐饮"
+        }
+      ],
+      "expected": {
+        "query_rejoined_plus_personal_ids": ["arch_bob_inc", "tx_bob_trf", "arch_bob_ref"],
+        "query_rejoined_plus_personal_preferred_form": "form_4_personal_archive",
+        "query_rejoined_plus_personal_income_cent": 30000,
+        "query_transfer_and_category_ids": [],
+        "query_dining_category_hits_refund_ids": ["arch_bob_ref"]
+      }
+    },
+    "recurring_task_date_rules_and_catchup": {
+      "design_ref": "docs/design.md §5.6, §9, §17-6",
+      "monthly_31st_2025_jan_to_may": [
+        "2025-01-31",
+        "2025-02-28",
+        "2025-03-31",
+        "2025-04-30",
+        "2025-05-31"
+      ],
+      "yearly_feb29_2024_to_2028": [
+        "2024-02-29",
+        "2025-02-28",
+        "2026-02-28",
+        "2027-02-28",
+        "2028-02-29"
+      ],
+      "downtime_daily_catchup": {
+        "next_run_at": "2026-01-01",
+        "recovery_date": "2026-02-09",
+        "max_occurrences_per_batch": 31,
+        "expected_total_generated": 40,
+        "expected_batch_sizes": [31, 9],
+        "expected_next_run_at_after": "2026-02-10"
+      },
+      "pause_and_resume_skip": {
+        "frequency": "monthly",
+        "day_of_month": 15,
+        "last_generated_occurrence": "2026-01-15",
+        "paused_on": "2026-01-20",
+        "resumed_on": "2026-04-16",
+        "expected_backfilled_count": 0,
+        "expected_next_run_at": "2026-05-15"
+      }
+    }
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "schema_version": "1.0.0",
+  "encoding": "UTF-8 (BOM tolerant)",
+  "standard": "RFC 4180",
+  "max_data_rows_per_file": 5000,
+  "canonical_header": [
+    "amount",
+    "biz_date",
+    "biz_time",
+    "type",
+    "account_name",
+    "to_account_name",
+    "linked_ledger_name",
+    "linked_ledger_id",
+    "category_path",
+    "refund_original_key",
+    "saving_plan_name",
+    "note",
+    "source",
+    "import_source_id"
+  ],
+  "effective_key_formula": "COALESCE(import_source_id, transaction.id)",
+  "category_escaping_rule": {
+    "step1_escape_backslash": "\\ -> \\\\",
+    "step2_escape_slash": "/ -> \\/",
+    "step3_join_levels": "escaped_level1 + '/' + escaped_level2 (level-1 direct has zero unescaped '/')",
+    "zero_collision_proof": {
+      "level1_a_slash_b": { "level1": "a/b", "level2": null, "encoded": "a\\/b" },
+      "level1_a_backslash_level2_b": { "level1": "a\\", "level2": "b", "encoded": "a\\\\/b" }
+    }
+  },
+  "formula_injection_rule": {
+    "dangerous_leading_chars": ["=", "+", "-", "@", "\t", "\r"],
+    "export_encode_regex": "^'*[=+\\-@\\t\\r] -> prepend single quote '",
+    "import_decode_regex": "^'+[=+\\-@\\t\\r] -> strip one leading single quote '"
+  },
+  "files": [
+    {
+      "filename": "01-manual-and-multi-refund.csv",
+      "design_ref": "docs/design.md §13, §17-9",
+      "purpose": "Pure manual transactions + multiple partial refunds including out-of-order refund appearing BEFORE its original expense, refund to different account, optional empty biz_time, direct level-1 category, and zero-duplicate round-trip via effective_key.",
+      "expected_data_row_count": 4,
+      "fresh_import_expected": {
+        "can_import": true,
+        "insert_count": 4,
+        "skip_duplicate_count": 0,
+        "error_count": 0,
+        "all_imported_rows_stored_source": "csv"
+      },
+      "same_db_roundtrip_expected": {
+        "can_import": true,
+        "insert_count": 0,
+        "skip_duplicate_count": 4,
+        "error_count": 0
+      }
+    },
+    {
+      "filename": "02-income-transfer-saving-plan.csv",
+      "design_ref": "docs/design.md §10, §13, §17-9",
+      "purpose": "Income + personal transfers + saving plan bindings + duplicate ledger name ('日常账本') disambiguated via linked_ledger_id + unattached personal transfer.",
+      "expected_data_row_count": 4,
+      "fresh_import_expected": {
+        "can_import": true,
+        "insert_count": 4,
+        "skip_duplicate_count": 0,
+        "error_count": 0
+      },
+      "companion_negative_rule": {
+        "description": "Removing linked_ledger_id from line 3 when user owns two ledgers named '日常账本' MUST fail precheck on line 3 with CSV_AMBIGUOUS_LEDGER_NAME."
+      }
+    },
+    {
+      "filename": "03-soft-delete-archived-and-category-escaping.csv",
+      "design_ref": "docs/design.md §5.2, §5.3, §13, §17-9",
+      "purpose": "Soft-deleted DB row matching effective_key + archived account/category historical references + zero-collision category path escaping ('a/b' vs 'a\\'/'b') + RFC 4180 comma & quote escaping.",
+      "expected_data_row_count": 4,
+      "soft_deleted_existing_key": "33333333-3333-4333-8333-333333333302",
+      "archived_account_reference_key": "33333333-3333-4333-8333-333333333301",
+      "expected_category_decodings": [
+        { "line_number": 4, "encoded": "a\\/b", "level1": "a/b", "level2": null },
+        { "line_number": 5, "encoded": "a\\\\/b", "level1": "a\\", "level2": "b" }
+      ],
+      "same_db_roundtrip_expected": {
+        "can_import": true,
+        "insert_count": 0,
+        "skip_duplicate_count": 4,
+        "error_count": 0
+      }
+    },
+    {
+      "filename": "04-shared-masked-formula-injection-and-conflicts.csv",
+      "design_ref": "docs/design.md §13, §17-9",
+      "purpose": "Mixed-source effective_key round-trip (imported original 'imp-ext-001' + manual refund) + formula-injection protection/symmetric unescaping + shared masked export rejection + same effective_key with modified refund_original_key conflict rejection.",
+      "expected_data_row_count": 7,
+      "mixed_source_original_key": "imp-ext-001",
+      "mixed_source_manual_refund_key": "44444444-4444-4444-8444-444444444402",
+      "shared_masked_line_number": 4,
+      "same_key_changed_refund_original_line_number": 8,
+      "same_key_conflict_effective_key": "44444444-4444-4444-8444-444444444499",
+      "db_existing_refund_original_key": "imp-ext-001",
+      "formula_unescape_checks": [
+        { "line_number": 2, "expected_decoded_note": "=SUM(1,1) 原先导入的外部原单" },
+        { "line_number": 3, "expected_decoded_note": "+CMD() 后续手工退款引用外部原单effective_key" },
+        { "line_number": 4, "expected_decoded_note": "-100 他人共享流水（账户与存钱计划已脱敏置空）" },
+        { "line_number": 5, "expected_decoded_note": "@alice 符号开头备注" },
+        { "line_number": 6, "expected_decoded_note": "\t制表符开头备注" },
+        { "line_number": 7, "expected_decoded_note": "'=原文本自带单引号与等号" }
+      ],
+      "precheck_expected_errors": [
+        {
+          "line_number": 4,
+          "error_code": "CSV_SHARED_MASKED_EXPORT_NOT_IMPORTABLE",
+          "reason": "Other member's shared-ledger row has masked empty account_name; must NOT be blindly attributed to importer."
+        },
+        {
+          "line_number": 8,
+          "error_code": "CSV_DUPLICATE_KEY_FIELD_MISMATCH",
+          "reason": "Matches existing effective_key 44444444-4444-4444-8444-444444444499 in DB, but refund_original_key changed from imp-ext-001 to imp-ext-999; must report conflict instead of silently skipping."
+        }
+      ]
+    }
+  ]
+}

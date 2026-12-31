@@ -1,0 +1,357 @@
+package com.cashew.recurring;
+
+import com.cashew.account.AccountRecord;
+import com.cashew.common.WriteTransactionLockOrderer;
+import com.cashew.transaction.TransactionRepository;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.sql.Date;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Authoritative server-side Recurring Task scheduler (docs/design.md §9).
+ *
+ * - Fires daily at 00:00 Asia/Shanghai
+ * - Permanent deduplication in recurring_occurrence_log(recurring_task_id, planned_occurrence)
+ * - Catch-up capped at 31 occurrences per batch
+ * - Auto-pauses tasks if account/category archived or ledger deleted/revoked
+ */
+@Service
+public class RecurringTaskScheduler {
+
+    public static final int MAX_CATCHUP_PER_BATCH = 31;
+
+    private final JdbcClient db;
+    private final TransactionRepository transactionRepository;
+    private final WriteTransactionLockOrderer locks;
+    private final ObjectMapper objectMapper;
+    private final Clock clock;
+
+    public RecurringTaskScheduler(
+            JdbcClient db,
+            TransactionRepository transactionRepository,
+            WriteTransactionLockOrderer locks,
+            ObjectMapper objectMapper,
+            Clock clock
+    ) {
+        this.db = db;
+        this.transactionRepository = transactionRepository;
+        this.locks = locks;
+        this.objectMapper = objectMapper;
+        this.clock = clock;
+    }
+
+    @Scheduled(cron = "0 0 0 * * *", zone = "Asia/Shanghai")
+    public void scheduledMidnightRun() {
+        LocalDate today = LocalDate.now(clock.withZone(RecurringTaskService.BIZ_ZONE));
+        runAllDueTasks(today);
+    }
+
+    /**
+     * Drains all due recurring tasks across consecutive <=31-occurrence batches until no due tasks remain (§9).
+     * Returns total number of newly generated transactions across all drained batches.
+     */
+    public int runAllDueTasks(LocalDate today) {
+        int totalGenerated = 0;
+        for (int round = 0; round < 512; round++) {
+            BatchStats stats = runDueTasksBatch(today);
+            totalGenerated += stats.generated();
+            if (stats.processed() == 0) {
+                break;
+            }
+        }
+        return totalGenerated;
+    }
+
+    /**
+     * Runs one catch-up batch (at most 31 occurrences per task) for all tasks due on or before {@code today}.
+     * Returns total number of newly generated transactions.
+     */
+    public int runDueTasks(LocalDate today) {
+        return runDueTasksBatch(today).generated();
+    }
+
+    private record BatchStats(int generated, int processed) {}
+
+    private BatchStats runDueTasksBatch(LocalDate today) {
+        List<UUID> dueTaskIds = db.sql("""
+                SELECT id FROM recurring_tasks
+                WHERE deleted_at IS NULL
+                  AND enabled = TRUE
+                  AND next_run_at IS NOT NULL
+                  AND next_run_at <= :today
+                ORDER BY next_run_at ASC, id ASC
+                """).param("today", Date.valueOf(today)).query(UUID.class).list();
+
+        int generated = 0;
+        int processed = 0;
+        for (UUID taskId : dueTaskIds) {
+            BatchStats one = runSingleTaskBatchStats(taskId, today);
+            generated += one.generated();
+            processed += one.processed();
+        }
+        return new BatchStats(generated, processed);
+    }
+
+    public int runSingleTaskBatch(UUID taskId, LocalDate today) {
+        return runSingleTaskBatchStats(taskId, today).generated();
+    }
+
+    private BatchStats runSingleTaskBatchStats(UUID taskId, LocalDate today) {
+        int generated = 0;
+        int processed = 0;
+        for (int step = 0; step < MAX_CATCHUP_PER_BATCH; step++) {
+            TaskRow peek = loadTask(taskId);
+            if (peek == null || peek.deleted() || !peek.enabled() || peek.nextRunAt() == null || peek.nextRunAt().isAfter(today)) {
+                break;
+            }
+            if (peek.endDate() != null && peek.nextRunAt().isAfter(peek.endDate())) {
+                clearNextRunAt(peek);
+                processed++;
+                break;
+            }
+
+            Outcome outcome = executeOneOccurrence(taskId, peek.nextRunAt(), today);
+            if (outcome == Outcome.GENERATED) {
+                generated++;
+                processed++;
+            } else if (outcome == Outcome.ALREADY_LOGGED_ADVANCED) {
+                processed++;
+            } else if (outcome == Outcome.PAUSED) {
+                processed++;
+                break;
+            } else {
+                break;
+            }
+        }
+        return new BatchStats(generated, processed);
+    }
+
+    private enum Outcome { GENERATED, ALREADY_LOGGED_ADVANCED, PAUSED, SKIPPED_DONE }
+
+    private Outcome executeOneOccurrence(UUID taskId, LocalDate plannedOccurrence, LocalDate today) {
+        return locks.execute(() -> {
+            TaskRow t = loadTask(taskId);
+            if (t == null) return WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(), List.of());
+            List<UUID> accs = new ArrayList<>();
+            UUID accId = optUuid(t.txnTemplate(), "account_id");
+            UUID toAccId = optUuid(t.txnTemplate(), "to_account_id");
+            if (accId != null) accs.add(accId);
+            if (toAccId != null) accs.add(toAccId);
+            List<UUID> ledgers = t.ledgerId() == null ? List.of() : List.of(t.ledgerId());
+            return WriteTransactionLockOrderer.LockPlan.of(accs, List.of(t.userId()), ledgers);
+        }, locked -> {
+            TaskRow t = loadTask(taskId);
+            if (t == null || t.deleted() || !t.enabled() || t.nextRunAt() == null
+                    || !t.nextRunAt().equals(plannedOccurrence) || plannedOccurrence.isAfter(today)) {
+                return Outcome.SKIPPED_DONE;
+            }
+
+            Instant now = clock.instant();
+            String type = t.txnTemplate().path("type").asText("");
+            long amountCent = t.txnTemplate().path("amount_cent").asLong(0);
+            UUID accountId = optUuid(t.txnTemplate(), "account_id");
+            UUID toAccountId = optUuid(t.txnTemplate(), "to_account_id");
+            UUID categoryId = optUuid(t.txnTemplate(), "category_id");
+            String note = t.txnTemplate().has("note") && !t.txnTemplate().get("note").isNull()
+                    ? t.txnTemplate().get("note").asText() : null;
+
+            // Validate accounts active
+            AccountRecord acc = accountId == null ? null : locked.account(accountId);
+            if (acc == null || !acc.userId().equals(t.userId()) || acc.deletedAt() != null || acc.archivedAt() != null) {
+                autoPause(locked, t.userId(), taskId, "account_archived", now);
+                return Outcome.PAUSED;
+            }
+            if ("transfer".equals(type)) {
+                AccountRecord toAcc = toAccountId == null ? null : locked.account(toAccountId);
+                if (toAcc == null || !toAcc.userId().equals(t.userId()) || toAcc.deletedAt() != null || toAcc.archivedAt() != null) {
+                    autoPause(locked, t.userId(), taskId, "account_archived", now);
+                    return Outcome.PAUSED;
+                }
+            }
+
+            // Validate ledger & category for expense/income (and optional ledger for transfer)
+            if (!"transfer".equals(type)) {
+                if (t.ledgerId() == null || transactionRepository.findActiveLedgerMembership(t.ledgerId(), t.userId()).isEmpty()) {
+                    autoPause(locked, t.userId(), taskId, "ledger_revoked", now);
+                    return Outcome.PAUSED;
+                }
+                Boolean catValid = categoryId != null && Boolean.TRUE.equals(db.sql("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM categories
+                            WHERE id = :cid AND ledger_id = :lid AND deleted_at IS NULL AND archived_at IS NULL
+                        )
+                        """).param("cid", categoryId).param("lid", t.ledgerId()).query(Boolean.class).single());
+                if (!catValid) {
+                    autoPause(locked, t.userId(), taskId, "category_archived", now);
+                    return Outcome.PAUSED;
+                }
+            } else if (t.ledgerId() != null && transactionRepository.findActiveLedgerMembership(t.ledgerId(), t.userId()).isEmpty()) {
+                autoPause(locked, t.userId(), taskId, "ledger_revoked", now);
+                return Outcome.PAUSED;
+            }
+
+            // Compute next run date
+            LocalDate nextRun = RecurringTaskService.nextOccurrenceAfter(t.rule(), plannedOccurrence);
+            if (t.endDate() != null && nextRun.isAfter(t.endDate())) {
+                nextRun = null;
+            }
+
+            // Permanent occurrence deduplication guard (§5.6 & §9)
+            int claimed = db.sql("""
+                    INSERT INTO recurring_occurrence_log (recurring_task_id, planned_occurrence, current_transaction_id, created_at)
+                    VALUES (:tid, :occ, NULL, :now)
+                    ON CONFLICT (recurring_task_id, planned_occurrence) DO NOTHING
+                    """).param("tid", taskId).param("occ", Date.valueOf(plannedOccurrence))
+                    .param("now", Timestamp.from(now)).update();
+
+            if (claimed == 0) {
+                long uSeq = locked.incrementUserSeq(t.userId(), now);
+                db.sql("""
+                        UPDATE recurring_tasks
+                        SET next_run_at = :nextRun, last_generated_occurrence = GREATEST(COALESCE(last_generated_occurrence, :occ), :occ),
+                            updated_at = :now, last_seq = :seq
+                        WHERE id = :id
+                        """)
+                        .param("nextRun", nextRun == null ? null : Date.valueOf(nextRun))
+                        .param("occ", Date.valueOf(plannedOccurrence))
+                        .param("now", Timestamp.from(now))
+                        .param("seq", uSeq)
+                        .param("id", taskId)
+                        .update();
+                return Outcome.ALREADY_LOGGED_ADVANCED;
+            }
+
+            UUID txId = UUID.randomUUID();
+            boolean isTransfer = "transfer".equals(type);
+            long txSeq = isTransfer
+                    ? locked.incrementUserSeq(t.userId(), now)
+                    : locked.incrementLedgerSeq(t.ledgerId(), now);
+
+            db.sql("""
+                    INSERT INTO transactions (
+                        id, scope, owner_user_id, ledger_id, author_detached, type, amount_cent,
+                        account_id, to_account_id, category_id, original_transaction_id,
+                        recurring_task_id, planned_occurrence, saving_plan_id,
+                        note, source, import_source_id, biz_date, biz_time,
+                        created_by, created_at, updated_at, deleted_at, last_seq
+                    ) VALUES (
+                        :id, :scope, :uid, :lid, FALSE, :type, :amt,
+                        :acc, :toAcc, :cat, NULL,
+                        :rtid, :pocc, NULL,
+                        :note, 'recurring', NULL, :bdate, '00:00',
+                        :uid, :now, :now, NULL, :seq
+                    )
+                    """)
+                    .param("id", txId)
+                    .param("scope", isTransfer ? "user" : "ledger")
+                    .param("uid", t.userId())
+                    .param("lid", t.ledgerId())
+                    .param("type", type)
+                    .param("amt", amountCent)
+                    .param("acc", accountId)
+                    .param("toAcc", isTransfer ? toAccountId : null)
+                    .param("cat", isTransfer ? null : categoryId)
+                    .param("rtid", taskId)
+                    .param("pocc", Date.valueOf(plannedOccurrence))
+                    .param("note", note)
+                    .param("bdate", Date.valueOf(plannedOccurrence))
+                    .param("now", Timestamp.from(now))
+                    .param("seq", txSeq)
+                    .update();
+
+            db.sql("""
+                    UPDATE recurring_occurrence_log
+                    SET current_transaction_id = :txId
+                    WHERE recurring_task_id = :tid AND planned_occurrence = :occ
+                    """).param("txId", txId).param("tid", taskId).param("occ", Date.valueOf(plannedOccurrence)).update();
+
+            locked.incrementAccountBalanceVersion(accountId, now);
+            if (isTransfer && toAccountId != null) {
+                locked.incrementAccountBalanceVersion(toAccountId, now);
+            }
+            if (!isTransfer && t.ledgerId() != null) {
+                transactionRepository.incrementLedgerVersion(t.ledgerId(), now);
+            }
+
+            long taskSeq = locked.incrementUserSeq(t.userId(), now);
+            db.sql("""
+                    UPDATE recurring_tasks
+                    SET next_run_at = :nextRun, last_generated_occurrence = :occ,
+                        updated_at = :now, last_seq = :seq
+                    WHERE id = :id
+                    """)
+                    .param("nextRun", nextRun == null ? null : Date.valueOf(nextRun))
+                    .param("occ", Date.valueOf(plannedOccurrence))
+                    .param("now", Timestamp.from(now))
+                    .param("seq", taskSeq)
+                    .param("id", taskId)
+                    .update();
+
+            return Outcome.GENERATED;
+        });
+    }
+
+    private void autoPause(
+            WriteTransactionLockOrderer.LockedResources locked, UUID userId, UUID taskId, String reason, Instant now) {
+        long uSeq = locked.incrementUserSeq(userId, now);
+        db.sql("""
+                UPDATE recurring_tasks
+                SET enabled = FALSE, paused_reason = :reason, next_run_at = NULL, updated_at = :now, last_seq = :seq
+                WHERE id = :id
+                """).param("reason", reason).param("now", Timestamp.from(now)).param("seq", uSeq).param("id", taskId).update();
+    }
+
+    private void clearNextRunAt(TaskRow task) {
+        locks.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(task.userId()), List.of()),
+                locked -> {
+                    Instant now = clock.instant();
+                    long seq = locked.incrementUserSeq(task.userId(), now);
+                    db.sql("UPDATE recurring_tasks SET next_run_at = NULL, updated_at = :now, last_seq = :seq WHERE id = :id")
+                            .param("now", Timestamp.from(now)).param("seq", seq).param("id", task.id()).update();
+                    return null;
+                }
+        );
+    }
+
+    private record TaskRow(
+            UUID id, UUID userId, UUID ledgerId, JsonNode txnTemplate, JsonNode rule,
+            LocalDate startDate, LocalDate endDate, boolean enabled, LocalDate nextRunAt, boolean deleted
+    ) {}
+
+    private TaskRow loadTask(UUID taskId) {
+        return db.sql("""
+                SELECT id, user_id, ledger_id, txn_template::text AS txn_template, rule::text AS rule,
+                       start_date, end_date, enabled, next_run_at, deleted_at IS NOT NULL AS deleted
+                FROM recurring_tasks WHERE id = :id
+                """).param("id", taskId).query((rs, row) -> new TaskRow(
+                rs.getObject("id", UUID.class),
+                rs.getObject("user_id", UUID.class),
+                rs.getObject("ledger_id", UUID.class),
+                objectMapper.readTree(rs.getString("txn_template")),
+                objectMapper.readTree(rs.getString("rule")),
+                rs.getObject("start_date", LocalDate.class),
+                rs.getObject("end_date", LocalDate.class),
+                rs.getBoolean("enabled"),
+                rs.getObject("next_run_at", LocalDate.class),
+                rs.getBoolean("deleted")
+        )).optional().orElse(null);
+    }
+
+    private static UUID optUuid(JsonNode node, String field) {
+        if (node == null || !node.has(field) || node.get(field).isNull()) return null;
+        String text = node.get(field).asText().trim();
+        return text.isEmpty() ? null : UUID.fromString(text);
+    }
+}
