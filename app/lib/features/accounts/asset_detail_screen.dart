@@ -642,7 +642,7 @@ class _CreditOpeningSplitDialog extends StatefulWidget {
 }
 
 class _CreditOpeningSplitDialogState extends State<_CreditOpeningSplitDialog> {
-  late final TextEditingController _amountCtrl = TextEditingController();
+  int? _amountCent;
   bool _submitting = false;
   String? _error;
 
@@ -650,17 +650,29 @@ class _CreditOpeningSplitDialogState extends State<_CreditOpeningSplitDialog> {
       ? -widget.account.openingBalanceCent
       : 0;
 
-  @override
-  void dispose() {
-    _amountCtrl.dispose();
-    super.dispose();
+  Future<void> _pickAmount() async {
+    final picked = await CashewAmountKeypadSheet.show(
+      context,
+      title: '已出账欠款（元）',
+      initialCent: _amountCent,
+      allowZero: true,
+      maxCent: _maxDebtCent,
+      overflowMessage:
+          '已出账欠款不可超过 ${CashewMoneyFormat.formatCents(_maxDebtCent)}',
+      sheetKey: const Key('credit_split_keypad_sheet'),
+      confirmKey: const Key('credit_split_keypad_confirm_btn'),
+    );
+    if (!mounted || picked == null) return;
+    setState(() {
+      _amountCent = picked.cents;
+      _error = null;
+    });
   }
 
   Future<void> _submit() async {
     if (_submitting) return;
-    final raw = _amountCtrl.text.trim();
-    final cents = raw.isEmpty ? 0 : CashewMoneyFormat.parseInputCents(raw);
-    if (cents == null || cents < 0 || cents > _maxDebtCent) {
+    final cents = _amountCent ?? 0;
+    if (cents < 0 || cents > _maxDebtCent) {
       setState(
         () => _error =
             '请输入 ¥0.00 至 ${CashewMoneyFormat.formatCents(_maxDebtCent)} 之间的已出账欠款',
@@ -702,14 +714,20 @@ class _CreditOpeningSplitDialogState extends State<_CreditOpeningSplitDialog> {
             style: CashewTypography.caption(color: colors.ink2),
           ),
           const SizedBox(height: 12),
-          TextField(
+          InkWell(
             key: const Key('credit_split_billed_input'),
-            controller: _amountCtrl,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(
-              labelText: '已出账欠款（元）',
-              hintText: '0.00',
-              border: OutlineInputBorder(),
+            onTap: _pickAmount,
+            child: InputDecorator(
+              decoration: const InputDecoration(
+                labelText: '已出账欠款（元）',
+                border: OutlineInputBorder(),
+              ),
+              child: Text(
+                _amountCent == null
+                    ? '点击使用自定义键盘输入'
+                    : CashewMoneyFormat.formatCents(_amountCent!),
+                style: CashewTypography.body(color: colors.ink),
+              ),
             ),
           ),
           if (_error != null) ...[

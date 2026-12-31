@@ -187,12 +187,13 @@ class _TaskCard extends StatelessWidget {
 
   String get _schedule {
     final rule = task.rule;
-    return switch (rule.frequency) {
+    final base = switch (rule.frequency) {
       'weekly' => '每周${_weekdays[(rule.dayOfWeek ?? 1) - 1]}',
       'monthly' => '每月 ${rule.dayOfMonth ?? 1} 日',
       'yearly' => '每年 ${rule.monthOfYear ?? 1} 月 ${rule.dayOfYearMonth ?? 1} 日',
       _ => '每日',
     };
+    return '$base ${rule.executionTime}';
   }
 
   String? get _reason => switch (task.pausedReason) {

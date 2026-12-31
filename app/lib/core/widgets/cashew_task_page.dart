@@ -1,6 +1,5 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../domain/money_format.dart';
 import '../theme/theme.dart';
 import 'cashew_wheel_date_picker_sheet.dart';
 
@@ -292,64 +291,3 @@ class CashewTaskNameField extends StatelessWidget {
   );
 }
 
-/// Keep the editable decimal text free of currency symbols and grouping.
-class CashewTaskAmountField extends StatefulWidget {
-  const CashewTaskAmountField({
-    super.key,
-    required this.controller,
-    required this.fieldKey,
-  });
-  final TextEditingController controller;
-  final Key fieldKey;
-  @override
-  State<CashewTaskAmountField> createState() => _CashewTaskAmountFieldState();
-}
-
-class _CashewTaskAmountFieldState extends State<CashewTaskAmountField> {
-  final _amountFocus = FocusNode();
-  @override
-  void initState() {
-    super.initState();
-    _amountFocus.addListener(_formatAmount);
-  }
-
-  @override
-  void dispose() {
-    _amountFocus.dispose();
-    super.dispose();
-  }
-
-  void _formatAmount() {
-    final cents = CashewMoneyFormat.parseInputCents(widget.controller.text);
-    if (cents == null) return;
-    final editing = _amountFocus.hasFocus;
-    final value = CashewMoneyFormat.formatCents(
-      cents,
-      includeCurrencySymbol: !editing,
-      useGrouping: !editing,
-    );
-    widget.controller.value = TextEditingValue(
-      text: value,
-      selection: TextSelection.collapsed(offset: value.length),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) => TextField(
-    key: widget.fieldKey,
-    controller: widget.controller,
-    focusNode: _amountFocus,
-    textAlign: TextAlign.right,
-    textInputAction: TextInputAction.done,
-    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-    style: CashewTypography.numeric(
-      fontSize: 14,
-      fontWeight: FontWeight.w400,
-      color: context.cashewColors.ink2,
-    ),
-    decoration: InputDecoration.collapsed(
-      hintText: '请输入金额',
-      hintStyle: CashewTypography.body(color: context.cashewColors.ink2),
-    ),
-  );
-}

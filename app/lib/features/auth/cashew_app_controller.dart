@@ -3525,6 +3525,12 @@ class CashewAppController extends ChangeNotifier {
         message: '执行日期最多为 28 号',
       );
     }
+    if (!RecurringRule.isValidExecutionTime(rule.executionTime)) {
+      throw const AccountStorageException(
+        errorCode: 'VALIDATION_FAILED',
+        message: '执行时间格式须为 HH:mm',
+      );
+    }
     final now = DateTime.now().toUtc().toIso8601String();
     final existing = existingId == null
         ? null

@@ -356,46 +356,57 @@ class _RecordAccountPickerSheetState extends State<RecordAccountPickerSheet> {
       onTap: () => setState(() => _selected = member.accountId),
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 52),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          child: Row(
-            children: [
-              CashewAccountIcon(
-                iconKey: member.iconKey,
-                subType: member.subType,
-                size: 32,
+        child: Row(
+          children: [
+            CashewAccountIcon(
+              iconKey: member.iconKey,
+              subType: member.subType,
+              size: 36,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    member.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: CashewTypography.billTitle(color: colors.ink),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: CashewTypography.cjk(
+                      fontSize: 11,
+                      color: colors.ink3,
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      member.name,
-                      style: CashewTypography.billTitle(color: colors.ink),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      sub,
-                      style: CashewTypography.caption(color: colors.transfer),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
+            ),
+            const SizedBox(width: 8),
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: MediaQuery.sizeOf(context).width * 0.4,
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  CashewMoneyFormat.formatCents(member.currentBalanceCent),
+                  style: CashewTypography.numeric(
+                    fontSize: 14,
+                    color: colors.ink,
+                  ),
                 ),
               ),
-              const SizedBox(width: 8),
-              Text(
-                CashewMoneyFormat.formatCents(member.currentBalanceCent),
-                style: CashewTypography.billAmount(color: colors.ink2),
-              ),
-              const SizedBox(width: 10),
-              _SelectionCheck(checked: checked),
-            ],
-          ),
+            ),
+            const SizedBox(width: 12),
+            _SelectionCheck(checked: checked, round: widget.compact),
+          ],
         ),
       ),
     );

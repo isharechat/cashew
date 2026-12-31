@@ -597,10 +597,21 @@ void main() {
         find.byKey(const Key('recurring_name_input')),
         '年度会员',
       );
-      await tester.enterText(
-        find.byKey(const Key('recurring_amount_input')),
-        '198.00',
+      await tester.tap(find.byKey(const Key('recurring_amount_input')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('recurring_amount_keypad_sheet')),
+        findsOneWidget,
       );
+      for (final digit in ['1', '9', '8']) {
+        await tester.tap(find.byKey(Key('keypad_key_$digit')));
+        await tester.pump();
+      }
+      await tester.tap(
+        find.byKey(const Key('recurring_amount_keypad_confirm_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('¥198.00'), findsOneWidget);
       Future<void> setYear(String field, int year) async {
         final row = find.byKey(Key(field));
         await tester.ensureVisible(row);
@@ -1198,10 +1209,21 @@ void main() {
         await tester.tap(find.byKey(const Key('credit_limit_row')));
         await tester.pumpAndSettle();
         expect(find.text('设置总额度'), findsOneWidget);
-        await tester.enterText(
-          find.byKey(const Key('credit_limit_input')),
-          '30000',
+        await tester.tap(find.byKey(const Key('credit_limit_input')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('credit_limit_keypad_sheet')),
+          findsOneWidget,
         );
+        for (final digit in ['3', '0', '0', '0', '0']) {
+          await tester.tap(find.byKey(Key('keypad_key_$digit')));
+          await tester.pump();
+        }
+        await tester.tap(
+          find.byKey(const Key('credit_limit_keypad_confirm_btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('30,000.00'), findsOneWidget);
         await tester.tap(find.byKey(const Key('credit_limit_confirm_button')));
         await tester.pumpAndSettle();
         expect(find.text('30,000.00'), findsOneWidget);
