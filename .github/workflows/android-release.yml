@@ -53,7 +53,11 @@ jobs:
         run: |
           git clone --depth 1 --branch 3.50.3 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          sdk_root=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK unavailable}}
+          sdkmanager=$(find "$sdk_root/cmdline-tools" -path '*/bin/sdkmanager' -print -quit)
+          : "${sdkmanager:?Android SDK command-line tools unavailable}"
+          "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          echo "CASHEW_ANDROID_SDK=$sdk_root" >> "$GITHUB_ENV"
 
       - name: Build and verify signed APK
         working-directory: app
@@ -83,7 +87,7 @@ jobs:
             --dart-define="CASHEW_UPDATE_CHANNEL=$CHANNEL" \
             --dart-define="CASHEW_UPDATE_MANIFEST_URL=$MANIFEST_URL"
           apk=build/app/outputs/flutter-apk/app-release.apk
-          tools="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          tools="$CASHEW_ANDROID_SDK/build-tools/36.0.0"
           "$tools/apksigner" verify "$apk"
           package=$("$tools/aapt" dump badging "$apk" | sed -n '1p')
           if [[ ! "$package" =~ versionCode=\'([0-9]+)\'\ versionName=\'([^\']+)\' ]]; then
