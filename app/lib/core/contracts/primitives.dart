@@ -131,7 +131,8 @@ enum CashewErrorCode {
   csvSharedMaskedExportNotImportable('CSV_SHARED_MASKED_EXPORT_NOT_IMPORTABLE'),
   csvCategoryPathInvalid('CSV_CATEGORY_PATH_INVALID'),
   csvOpeningEffectiveDateConflict('CSV_OPENING_EFFECTIVE_DATE_CONFLICT'),
-  csvUnkeyedConfirmationRequired('CSV_UNKEYED_CONFIRMATION_REQUIRED');
+  csvUnkeyedConfirmationRequired('CSV_UNKEYED_CONFIRMATION_REQUIRED'),
+  unknown('UNKNOWN');
 
   const CashewErrorCode(this.wireValue);
 
@@ -142,11 +143,7 @@ enum CashewErrorCode {
   };
 
   static CashewErrorCode fromWire(String raw) {
-    final code = _byWire[raw];
-    if (code == null) {
-      throw FormatException('Unknown CashewErrorCode: "$raw"');
-    }
-    return code;
+    return _byWire[raw] ?? CashewErrorCode.unknown;
   }
 
   static CashewErrorCode? tryFromWire(String? raw) {

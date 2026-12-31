@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/domain/account_balance_engine.dart';
+import '../../core/domain/cashew_clock.dart';
 import '../../core/domain/category_icon_catalog.dart';
 import '../../core/domain/money_format.dart';
 import '../../core/domain/statistics_engine.dart';
@@ -40,6 +41,26 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
   Set<String> _selectedLedgerIds = {};
   Set<String> _selectedAccountIds = {};
   Set<String> _selectedCategoryIds = {};
+
+  Object? _cachedReportKey;
+  StatisticsReport? _cachedReport;
+  Object? _cachedBalanceKey;
+  PeriodBalanceSummary? _cachedPeriodBalance;
+
+  static String _sortedSetKey(Set<String> values) {
+    if (values.isEmpty) return '';
+    final list = values.toList()..sort();
+    return list.join(',');
+  }
+
+  static String? _formatSyncTimestamp(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final parsed = DateTime.tryParse(raw);
+    if (parsed == null) return raw;
+    final sh = CashewClock.nowShanghai(parsed);
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(sh.month)}-${two(sh.day)} ${two(sh.hour)}:${two(sh.minute)}';
+  }
 
   @override
   void initState() {
@@ -405,29 +426,71 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                     ? ctrl.ledgers.map((l) => l.id).toSet()
                     : _selectedLedgerIds,
               );
-              final report = StatisticsEngine.compute(
-                allTransactions: ctrl.allTransactions,
-                allCategories: ctrl.allCategories,
-                periodMode: _periodMode,
-                year: _year,
-                month: _month,
-                kind: _kind,
-                ledgerIds: _selectedLedgerIds,
-                accountIds: _selectedAccountIds,
-                categoryIds: _selectedCategoryIds,
-                isAllRange: isAllRange,
-                startDate: startDate,
-                endDate: endDate,
+              final ledgerKey = _sortedSetKey(_selectedLedgerIds);
+              final accountKey = _sortedSetKey(_selectedAccountIds);
+              final categoryKey = _sortedSetKey(_selectedCategoryIds);
+              final reportKey = (
+                ctrl.dataRevision,
+                _periodMode,
+                _year,
+                _month,
+                _kind,
+                ledgerKey,
+                accountKey,
+                categoryKey,
+                isAllRange,
+                startDate,
+                endDate,
               );
+              final StatisticsReport report;
+              if (_cachedReportKey == reportKey && _cachedReport != null) {
+                report = _cachedReport!;
+              } else {
+                report = StatisticsEngine.compute(
+                  allTransactions: ctrl.allTransactions,
+                  allCategories: ctrl.allCategories,
+                  periodMode: _periodMode,
+                  year: _year,
+                  month: _month,
+                  kind: _kind,
+                  ledgerIds: _selectedLedgerIds,
+                  accountIds: _selectedAccountIds,
+                  categoryIds: _selectedCategoryIds,
+                  isAllRange: isAllRange,
+                  startDate: startDate,
+                  endDate: endDate,
+                );
+                _cachedReportKey = reportKey;
+                _cachedReport = report;
+              }
               final (balStart, balEnd) = _resolveBalanceBounds(todayY);
-              final periodBalance = _selectedCategoryIds.isNotEmpty
-                  ? null
-                  : ctrl.periodBalanceSummary(
-                      ledgerIds: _selectedLedgerIds,
-                      accountIds: _selectedAccountIds,
-                      startDate: balStart,
-                      endDate: balEnd,
-                    );
+              final balanceKey = (
+                ctrl.dataRevision,
+                ctrl.todayBizDate,
+                ledgerKey,
+                accountKey,
+                _selectedCategoryIds.isNotEmpty,
+                balStart,
+                balEnd,
+              );
+              final PeriodBalanceSummary? periodBalance;
+              if (_cachedBalanceKey == balanceKey) {
+                periodBalance = _cachedPeriodBalance;
+              } else {
+                periodBalance = _selectedCategoryIds.isNotEmpty
+                    ? null
+                    : ctrl.periodBalanceSummary(
+                        ledgerIds: _selectedLedgerIds,
+                        accountIds: _selectedAccountIds,
+                        startDate: balStart,
+                        endDate: balEnd,
+                      );
+                _cachedBalanceKey = balanceKey;
+                _cachedPeriodBalance = periodBalance;
+              }
+              final syncedAtLabel = _formatSyncTimestamp(
+                freshness.oldestSyncedAt,
+              );
 
               return ListView(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
@@ -645,6 +708,15 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                       key: const Key('stats_sync_freshness'),
                       textAlign: TextAlign.center,
                       style: CashewTypography.meta(color: colors.pending),
+                    ),
+                  ],
+                  if (syncedAtLabel != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '数据同步于 $syncedAtLabel',
+                      key: const Key('stats_sync_timestamp'),
+                      textAlign: TextAlign.center,
+                      style: CashewTypography.meta(color: colors.ink3),
                     ),
                   ],
                   const SizedBox(height: 12),
@@ -1112,7 +1184,7 @@ class _CategoryRankBar extends StatelessWidget {
               decoration: BoxDecoration(color: color, shape: BoxShape.circle),
               alignment: Alignment.center,
               child: Text(
-                item.name.substring(0, 1),
+                item.name.isEmpty ? '' : item.name.characters.take(1).toString(),
                 style: CashewTypography.captionMedium(color: Colors.white),
               ),
             ),

@@ -1,8 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/domain/account_activity.dart';
+import '../../core/domain/account_balance_engine.dart';
 import '../../core/domain/credit_card_engine.dart';
 import '../../core/domain/money_format.dart';
+import '../../core/network/network.dart';
 import '../../core/storage/storage.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
@@ -36,20 +38,29 @@ class AssetDetailScreen extends StatelessWidget {
             children: [Center(child: Text('账户不存在'))],
           );
         }
-        final balance =
-            controller.netWorthOverview.balanceCentByAccountId[accountId] ??
-            account.openingBalanceCent;
-        final months = AccountActivity.months(
-          controller.allTransactions,
-          accountId,
-        );
+        final int balance;
+        final List<AccountMonthActivity> months;
+        try {
+          balance =
+              controller.netWorthOverview.balanceCentByAccountId[accountId] ??
+              account.openingBalanceCent;
+          months = AccountActivity.months(
+            controller.allTransactions,
+            accountId,
+          );
+        } on AccountBalanceOverflow {
+          return _AccountPage(
+            title: account.name,
+            children: const [CashewGlassCard(child: Text('金额超出可汇总范围'))],
+          );
+        }
         final creditMetrics = account.accountGroup == 'credit'
             ? controller.creditCardMetricsById[accountId]
             : null;
         final showStatementCard =
             creditMetrics != null && creditMetrics.hasCycleConfig;
-        return _AccountPage(
-          title: account.name,
+        final headerWidget = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Material(
               color: colors.surfaceCard,
@@ -133,15 +144,28 @@ class AssetDetailScreen extends StatelessWidget {
             ),
             const SizedBox(height: 14),
             if (showStatementCard) ...[
-              _CreditStatementCard(account: account, metrics: creditMetrics),
+              _CreditStatementCard(
+                controller: controller,
+                account: account,
+                metrics: creditMetrics,
+              ),
               const SizedBox(height: 14),
             ],
             if (months.isEmpty) _EmptyActivity(colors: colors),
-            for (final month in months) ...[
-              _buildMonthSection(context, colors, month),
-              const SizedBox(height: 12),
-            ],
           ],
+        );
+        return _AccountPage(
+          title: account.name,
+          sliver: SliverList.builder(
+            itemCount: 1 + months.length,
+            itemBuilder: (context, index) {
+              if (index == 0) return headerWidget;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _buildMonthSection(context, colors, months[index - 1]),
+              );
+            },
+          ),
         );
       },
     );
@@ -218,10 +242,32 @@ class AssetDetailScreen extends StatelessWidget {
 
 /// Figma 03B (31:5807). Re-read the month after a bill is changed or deleted.
 class _CreditStatementCard extends StatelessWidget {
-  const _CreditStatementCard({required this.account, required this.metrics});
+  const _CreditStatementCard({
+    required this.controller,
+    required this.account,
+    required this.metrics,
+  });
 
+  final CashewAppController controller;
   final LocalAccount account;
   final CreditCardDerivedMetrics metrics;
+
+  Future<void> _openSplitDialog(BuildContext context) async {
+    final baselineDate = metrics.statementDate ?? controller.todayBizDate;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _CreditOpeningSplitDialog(
+        controller: controller,
+        account: account,
+        baselineStatementDate: baselineDate,
+      ),
+    );
+    if (confirmed == true && context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已确认本期已出账欠款基线')));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -297,12 +343,20 @@ class _CreditStatementCard extends StatelessWidget {
           Divider(height: 1, thickness: 1, color: colors.divider),
           const SizedBox(height: 12),
           if (isPending)
-            Center(
-              child: Text(
-                '资料不足',
-                key: const Key('asset_detail_statement_pending'),
-                style: CashewTypography.body(color: colors.pending),
-              ),
+            Column(
+              children: [
+                Text(
+                  '资料不足',
+                  key: const Key('asset_detail_statement_pending'),
+                  style: CashewTypography.body(color: colors.pending),
+                ),
+                const SizedBox(height: 6),
+                TextButton(
+                  key: const Key('asset_detail_confirm_split_btn'),
+                  onPressed: () => _openSplitDialog(context),
+                  child: const Text('补录已出账欠款'),
+                ),
+              ],
             )
           else
             Row(
@@ -558,4 +612,115 @@ class _EmptyActivity extends StatelessWidget {
       child: Text('暂无账户流水', style: CashewTypography.body(color: colors.ink3)),
     ),
   );
+}
+
+class _CreditOpeningSplitDialog extends StatefulWidget {
+  const _CreditOpeningSplitDialog({
+    required this.controller,
+    required this.account,
+    required this.baselineStatementDate,
+  });
+
+  final CashewAppController controller;
+  final LocalAccount account;
+  final String baselineStatementDate;
+
+  @override
+  State<_CreditOpeningSplitDialog> createState() =>
+      _CreditOpeningSplitDialogState();
+}
+
+class _CreditOpeningSplitDialogState extends State<_CreditOpeningSplitDialog> {
+  late final TextEditingController _amountCtrl = TextEditingController();
+  bool _submitting = false;
+  String? _error;
+
+  int get _maxDebtCent => widget.account.openingBalanceCent < 0
+      ? -widget.account.openingBalanceCent
+      : 0;
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final raw = _amountCtrl.text.trim();
+    final cents = raw.isEmpty ? 0 : CashewMoneyFormat.parseInputCents(raw);
+    if (cents == null || cents < 0 || cents > _maxDebtCent) {
+      setState(
+        () => _error =
+            '请输入 ¥0.00 至 ${CashewMoneyFormat.formatCents(_maxDebtCent)} 之间的已出账欠款',
+      );
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      await widget.controller.confirmCreditCardOpeningSplit(
+        accountId: widget.account.id,
+        baselineStatementDate: widget.baselineStatementDate,
+        openingBilledDebtCent: cents,
+      );
+      if (mounted) Navigator.of(context).pop(true);
+    } on AccountStorageException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } on CashewApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    return AlertDialog(
+      backgroundColor: colors.surfaceCard,
+      title: const Text('补录已出账欠款'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '账单日 ${widget.baselineStatementDate}，开卡总欠款 ${CashewMoneyFormat.formatCents(_maxDebtCent)}。请填写其中已出账部分：',
+            style: CashewTypography.caption(color: colors.ink2),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('credit_split_billed_input'),
+            controller: _amountCtrl,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(
+              labelText: '已出账欠款（元）',
+              hintText: '0.00',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _error!,
+              style: CashewTypography.caption(color: colors.expense),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('credit_split_confirm_btn'),
+          onPressed: _submitting ? null : _submit,
+          child: Text(_submitting ? '提交中...' : '确认'),
+        ),
+      ],
+    );
+  }
 }

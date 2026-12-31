@@ -4,6 +4,7 @@ import '../../core/contracts/contracts.dart';
 import '../../core/domain/account_catalog.dart';
 import '../../core/domain/calculator_engine.dart';
 import '../../core/domain/money_format.dart';
+import '../../core/network/network.dart';
 import '../../core/storage/storage.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
@@ -836,6 +837,10 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
           }
           _errorText = ex.message;
         });
+      }
+    } on CashewApiException catch (ex) {
+      if (mounted) {
+        setState(() => _errorText = ex.message);
       }
     } finally {
       if (mounted) setState(() => _saving = false);

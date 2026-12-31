@@ -20,6 +20,10 @@ services:
   server:
     image: ${CASHEW_SERVER_IMAGE:-ghcr.io/isharechat/cashew-server:v1.0.0-beta.1}
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -27,6 +31,7 @@ services:
       - "${CASHEW_BIND_HOST:-127.0.0.1}:${CASHEW_PORT:-8080}:8080"
     environment:
       TZ: Asia/Shanghai
+      JAVA_TOOL_OPTIONS: ${CASHEW_JAVA_TOOL_OPTIONS:--XX:MaxRAMPercentage=75.0}
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-cashew}
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-cashew}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-}

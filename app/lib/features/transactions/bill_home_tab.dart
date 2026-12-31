@@ -455,9 +455,10 @@ class _BillDaySliverState extends State<BillDaySliver> {
     late final originals = {
       for (final t in controller.allTransactions) t.id: t,
     };
-    final refundedByOriginalId = BillDayGroupCard.computeRefundedTotals(
-      controller.allTransactions,
-    );
+    final refundedByOriginalId = {
+      for (final entry in controller.refundStatsByOriginalId.entries)
+        entry.key: entry.value.refundedCent,
+    };
     return SliverList.builder(
       itemCount: starts.length,
       itemBuilder: (context, index) {
@@ -471,6 +472,7 @@ class _BillDaySliverState extends State<BillDaySliver> {
             transactions: day,
             categoryById: categories,
             accountById: accounts,
+            resolveAccountName: controller.displayAccountName,
             txById: day.any((tx) => tx.originalTransactionId != null)
                 ? originals
                 : const {},
@@ -533,6 +535,7 @@ class BillDayGroupCard extends StatelessWidget {
     required this.transactions,
     required this.categoryById,
     required this.accountById,
+    this.resolveAccountName,
     required this.txById,
     this.refundedByOriginalId = const {},
     required this.todayBizDate,
@@ -547,6 +550,8 @@ class BillDayGroupCard extends StatelessWidget {
   final List<LocalTransaction> transactions;
   final Map<String, LocalCategory> categoryById;
   final Map<String, LocalAccount> accountById;
+  final String? Function(String? accountId, {String? ledgerId})?
+      resolveAccountName;
   final Map<String, LocalTransaction> txById;
   final Map<String, int> refundedByOriginalId;
   final String todayBizDate;
@@ -707,6 +712,7 @@ class BillDayGroupCard extends StatelessWidget {
                     tx: tx,
                     categoryById: categoryById,
                     accountById: accountById,
+                    resolveAccountName: resolveAccountName,
                     txById: txById,
                     refundedCent: accountId == null
                         ? (refundedByOriginalId[tx.id] ?? 0)
@@ -741,6 +747,7 @@ class BillTransactionRow extends StatelessWidget {
     required this.tx,
     required this.categoryById,
     required this.accountById,
+    this.resolveAccountName,
     this.txById = const {},
     this.refundedCent = 0,
     this.searchResult = false,
@@ -754,6 +761,8 @@ class BillTransactionRow extends StatelessWidget {
   final LocalTransaction tx;
   final Map<String, LocalCategory> categoryById;
   final Map<String, LocalAccount> accountById;
+  final String? Function(String? accountId, {String? ledgerId})?
+      resolveAccountName;
   final Map<String, LocalTransaction> txById;
   final int refundedCent;
   final bool isFuture;
@@ -830,8 +839,12 @@ class BillTransactionRow extends StatelessWidget {
     final amountPrefix = hasRefundOffset
         ? (netExpenseCent > 0 ? '-' : (netExpenseCent < 0 ? '+' : ''))
         : baseAmountPrefix;
-    final from = accountById[tx.accountId]?.name;
-    final to = accountById[tx.toAccountId]?.name;
+    final from =
+        resolveAccountName?.call(tx.accountId, ledgerId: tx.ledgerId) ??
+        accountById[tx.accountId]?.name;
+    final to =
+        resolveAccountName?.call(tx.toAccountId, ledgerId: tx.ledgerId) ??
+        accountById[tx.toAccountId]?.name;
     final accountSubtitle = switch (tx.type) {
       _ when tx.accountMasked => '他人账户',
       _ when tx.authorDetached => '已退出',

@@ -130,7 +130,14 @@ public class WriteTransactionLockOrderer {
                     .ifPresent(seq -> lockedLedgerSeqs.put(ledgerId, seq));
         }
 
-        return new LockedResources(jdbcClient, lockedAccounts, lockedUserSeqs, lockedLedgerSeqs);
+        return new LockedResources(
+                jdbcClient,
+                Set.copyOf(sortedAccountIds),
+                Set.copyOf(sortedLedgerIds),
+                lockedAccounts,
+                lockedUserSeqs,
+                lockedLedgerSeqs
+        );
     }
 
     public record LockPlan(Set<UUID> accountIds, Set<UUID> userIds, Set<UUID> ledgerIds) {
@@ -165,6 +172,8 @@ public class WriteTransactionLockOrderer {
 
     public static final class LockedResources {
         private final JdbcClient jdbcClient;
+        private final Set<UUID> plannedAccountIds;
+        private final Set<UUID> plannedLedgerIds;
         private final Map<UUID, AccountRecord> accounts;
         private final Map<UUID, Long> accountBalanceVersions;
         private final Map<UUID, Long> userSeqs;
@@ -172,11 +181,15 @@ public class WriteTransactionLockOrderer {
 
         LockedResources(
                 JdbcClient jdbcClient,
+                Set<UUID> plannedAccountIds,
+                Set<UUID> plannedLedgerIds,
                 Map<UUID, AccountRecord> accounts,
                 Map<UUID, Long> userSeqs,
                 Map<UUID, Long> ledgerSeqs
         ) {
             this.jdbcClient = jdbcClient;
+            this.plannedAccountIds = plannedAccountIds;
+            this.plannedLedgerIds = plannedLedgerIds;
             this.accounts = accounts;
             this.accountBalanceVersions = new LinkedHashMap<>();
             for (var e : accounts.entrySet()) {
@@ -188,6 +201,14 @@ public class WriteTransactionLockOrderer {
 
         public AccountRecord account(UUID accountId) {
             return accounts.get(accountId);
+        }
+
+        public boolean wasAccountPlanned(UUID accountId) {
+            return plannedAccountIds.contains(accountId);
+        }
+
+        public boolean wasLedgerPlanned(UUID ledgerId) {
+            return plannedLedgerIds.contains(ledgerId);
         }
 
         public boolean hasLockedAccount(UUID accountId) {

@@ -567,6 +567,18 @@ class SharedLedgerAuthzAndMaskingTest extends AbstractIntegrationTest {
         UUID accA1 = createAccount(ownerA, "存钱主卡", "SECRET-SAVING-NOTE");
         UUID incomeCatId = findCategoryId(ownerA.accessToken(), ownerA.ledgerId(), "income");
         UUID secretSavingPlanId = UUID.randomUUID();
+        assertThat(postJson("/api/v1/saving-plans", Map.of(
+                "id", secretSavingPlanId.toString(),
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", ownerA.instanceId(),
+                "sync_epoch", "1",
+                "name", "私密存钱计划",
+                "icon", "piggy",
+                "target_amount_cent", 200000,
+                "account_id", accA1.toString(),
+                "start_date", "2026-01-01",
+                "end_date", "2026-12-31"
+        ), ownerA.accessToken()).statusCode()).isEqualTo(201);
         UUID incomeTxId = UUID.randomUUID();
 
         HttpResponse<String> createInc = postJson("/api/v1/transactions", Map.ofEntries(
@@ -1017,8 +1029,14 @@ class SharedLedgerAuthzAndMaskingTest extends AbstractIntegrationTest {
                         '{"frequency":"daily"}',DATE '2027-01-01',true,current_seq FROM seq
                     """).param("ledger", ledger).param("account", account).param("category", category).update();
         }
-        // Plan creation is delivered separately. Seed an already linked historical deposit.
+        // Seed a real saving plan owned by B bound to b1 so V14 FK & ownership invariants hold.
         var plan = UUID.randomUUID();
+        jdbcClient.sql("""
+                WITH seq AS (UPDATE user_seq_counters SET current_seq = current_seq + 1
+                    WHERE user_id = :uid RETURNING current_seq)
+                INSERT INTO saving_plans (id, user_id, name, icon, target_amount_cent, account_id, start_date, end_date, status, last_seq)
+                SELECT :plan, :uid, '历史存钱计划', 'compass', 100000, :acc, DATE '2026-01-01', DATE '2027-12-31', 'active', current_seq FROM seq
+                """).param("plan", plan).param("uid", b.userId()).param("acc", b1).update();
         jdbcClient.sql("UPDATE transactions SET saving_plan_id = :plan WHERE id = :income")
                 .param("plan", plan).param("income", income).update();
         assertPrivateFacts(b, b1, plan, expectedBalance, 0);

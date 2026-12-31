@@ -237,8 +237,9 @@ class _CategoryDonutPainter extends CustomPainter {
       if (arc.index < 5 && (slice.ratio >= 0.04 || arc.index < 4)) {
         final midAngle = arc.startAngle + arc.sweep / 2;
         final pct = (slice.ratio * 100).round();
-        final shortName = slice.name.length > 4
-            ? '${slice.name.substring(0, 4)}…'
+        final chars = slice.name.characters;
+        final shortName = chars.length > 4
+            ? '${chars.take(4)}…'
             : slice.name;
         labelPlacements.add((
           angle: midAngle,

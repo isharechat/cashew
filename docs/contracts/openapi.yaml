@@ -3103,6 +3103,7 @@ components:
           $ref: "#/components/schemas/Uint64String"
         known_ledger_ids:
           type: array
+          maxItems: 500
           items:
             $ref: "#/components/schemas/Uuid"
 
@@ -3330,8 +3331,19 @@ components:
           $ref: "#/components/schemas/Uint64String"
         ledger_ids:
           type: array
+          maxItems: 500
           items:
             $ref: "#/components/schemas/Uuid"
+        user_since_seq:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        ledger_since_seqs:
+          oneOf:
+            - type: object
+              additionalProperties:
+                $ref: "#/components/schemas/Uint64String"
+            - type: "null"
 
     SyncRoundLedgerVector:
       type: object

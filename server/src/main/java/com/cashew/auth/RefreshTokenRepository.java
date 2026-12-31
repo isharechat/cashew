@@ -41,6 +41,17 @@ public class RefreshTokenRepository {
                 .update();
     }
 
+    public Optional<RefreshTokenRecord> findByTokenHash(String tokenHash) {
+        return jdbcClient.sql("""
+                        SELECT id, user_id, token_hash, auth_epoch, expires_at, revoked_at, created_at
+                        FROM refresh_tokens
+                        WHERE token_hash = :tokenHash
+                        """)
+                .param("tokenHash", tokenHash)
+                .query(RefreshTokenRepository::mapRow)
+                .optional();
+    }
+
     public Optional<RefreshTokenRecord> findByTokenHashForUpdate(String tokenHash) {
         return jdbcClient.sql("""
                         SELECT id, user_id, token_hash, auth_epoch, expires_at, revoked_at, created_at
@@ -51,6 +62,16 @@ public class RefreshTokenRepository {
                 .param("tokenHash", tokenHash)
                 .query(RefreshTokenRepository::mapRow)
                 .optional();
+    }
+
+    public int deleteExpiredOrRevokedBefore(Instant cutoff) {
+        return jdbcClient.sql("""
+                        DELETE FROM refresh_tokens
+                        WHERE expires_at < :cutoff
+                           OR (revoked_at IS NOT NULL AND revoked_at < :cutoff)
+                        """)
+                .param("cutoff", OffsetDateTime.ofInstant(cutoff, ZoneOffset.UTC))
+                .update();
     }
 
     public void revokeById(UUID id, Instant revokedAt) {

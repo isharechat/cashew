@@ -141,7 +141,7 @@ class CreditCardDerivedMetrics {
 
   bool get isPaymentUrgent =>
       (remainingDueCent ?? 0) > 0 &&
-      (overdueDays > 0 || (daysUntilDue != null && daysUntilDue! <= 3));
+      (overdueDays > 0 || (daysUntilDue != null && daysUntilDue! <= 7));
 
   String? get statusBadgeText => statementStatusText();
 
@@ -228,17 +228,16 @@ abstract final class CreditCardEngine {
     return inclusion != 'next_cycle' && inclusion != 'next';
   }
 
-  /// Most recent statement date <= asOfDate (strictly < if statement day belongs to next cycle).
+  /// Most recent statement date <= asOfDate.
+  /// Statement issuance occurs on `statementDay` regardless of `inclusion`;
+  /// `inclusion` only decides whether same-day transactions belong to this cycle or next.
   static DateTime latestStatementDateOnOrBefore(
     DateTime asOf,
     int statementDay, {
     String? inclusion,
   }) {
-    final includeSameDay = _includeOnStatementDay(inclusion);
     final thisMonthStmt = _clampDay(asOf.year, asOf.month, statementDay);
-    if (includeSameDay
-        ? !thisMonthStmt.isAfter(asOf)
-        : thisMonthStmt.isBefore(asOf)) {
+    if (!thisMonthStmt.isAfter(asOf)) {
       return thisMonthStmt;
     }
     return _addMonths(thisMonthStmt, -1, statementDay);
@@ -360,7 +359,7 @@ abstract final class CreditCardEngine {
     double usageRatio = 0;
     bool isOverLimit = false;
     if (limit != null) {
-      final rawAvail = limit + signedBalance;
+      final rawAvail = limit - currentDebt;
       available = rawAvail < 0 ? 0 : rawAvail;
       if (limit <= 0) {
         usageRatio = 0;
@@ -457,12 +456,11 @@ abstract final class CreditCardEngine {
     } else if (account.debtBaselineState == 'pending_split' &&
         account.openingEffectiveDate != null) {
       final openDt = _parseDate(account.openingEffectiveDate!);
-      final firstStmtAfterOpen = statementDateForSpend(
-        openDt,
-        stmtDay,
-        inclusion: account.statementDayInclusion,
-      );
-      inBaselineCycle = !stmtDt.isAfter(firstStmtAfterOpen);
+      final thisMonthOpenStmt = _clampDay(openDt.year, openDt.month, stmtDay);
+      final firstStmtAfterOpen = thisMonthOpenStmt.isAfter(openDt)
+          ? thisMonthOpenStmt
+          : _addMonths(thisMonthOpenStmt, 1, stmtDay);
+      inBaselineCycle = stmtDt.isBefore(firstStmtAfterOpen);
     } else {
       inBaselineCycle = false;
     }
@@ -583,16 +581,19 @@ abstract final class CreditCardEngine {
       if (d != 0) return d;
       final t = a.eventTime.compareTo(b.eventTime);
       if (t != 0) return t;
-      final c = a.createdAt.compareTo(b.createdAt);
+      final c = _compareCreatedAt(a.createdAt, b.createdAt);
       if (c != 0) return c;
       return a.id.compareTo(b.id);
     });
 
     // A confirmed split changes the billed portion, never the running account balance.
-    // Replay both statements from the same chronological stream, including late repayments.
+    // Replay statements from the same chronological stream, including late repayments.
     ({int due, int remaining, int paid, int income, int adjusted}) replay(
       DateTime statement,
     ) {
+      if (effectiveStart != null && asOfDate.compareTo(effectiveStart) < 0) {
+        return (due: 0, remaining: 0, paid: 0, income: 0, adjusted: 0);
+      }
       final date = _fmtDate(statement);
       final cutoff = includeSameDay
           ? date
@@ -610,6 +611,8 @@ abstract final class CreditCardEngine {
       final closingPayments = replayItems
           .where(isClosingPayment)
           .fold<int>(0, (sum, ev) => sum + ev.deltaCent);
+      final cutoffBeforeOpening =
+          effectiveStart != null && cutoff.compareTo(effectiveStart) < 0;
       final balanceAtStmt =
           AccountBalanceEngine.computeAccountBalanceAsOf(
             account: balAcc,
@@ -623,12 +626,16 @@ abstract final class CreditCardEngine {
           account.baselineStatementDate == date &&
           account.openingBilledDebtCent != null;
       final billedBalance = split
-          ? balanceAtStmt -
-                account.openingBalanceCent -
-                account.openingBilledDebtCent!
+          ? (cutoffBeforeOpening
+                ? -account.openingBilledDebtCent! + closingPayments
+                : balanceAtStmt -
+                      account.openingBalanceCent -
+                      account.openingBilledDebtCent!)
           : balanceAtStmt;
       final statementDue = billedBalance < 0 ? -billedBalance : 0;
-      var runningBalance = balanceAtStmt;
+      var runningBalance = cutoffBeforeOpening
+          ? account.openingBalanceCent + closingPayments
+          : balanceAtStmt;
       var rem = statementDue;
       var cashRepaid = 0;
       var incomeOffset = 0;
@@ -681,19 +688,29 @@ abstract final class CreditCardEngine {
     var overdueDays = current.remaining > 0 && daysUntilDue < 0
         ? -daysUntilDue
         : 0;
-    if (overdueDays == 0 && current.remaining > 0) {
-      final prev = _previousStatementDate(stmtDt, stmtDay);
-      final prevDue = computeDueDate(
-        prev,
-        ruleType: account.dueDayRuleType!,
-        ruleValue: account.dueDayRuleValue!,
-      );
-      if (asOf.isAfter(prevDue) &&
-          (effectiveStart == null ||
-              _fmtDate(prev).compareTo(effectiveStart) >= 0 ||
-              account.baselineStatementDate == _fmtDate(prev)) &&
-          replay(prev).remaining > 0) {
-        overdueDays = asOf.difference(prevDue).inDays;
+    if (current.remaining > 0) {
+      var probe = _previousStatementDate(stmtDt, stmtDay);
+      for (var step = 0; step < 24; step++) {
+        final probeStr = _fmtDate(probe);
+        if (effectiveStart != null &&
+            probeStr.compareTo(effectiveStart) < 0 &&
+            account.baselineStatementDate != probeStr) {
+          break;
+        }
+        final probeDue = computeDueDate(
+          probe,
+          ruleType: account.dueDayRuleType!,
+          ruleValue: account.dueDayRuleValue!,
+        );
+        if (asOf.isAfter(probeDue) && replay(probe).remaining > 0) {
+          final days = asOf.difference(probeDue).inDays;
+          if (days > overdueDays) {
+            overdueDays = days;
+          }
+          probe = _previousStatementDate(probe, stmtDay);
+        } else {
+          break;
+        }
       }
     }
 
@@ -807,6 +824,15 @@ abstract final class CreditCardEngine {
     });
 
     return items;
+  }
+
+  static int _compareCreatedAt(String a, String b) {
+    final pa = DateTime.tryParse(a);
+    final pb = DateTime.tryParse(b);
+    if (pa != null && pb != null) {
+      return pa.toUtc().compareTo(pb.toUtc());
+    }
+    return a.compareTo(b);
   }
 
   static String _adjustmentEventTime(String effectiveDate, String createdAt) {

@@ -6,6 +6,7 @@ import 'package:drift/drift.dart' show Value;
 
 import 'package:cashew_app/app.dart';
 import 'package:cashew_app/core/contracts/contracts.dart';
+import 'package:cashew_app/core/domain/cashew_clock.dart';
 import 'package:cashew_app/core/network/network.dart';
 import 'package:cashew_app/core/storage/storage.dart';
 import 'package:cashew_app/core/widgets/cashew_header_icon_button.dart';
@@ -25,6 +26,13 @@ import '../helpers/golden_fonts.dart';
 /// Export rendered screenshots for visual review to
 /// `.scratch/cashew-v1/test-screenshots/` when `CASHEW_CAPTURE_SCREENSHOTS=1`.
 void main() {
+  setUp(() {
+    CashewClock.debugNowOverride = () => DateTime.utc(2026, 12, 27, 4, 0);
+  });
+  tearDown(() {
+    CashewClock.debugNowOverride = null;
+  });
+
   const instanceId = '11111111-1111-4111-8111-111111111111';
   const userId = '22222222-2222-4222-8222-222222222222';
   const dailyLedgerId = 'cccccccc-0000-4000-8000-000000000001';

@@ -84,7 +84,7 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
       return (ownAccounts: _activeAccounts, memberAccounts: const []);
     }
     final allowMember =
-        (_txType == 'income' && !isDestination) ||
+        ((_txType == 'income' || _txType == 'refund') && !isDestination) ||
         (_txType == 'transfer' && isDestination);
     return widget.controller.selectableAccountsForLedger(
       lid,
@@ -102,25 +102,52 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
       )
       .toList(growable: false);
 
-  List<LocalSavingPlan> get _activePlans => widget.controller.savingPlans
-      .where(
-        (p) =>
-            p.status == 'active' &&
-            p.deletedAt == null &&
-            _activeAccounts.any((a) => a.id == p.accountId),
-      )
-      .toList(growable: false);
+  List<LocalSavingPlan> get _activePlans {
+    final allowedOwnIds = _selectedLedgerId == null
+        ? _activeAccounts.map((a) => a.id).toSet()
+        : widget.controller
+              .selectableAccountsForLedger(_selectedLedgerId!)
+              .ownAccounts
+              .map((a) => a.id)
+              .toSet();
+    return widget.controller.savingPlans
+        .where(
+          (p) =>
+              p.status == 'active' &&
+              p.deletedAt == null &&
+              p.accountId != null &&
+              allowedOwnIds.contains(p.accountId),
+        )
+        .toList(growable: false);
+  }
 
   @override
   void initState() {
     super.initState();
     final edit = widget.editingTransaction;
     _txType = edit?.type ?? widget.initialType;
-    if (_txType == 'refund') _txType = 'expense';
     // Preserve exact historical ledgerId when editing (even when null on unlinked transfers!)
-    _selectedLedgerId = edit != null
+    String? initialLedger = edit != null
         ? edit.ledgerId
         : (widget.initialLedgerId ?? widget.controller.selectedLedger?.id);
+    if (edit == null &&
+        _txType == 'transfer' &&
+        widget.initialLedgerId == null &&
+        widget.initialSavingPlanId != null &&
+        widget.initialToAccountId != null &&
+        initialLedger != null) {
+      final ledgerOwnIds = widget.controller
+          .selectableAccountsForLedger(initialLedger)
+          .ownAccounts
+          .map((a) => a.id)
+          .toSet();
+      if (!ledgerOwnIds.contains(widget.initialToAccountId)) {
+        // Plan target account is not bound to the selected ledger; default to
+        // personal unlinked transfer so depositing preserves the plan account.
+        initialLedger = null;
+      }
+    }
+    _selectedLedgerId = initialLedger;
     _selectedSavingPlanId = edit?.savingPlanId ?? widget.initialSavingPlanId;
     _bizDate =
         edit?.bizDate ??
@@ -328,6 +355,10 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
     if (picked != null && mounted) {
       setState(() {
         _selectedLedgerId = picked.ledgerId;
+        if (_selectedSavingPlanId != null &&
+            !_activePlans.any((p) => p.id == _selectedSavingPlanId)) {
+          _selectedSavingPlanId = null;
+        }
         _syncDefaults();
       });
     }
@@ -383,12 +414,14 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
       setState(() {
         _selectedSavingPlanId = picked.isEmpty ? null : picked;
         if (_selectedSavingPlanId != null) {
-          final plan = plans.firstWhere((p) => p.id == _selectedSavingPlanId);
-          if (plan.accountId != null) {
+          final plan = plans
+              .where((p) => p.id == _selectedSavingPlanId)
+              .firstOrNull;
+          if (plan?.accountId != null) {
             if (_txType == 'transfer') {
-              _selectedToAccountId = plan.accountId;
+              _selectedToAccountId = plan!.accountId;
             } else if (_txType == 'income') {
-              _selectedAccountId = plan.accountId;
+              _selectedAccountId = plan!.accountId;
             }
           }
         }
@@ -781,9 +814,12 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
     final amountColor = switch (_txType) {
       'expense' => colors.expense,
       'income' => colors.income,
+      'refund' => colors.refund,
       'transfer' => colors.brandText,
       _ => colors.ink,
     };
+    final ledgerLocked =
+        _isEditing && widget.editingTransaction!.scope == 'ledger';
 
     return Scaffold(
       body: Container(
@@ -821,38 +857,47 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          for (final entry in const [
-                            ('expense', '支出'),
-                            ('income', '收入'),
-                            ('transfer', '转账'),
-                          ])
+                          if (_txType == 'refund')
                             _TypeSegmentTab(
-                              key: Key('record_type_${entry.$1}'),
-                              label: entry.$2,
-                              selected: _txType == entry.$1,
-                              activeColor: entry.$1 == 'expense'
-                                  ? colors.expense
-                                  : (entry.$1 == 'income'
-                                        ? colors.income
-                                        : colors.ink),
-                              onTap: _isEditing
-                                  ? null
-                                  : () {
-                                      setState(() {
-                                        _txType = entry.$1;
-                                        _feedback = null;
-                                        if (_txType == 'expense') {
-                                          _selectedSavingPlanId = null;
-                                        }
-                                        _syncDefaults();
-                                      });
-                                    },
-                            ),
+                              key: const Key('record_type_refund'),
+                              label: '退款',
+                              selected: true,
+                              activeColor: colors.refund,
+                              onTap: null,
+                            )
+                          else
+                            for (final entry in const [
+                              ('expense', '支出'),
+                              ('income', '收入'),
+                              ('transfer', '转账'),
+                            ])
+                              _TypeSegmentTab(
+                                key: Key('record_type_${entry.$1}'),
+                                label: entry.$2,
+                                selected: _txType == entry.$1,
+                                activeColor: entry.$1 == 'expense'
+                                    ? colors.expense
+                                    : (entry.$1 == 'income'
+                                          ? colors.income
+                                          : colors.ink),
+                                onTap: _isEditing
+                                    ? null
+                                    : () {
+                                        setState(() {
+                                          _txType = entry.$1;
+                                          _feedback = null;
+                                          if (_txType == 'expense') {
+                                            _selectedSavingPlanId = null;
+                                          }
+                                          _syncDefaults();
+                                        });
+                                      },
+                              ),
                         ],
                       ),
                     ),
                     const Spacer(),
-                    if (_txType != 'transfer')
+                    if (_txType != 'transfer' && _txType != 'refund')
                       CashewHeaderIconButton(
                         key: const Key('record_manage_categories_btn'),
                         icon: Icons.add_circle_outline_rounded,
@@ -866,7 +911,7 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
                 ),
               ),
 
-              // Main body: Category Grid (expense/income) OR Dual Account Cards (transfer)
+              // Main body: Category Grid (expense/income), Refund Summary, OR Dual Account Cards (transfer)
               Expanded(
                 child: _txType == 'transfer'
                     ? _buildTransferBody(
@@ -874,7 +919,9 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
                         fromAccount: selectedAcc,
                         toAccount: selectedToAcc,
                       )
-                    : _buildCategoryGridBody(context),
+                    : (_txType == 'refund'
+                          ? _buildRefundEditBody(context)
+                          : _buildCategoryGridBody(context)),
               ),
 
               // Bottom docked keypad area (`QianjiKeypadDock`)
@@ -914,7 +961,7 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
                               _MetaPill(
                                 key: const Key('record_ledger_pill'),
                                 label: selectedLedger?.name ?? '不挂靠账本',
-                                onTap: _pickLedger,
+                                onTap: ledgerLocked ? null : _pickLedger,
                               ),
                               const SizedBox(width: 8),
                               _MetaPill(
@@ -924,7 +971,8 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
                               ),
                               if ((_txType == 'income' ||
                                       _txType == 'transfer') &&
-                                  _activePlans.isNotEmpty) ...[
+                                  (_activePlans.isNotEmpty ||
+                                      _selectedSavingPlanId != null)) ...[
                                 const SizedBox(width: 8),
                                 _MetaPill(
                                   key: const Key('record_saving_plan_pill'),
@@ -1020,9 +1068,19 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
                       CashewQianjiKeypad(
                         docked: true,
                         hasPendingExpression: _engine.hasPendingExpression,
+                        secondaryLabel: _isEditing ? '清零' : '再记',
+                        onSecondaryTap: _isEditing
+                            ? () => setState(() {
+                                _engine.clear();
+                                _feedback = null;
+                                _isError = false;
+                              })
+                            : null,
                         onKeyTap: _onKey,
                         onSave: () => _onSave(closeOnSuccess: true),
-                        onSaveAndContinue: () => _onSave(closeOnSuccess: false),
+                        onSaveAndContinue: _isEditing
+                            ? null
+                            : () => _onSave(closeOnSuccess: false),
                       )
                     else
                       Padding(
@@ -1052,6 +1110,89 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRefundEditBody(BuildContext context) {
+    final colors = context.cashewColors;
+    final ctrl = widget.controller;
+    final edit = widget.editingTransaction;
+    final origId = edit?.originalTransactionId;
+    final origTx = origId == null
+        ? null
+        : ctrl.allTransactions.where((t) => t.id == origId).firstOrNull;
+    final origCat = origTx?.categoryId != null
+        ? ctrl.allCategories
+              .where((c) => c.id == origTx!.categoryId)
+              .firstOrNull
+        : null;
+    final origCatName =
+        origCat?.name ?? origTx?.detachedCategoryName ?? '原支出';
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
+      child: Container(
+        key: const Key('record_refund_origin_card'),
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: colors.surfaceCard,
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(
+              color: colors.shadowAmbient,
+              offset: const Offset(0, 6),
+              blurRadius: 16,
+            ),
+          ],
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: colors.surfaceMuted,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.undo_rounded,
+                    size: 20,
+                    color: colors.refund,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '编辑退款 · $origCatName',
+                        style: CashewTypography.drawerTitle(color: colors.ink),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        origTx != null
+                            ? '原支出 ${origTx.bizDate} · ${CashewMoneyFormat.formatCents(origTx.amountCent)}'
+                            : '已关联原支出流水（类型与归属账本不可更改）',
+                        style: CashewTypography.caption(color: colors.ink3),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (origTx?.note?.trim().isNotEmpty == true) ...[
+              const SizedBox(height: 10),
+              Text(
+                '原备注：${origTx!.note!.trim()}',
+                style: CashewTypography.caption(color: colors.ink2),
+              ),
+            ],
+          ],
         ),
       ),
     );
@@ -1487,7 +1628,7 @@ class _MetaPill extends StatelessWidget {
   });
 
   final String label;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final bool highlight;
 
   @override
@@ -1509,7 +1650,9 @@ class _MetaPill extends StatelessWidget {
             fontSize: 12.5,
             fontWeight: FontWeight.w500,
             height: 18 / 12.5,
-            color: highlight ? colors.brandText : colors.ink,
+            color: highlight
+                ? colors.brandText
+                : (onTap == null ? colors.ink3 : colors.ink),
           ),
         ),
       ),

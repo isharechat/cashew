@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 @Service
 public class AuthService {
 
-    private static final Pattern SIMPLE_EMAIL_PATTERN =
+    public static final Pattern SIMPLE_EMAIL_PATTERN =
             Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
 
     private final UserRepository userRepository;
@@ -74,15 +74,18 @@ public class AuthService {
             rawInviteCode = null;
         }
 
+        if (!properties.auth().openRegistration() && rawInviteCode == null) {
+            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_REGISTRATION_CLOSED,
+                    "Registration requires a valid invite code");
+        }
+
+        // Compute slow password hash BEFORE acquiring any database row locks
+        String passwordHash = passwordEncoder.encode(request.password());
+
+        userRepository.applyLockTimeout();
         Instant now = clock.instant();
         RegistrationInviteRecord usedInvite = null;
-        if (!properties.auth().openRegistration()) {
-            if (rawInviteCode == null) {
-                throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_REGISTRATION_CLOSED,
-                        "Registration requires a valid invite code");
-            }
-            usedInvite = validateAndLockInvite(rawInviteCode, now);
-        } else if (rawInviteCode != null) {
+        if (rawInviteCode != null) {
             usedInvite = validateAndLockInvite(rawInviteCode, now);
         }
 
@@ -91,7 +94,6 @@ public class AuthService {
                     "Email is already registered");
         }
 
-        String passwordHash = passwordEncoder.encode(request.password());
         UserRecord createdUser;
         try {
             createdUser = userRepository.insertUserWithSeqCounter(
@@ -133,13 +135,25 @@ public class AuthService {
         String normalizedEmail = request.email() != null
                 ? request.email().trim().toLowerCase(Locale.ROOT)
                 : "";
-        UserRecord user = userRepository.findByNormalizedEmail(normalizedEmail).orElse(null);
-        if (user == null) {
-            passwordEncoder.matches(request.password(), dummyPasswordHash);
+        UserRecord candidate = userRepository.findByNormalizedEmail(normalizedEmail).orElse(null);
+        if (candidate == null) {
+            safeMatches(request.password(), dummyPasswordHash);
             throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
                     "Invalid email or password");
         }
-        if (!passwordEncoder.matches(request.password(), user.passwordHash())) {
+        if (!safeMatches(request.password(), candidate.passwordHash())) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                    "Invalid email or password");
+        }
+
+        // Lock user row AFTER slow password verification and recheck hash/tokenVersion
+        // so concurrent changePassword() cannot race and leave a newly minted token unrevoked.
+        userRepository.applyLockTimeout();
+        UserRecord user = userRepository.findByIdForUpdate(candidate.id())
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                        "Invalid email or password"));
+        if (!user.passwordHash().equals(candidate.passwordHash())
+                && !safeMatches(request.password(), user.passwordHash())) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
                     "Invalid email or password");
         }
@@ -163,6 +177,16 @@ public class AuthService {
     @Transactional
     public AuthDtos.AuthTokenResponse refresh(AuthDtos.RefreshTokenRequest request) {
         String tokenHash = jwtTokenService.sha256Hex(request.refreshToken());
+        RefreshTokenRecord peek = refreshTokenRepository.findByTokenHash(tokenHash)
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_REFRESH_REVOKED,
+                        "Refresh token is invalid or revoked"));
+
+        // Canonical lock order matching changePassword(): users -> refresh_tokens (deadlock-free + race-free)
+        userRepository.applyLockTimeout();
+        UserRecord user = userRepository.findByIdForUpdate(peek.userId())
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_REFRESH_REVOKED,
+                        "User no longer exists"));
+
         RefreshTokenRecord existing = refreshTokenRepository.findByTokenHashForUpdate(tokenHash)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_REFRESH_REVOKED,
                         "Refresh token is invalid or revoked"));
@@ -182,10 +206,6 @@ public class AuthService {
             throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_EPOCH_MISMATCH,
                     "Refresh token invalidated due to auth_epoch rotation");
         }
-
-        UserRecord user = userRepository.findById(existing.userId())
-                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_REFRESH_REVOKED,
-                        "User no longer exists"));
 
         refreshTokenRepository.revokeById(existing.id(), now);
         IssuedTokens rotated = issueSessionTokens(user, meta, now);
@@ -223,34 +243,50 @@ public class AuthService {
             AuthenticatedUser actor,
             AuthDtos.ChangePasswordRequest request
     ) {
-        UserRecord user = userRepository.findById(actor.user().id())
+        UserRecord candidate = userRepository.findById(actor.user().id())
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
                         "Authenticated user no longer exists"));
 
-        if (!passwordEncoder.matches(request.currentPassword(), user.passwordHash())) {
+        if (!safeMatches(request.currentPassword(), candidate.passwordHash())) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                    "Current password is incorrect");
+        }
+
+        String newHash = passwordEncoder.encode(request.newPassword());
+
+        // Lock user row BEFORE updating hash/token_version and revoking refresh tokens
+        userRepository.applyLockTimeout();
+        UserRecord user = userRepository.findByIdForUpdate(candidate.id())
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                        "Authenticated user no longer exists"));
+        if (!user.passwordHash().equals(candidate.passwordHash())
+                && !safeMatches(request.currentPassword(), user.passwordHash())) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
                     "Current password is incorrect");
         }
 
         Instant now = clock.instant();
-        String newHash = passwordEncoder.encode(request.newPassword());
-        userRepository.updatePasswordHash(user.id(), newHash, now);
+        userRepository.updatePasswordHashAndBumpTokenVersion(user.id(), newHash, now);
         refreshTokenRepository.revokeAllActiveByUserId(user.id(), now);
 
         return new AuthDtos.ChangePasswordResponse(true, true);
     }
 
+    private boolean safeMatches(String rawPassword, String encodedHash) {
+        try {
+            return passwordEncoder.matches(rawPassword, encodedHash);
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
     private RegistrationInviteRecord validateAndLockInvite(String code, Instant now) {
         RegistrationInviteRecord invite = inviteRepository.findByCodeForUpdate(code)
                 .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_INVITE_INVALID,
-                        "Invalid registration invite code"));
-        if (invite.revokedAt() != null) {
+                        "Invalid, expired, or revoked registration invite code"));
+        if (invite.revokedAt() != null || (invite.expiresAt() != null && !invite.expiresAt().isAfter(now))) {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_INVITE_INVALID,
-                    "Registration invite code has been revoked");
-        }
-        if (invite.expiresAt() != null && !invite.expiresAt().isAfter(now)) {
-            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_INVITE_INVALID,
-                    "Registration invite code has expired");
+                    "Invalid, expired, or revoked registration invite code");
         }
         return invite;
     }

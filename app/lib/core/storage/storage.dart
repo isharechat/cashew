@@ -5,4 +5,5 @@ export 'category_repository.dart';
 export 'local_preferences_repository.dart';
 export 'outbox_dependency_engine.dart';
 export 'session_storage_repository.dart';
+export 'token_secure_store.dart';
 export 'transaction_repository.dart';

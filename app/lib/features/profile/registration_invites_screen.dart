@@ -24,6 +24,7 @@ class _RegistrationInvitesScreenState extends State<RegistrationInvitesScreen> {
 
   bool _isLoadingInvites = false;
   bool _isCreatingInvite = false;
+  final Set<String> _revokingIds = <String>{};
   String? _inviteError;
   List<RegistrationInviteDto> _invites = const [];
 
@@ -83,7 +84,11 @@ class _RegistrationInvitesScreenState extends State<RegistrationInvitesScreen> {
   }
 
   Future<void> _handleRevokeInvite(String inviteId) async {
-    setState(() => _inviteError = null);
+    if (_revokingIds.contains(inviteId)) return;
+    setState(() {
+      _revokingIds.add(inviteId);
+      _inviteError = null;
+    });
     try {
       final revoked = await widget.controller.revokeRegistrationInvite(
         inviteId,
@@ -97,6 +102,10 @@ class _RegistrationInvitesScreenState extends State<RegistrationInvitesScreen> {
     } on CashewApiException catch (e) {
       if (!mounted) return;
       setState(() => _inviteError = e.message);
+    } finally {
+      if (mounted) {
+        setState(() => _revokingIds.remove(inviteId));
+      }
     }
   }
 
@@ -280,10 +289,15 @@ class _RegistrationInvitesScreenState extends State<RegistrationInvitesScreen> {
                                       ),
                                       TextButton(
                                         key: Key('invite_revoke_${inv.id}'),
-                                        onPressed: () =>
-                                            _handleRevokeInvite(inv.id),
+                                        onPressed:
+                                            _revokingIds.contains(inv.id)
+                                            ? null
+                                            : () =>
+                                                  _handleRevokeInvite(inv.id),
                                         child: Text(
-                                          '撤销',
+                                          _revokingIds.contains(inv.id)
+                                              ? '撤销中...'
+                                              : '撤销',
                                           style: CashewTypography.captionMedium(
                                             color: colors.expense,
                                           ),

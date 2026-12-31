@@ -141,26 +141,74 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
           .showSnackBar(const SnackBar(content: Text('该账户已被引用，无法删除')));
       return;
     }
+    final activeBoundPlans = controller.savingPlans
+        .where(
+          (p) =>
+              p.accountId == acc.id &&
+              p.status == 'active' &&
+              p.deletedAt == null,
+        )
+        .toList(growable: false);
+    final hasPlans = activeBoundPlans.isNotEmpty;
+    final message = hasPlans
+        ? '「${acc.name}」已被引用，且关联了 ${activeBoundPlans.length} 个进行中的存钱计划。'
+              '归档账户将同时归档这些关联存钱计划以保留历史数据，是否继续？'
+        : '「${acc.name}」已被流水、对账调整、存钱计划或周期任务引用，仅可归档以保留历史数据。是否立即归档？';
     final confirmArchive = await showCashewConfirmDialog(
       context: context,
       title: '无法删除账户',
-      message: '「${acc.name}」已被流水、对账调整、存钱计划或周期任务引用，仅可归档以保留历史数据。是否立即归档？',
-      confirmLabel: '归档',
+      message: message,
+      confirmLabel: hasPlans ? '同时归档' : '归档',
       tone: CashewConfirmTone.warning,
       icon: Icons.archive_outlined,
     );
     if (!confirmArchive || !context.mounted) return;
     try {
-      await controller.archiveAccountOffline(acc.id);
+      if (hasPlans) {
+        await controller.archiveAccountWithBoundPlans(
+          accountId: acc.id,
+          archiveBoundPlans: true,
+        );
+      } else {
+        await controller.archiveAccountOffline(acc.id);
+      }
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('已归档「${acc.name}」')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              hasPlans
+                  ? '已归档「${acc.name}」及 ${activeBoundPlans.length} 个关联存钱计划'
+                  : '已归档「${acc.name}」',
+            ),
+          ),
+        );
       }
     } on AccountStorageException catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(e.message)));
+      if (!context.mounted) return;
+      if (e.errorCode == 'ACCOUNT_HAS_ACTIVE_SAVING_PLAN' && !hasPlans) {
+        final cascade = await showCashewConfirmDialog(
+          context: context,
+          title: '存在关联存钱计划',
+          message: '「${acc.name}」仍关联进行中的存钱计划，是否同时归档该账户与关联存钱计划？',
+          confirmLabel: '同时归档',
+          tone: CashewConfirmTone.warning,
+          icon: Icons.archive_outlined,
+        );
+        if (cascade && context.mounted) {
+          await controller.archiveAccountWithBoundPlans(
+            accountId: acc.id,
+            archiveBoundPlans: true,
+          );
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('已归档「${acc.name}」及关联存钱计划')),
+            );
+          }
+        }
+        return;
       }
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
     }
   }
 

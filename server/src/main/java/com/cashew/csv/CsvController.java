@@ -12,6 +12,9 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
@@ -102,7 +105,15 @@ public class CsvController {
 
     private static String readUtf8(MultipartFile file) {
         try {
-            return new String(file.getBytes(), StandardCharsets.UTF_8);
+            byte[] bytes = file.getBytes();
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (CharacterCodingException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.CSV_SYNTAX_ERROR,
+                    "CSV file must be valid UTF-8 encoded text");
         } catch (IOException ex) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.CSV_SYNTAX_ERROR, "Failed to read CSV upload");
         }

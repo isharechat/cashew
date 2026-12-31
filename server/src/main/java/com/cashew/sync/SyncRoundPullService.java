@@ -3,6 +3,7 @@ package com.cashew.sync;
 import com.cashew.account.AccountRecord;
 import com.cashew.account.AccountService;
 import com.cashew.auth.AuthenticatedUser;
+import com.cashew.auth.RefreshTokenRepository;
 import com.cashew.common.ApiException;
 import com.cashew.common.ErrorCode;
 import com.cashew.common.TimeFormatters;
@@ -11,18 +12,21 @@ import com.cashew.ledger.LedgerAccountService;
 import com.cashew.ledger.LedgerDtos;
 import com.cashew.meta.AppMeta;
 import com.cashew.meta.AppMetaRepository;
+import com.cashew.recurring.RecurringTaskService;
 import com.cashew.transaction.TransactionRecord;
 import com.cashew.transaction.TransactionRepository;
 import com.cashew.transaction.TransactionService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Date;
@@ -37,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -45,12 +50,18 @@ import java.util.UUID;
 @Service
 public class SyncRoundPullService {
 
+    private static final Logger log = LoggerFactory.getLogger(SyncRoundPullService.class);
+
     public static final Duration DEFAULT_ROUND_TTL = Duration.ofMinutes(5);
     public static final int DEFAULT_PAGE_SIZE = 500;
+    private static final int MAX_ACTIVE_ROUNDS_PER_USER = 3;
+    private static final Duration ROUND_CLEANUP_GRACE = Duration.ofHours(1);
+    private static final Duration TOKEN_CLEANUP_GRACE = Duration.ofDays(7);
 
     private final AppMetaRepository appMetaRepository;
     private final TransactionRepository transactionRepository;
     private final LedgerAccountService ledgerAccountService;
+    private final RefreshTokenRepository refreshTokenRepository;
     private final JdbcClient jdbcClient;
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate repeatableReadTx;
@@ -62,6 +73,7 @@ public class SyncRoundPullService {
             AppMetaRepository appMetaRepository,
             TransactionRepository transactionRepository,
             LedgerAccountService ledgerAccountService,
+            RefreshTokenRepository refreshTokenRepository,
             JdbcClient jdbcClient,
             JdbcTemplate jdbcTemplate,
             PlatformTransactionManager transactionManager,
@@ -71,6 +83,7 @@ public class SyncRoundPullService {
         this.appMetaRepository = appMetaRepository;
         this.transactionRepository = transactionRepository;
         this.ledgerAccountService = ledgerAccountService;
+        this.refreshTokenRepository = refreshTokenRepository;
         this.jdbcClient = jdbcClient;
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
@@ -83,8 +96,58 @@ public class SyncRoundPullService {
         this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
+    @Scheduled(fixedDelay = 600_000L, initialDelay = 120_000L)
+    public void cleanupExpiredRoundsAndTokens() {
+        try {
+            Instant now = clock.instant();
+            Instant roundCutoff = now.minus(ROUND_CLEANUP_GRACE);
+            Instant tokenCutoff = now.minus(TOKEN_CLEANUP_GRACE);
+            int deletedRounds = requiresNewTx.execute(status -> jdbcClient.sql("""
+                    DELETE FROM sync_rounds
+                    WHERE expires_at < :cutoff
+                       OR (invalidated_at IS NOT NULL AND invalidated_at < :cutoff)
+                    """).param("cutoff", Timestamp.from(roundCutoff)).update());
+            int deletedTokens = requiresNewTx.execute(status ->
+                    refreshTokenRepository.deleteExpiredOrRevokedBefore(tokenCutoff));
+            if ((deletedRounds > 0) || (deletedTokens > 0)) {
+                log.info("Cleaned up {} expired sync_rounds and {} expired/revoked refresh_tokens",
+                        deletedRounds, deletedTokens);
+            }
+        } catch (Exception ex) {
+            log.warn("Periodic cleanup of sync_rounds/refresh_tokens failed: {}", ex.getMessage());
+        }
+    }
+
     public SyncDtos.SyncRoundResponse openRound(AuthenticatedUser actor, SyncDtos.OpenSyncRoundRequest req) {
         long expectedSyncEpoch = SyncHandshakeService.parseUint64(req.syncEpoch(), "sync_epoch");
+        long userSinceSeq = req.userSinceSeq() == null || req.userSinceSeq().isBlank()
+                ? 0L : SyncHandshakeService.parseUint64(req.userSinceSeq(), "user_since_seq");
+        Map<UUID, Long> ledgerSinceSeqs = new LinkedHashMap<>();
+        if (req.ledgerSinceSeqs() != null) {
+            for (var e : req.ledgerSinceSeqs().entrySet()) {
+                if (e.getKey() != null && e.getValue() != null && !e.getValue().isBlank()) {
+                    ledgerSinceSeqs.put(e.getKey(),
+                            SyncHandshakeService.parseUint64(e.getValue(), "ledger_since_seqs"));
+                }
+            }
+        }
+
+        // Invalidate oldest active rounds exceeding cap outside the REPEATABLE READ snapshot
+        Instant preNow = clock.instant();
+        requiresNewTx.executeWithoutResult(st -> jdbcClient.sql("""
+                UPDATE sync_rounds
+                SET invalidated_at = :now
+                WHERE id IN (
+                    SELECT id FROM sync_rounds
+                    WHERE user_id = :uid AND invalidated_at IS NULL AND expires_at >= :now
+                    ORDER BY created_at DESC
+                    OFFSET :keepCount
+                )
+                """)
+                .param("now", Timestamp.from(preNow))
+                .param("uid", actor.user().id())
+                .param("keepCount", MAX_ACTIVE_ROUNDS_PER_USER - 1)
+                .update());
 
         return repeatableReadTx.execute(status -> {
             AppMeta meta = appMetaRepository.getMeta();
@@ -105,7 +168,7 @@ public class SyncRoundPullService {
             long userHighWatermark = jdbcClient.sql("SELECT current_seq FROM user_seq_counters WHERE user_id = :uid")
                     .param("uid", userId).query(Long.class).optional().orElse(0L);
 
-            // Capture all user accounts in this REPEATABLE READ view
+            // Capture all user accounts in this REPEATABLE READ view (needed for ABV map & own-account unmasking)
             List<AccountRecord> accounts = jdbcClient.sql("""
                             SELECT id, user_id, account_group, sub_type, icon_key, name, note,
                                    include_in_net_worth, opening_balance_cent, opening_effective_date,
@@ -122,13 +185,15 @@ public class SyncRoundPullService {
                     .list();
 
             Map<UUID, String> accountBalanceVersions = new LinkedHashMap<>();
+            Set<UUID> viewerOwnedAccountIds = new LinkedHashSet<>();
             for (AccountRecord acc : accounts) {
+                viewerOwnedAccountIds.add(acc.id());
                 if (acc.deletedAt() == null) {
                     accountBalanceVersions.put(acc.id(), Uint64Strings.format(acc.accountBalanceVersion()));
                 }
             }
 
-            // Capture all user-scope transactions in this REPEATABLE READ view
+            // Capture user-scope transactions > userSinceSeq in this REPEATABLE READ view
             List<TransactionRecord> userTxns = jdbcClient.sql("""
                             SELECT id, scope, owner_user_id, ledger_id, author_detached, type, amount_cent,
                                    account_id, to_account_id, category_id, original_transaction_id,
@@ -138,16 +203,17 @@ public class SyncRoundPullService {
                                    note, source, import_source_id, biz_date, biz_time,
                                    created_by, created_at, updated_at, deleted_at, last_seq
                             FROM transactions
-                            WHERE scope = 'user' AND owner_user_id = :uid
+                            WHERE scope = 'user' AND owner_user_id = :uid AND last_seq > :sinceSeq
                             ORDER BY last_seq ASC, id ASC
                             """)
                     .param("uid", userId)
+                    .param("sinceSeq", userSinceSeq)
                     .query(SyncRoundPullService::mapTransactionRow)
                     .list();
 
             // Capture active ledgers in this REPEATABLE READ view
             Set<UUID> requestedLedgerFilter = (req.ledgerIds() == null || req.ledgerIds().isEmpty())
-                    ? null : new HashSet<>(req.ledgerIds());
+                    ? null : new LinkedHashSet<>(req.ledgerIds());
 
             List<SyncDtos.SyncRoundLedgerVector> ledgerVectors = jdbcClient.sql("""
                             SELECT
@@ -180,14 +246,29 @@ public class SyncRoundPullService {
                         .toList();
             }
 
-            // Persist sync_rounds row
+            // Freeze bound accounts per ledger INSIDE the exact same REPEATABLE READ transaction!
+            Map<String, List<LedgerDtos.LedgerBoundAccountDto>> frozenBoundAccounts = new LinkedHashMap<>();
+            Map<String, String> materializedSinceSeqs = new LinkedHashMap<>();
+            materializedSinceSeqs.put("user", Uint64Strings.format(userSinceSeq));
+            for (SyncDtos.SyncRoundLedgerVector lv : ledgerVectors) {
+                UUID lid = lv.ledgerId();
+                frozenBoundAccounts.put(lid.toString(), ledgerAccountService.listBoundAccountsInternal(lid, userId));
+                long lSince = ledgerSinceSeqs.getOrDefault(lid, 0L);
+                materializedSinceSeqs.put(lid.toString(), Uint64Strings.format(lSince));
+            }
+
+            // Persist sync_rounds row with frozen ledgers, ABV, bound accounts, and materialized floors
             jdbcClient.sql("""
                             INSERT INTO sync_rounds (
                                 id, user_id, instance_id, sync_epoch, user_high_watermark,
-                                ledgers_json, account_balance_versions_json, expires_at, created_at
+                                ledgers_json, account_balance_versions_json,
+                                bound_accounts_json, materialized_since_seqs_json,
+                                expires_at, created_at
                             ) VALUES (
                                 :id, :userId, :instanceId, :syncEpoch, :userHighWatermark,
-                                CAST(:ledgersJson AS jsonb), CAST(:abvJson AS jsonb), :expiresAt, :createdAt
+                                CAST(:ledgersJson AS jsonb), CAST(:abvJson AS jsonb),
+                                CAST(:boundAccountsJson AS jsonb), CAST(:sinceSeqsJson AS jsonb),
+                                :expiresAt, :createdAt
                             )
                             """)
                     .param("id", roundId)
@@ -197,49 +278,58 @@ public class SyncRoundPullService {
                     .param("userHighWatermark", userHighWatermark)
                     .param("ledgersJson", objectMapper.writeValueAsString(ledgerVectors))
                     .param("abvJson", objectMapper.writeValueAsString(accountBalanceVersions))
+                    .param("boundAccountsJson", objectMapper.writeValueAsString(frozenBoundAccounts))
+                    .param("sinceSeqsJson", objectMapper.writeValueAsString(materializedSinceSeqs))
                     .param("expiresAt", Timestamp.from(expiresAt))
                     .param("createdAt", Timestamp.from(now))
                     .update();
 
-            // Materialize user-scope items sorted by (seq ASC, entity_type ASC)
-            List<FrozenItem> userItems = new ArrayList<>(accounts.size() + userTxns.size());
+            // Materialize user-scope items > userSinceSeq sorted by (seq ASC, entity_type ASC)
+            List<FrozenItem> userItems = new ArrayList<>();
             for (AccountRecord acc : accounts) {
+                if (acc.lastSeq() <= userSinceSeq) continue;
                 userItems.add(new FrozenItem(
-                        "user", null, "account", acc.lastSeq(), acc.deletedAt() != null,
+                        "user", null, "account", acc.lastSeq(), acc.deletedAt() != null, false,
                         objectMapper.writeValueAsString(AccountService.toDto(acc))
                 ));
             }
             for (TransactionRecord tx : userTxns) {
                 userItems.add(new FrozenItem(
-                        "user", null, "transaction", tx.lastSeq(), tx.deletedAt() != null,
-                        objectMapper.writeValueAsString(TransactionService.toDtoForViewer(tx, userId))
+                        "user", null, "transaction", tx.lastSeq(), tx.deletedAt() != null, false,
+                        objectMapper.writeValueAsString(TransactionService.toDtoForViewer(tx, userId, Set.of(), viewerOwnedAccountIds))
                 ));
             }
             userItems.addAll(jdbcClient.sql("""
-                    SELECT last_seq, deleted_at IS NOT NULL AS deleted,
-                           (to_jsonb(t) || jsonb_build_object('last_seq', last_seq::text))::text AS payload
-                    FROM recurring_tasks t WHERE user_id = :uid
-                    """).param("uid", userId).query((rs, row) -> new FrozenItem(
-                    "user", null, "recurring_task", rs.getLong("last_seq"), rs.getBoolean("deleted"),
-                    rs.getString("payload"))).list());
+                    SELECT id, user_id, name, ledger_id, detached_ledger_name, detached_category_name,
+                           txn_template::text AS txn_template, rule::text AS rule,
+                           start_date, end_date, enabled, next_run_at, last_generated_occurrence,
+                           paused_reason, created_at, updated_at, deleted_at, last_seq
+                    FROM recurring_tasks
+                    WHERE user_id = :uid AND last_seq > :sinceSeq
+                    """).param("uid", userId).param("sinceSeq", userSinceSeq).query((rs, row) -> {
+                var dto = RecurringTaskService.mapDto(rs, objectMapper);
+                return new FrozenItem("user", null, "recurring_task",
+                        Long.parseLong(dto.lastSeq()), dto.deletedAt() != null, false,
+                        objectMapper.writeValueAsString(dto));
+            }).list());
             userItems.addAll(jdbcClient.sql("""
                     SELECT id, user_id, name, icon, target_amount_cent, account_id,
                            start_date, end_date, status, created_at, updated_at, deleted_at, last_seq
-                    FROM saving_plans WHERE user_id = :uid
-                    """).param("uid", userId).query((rs, row) -> {
+                    FROM saving_plans WHERE user_id = :uid AND last_seq > :sinceSeq
+                    """).param("uid", userId).param("sinceSeq", userSinceSeq).query((rs, row) -> {
                 var dto = com.cashew.savingplan.SavingPlanService.mapDto(rs);
                 return new FrozenItem("user", null, "saving_plan",
-                        Long.parseLong(dto.lastSeq()), dto.deletedAt() != null,
+                        Long.parseLong(dto.lastSeq()), dto.deletedAt() != null, false,
                         objectMapper.writeValueAsString(dto));
             }).list());
             userItems.addAll(jdbcClient.sql("""
                     SELECT id, user_id, account_id, delta_cent, target_balance_cent, effective_date,
                            reason, baseline_account_version, created_at, updated_at, deleted_at, last_seq
-                    FROM account_adjustments WHERE user_id = :uid
-                    """).param("uid", userId).query((rs, row) -> {
+                    FROM account_adjustments WHERE user_id = :uid AND last_seq > :sinceSeq
+                    """).param("uid", userId).param("sinceSeq", userSinceSeq).query((rs, row) -> {
                 var dto = com.cashew.account.AccountAdjustmentAndSplitService.mapAdjustmentDto(rs);
                 return new FrozenItem("user", null, "account_adjustment",
-                        Long.parseLong(dto.lastSeq()), dto.deletedAt() != null,
+                        Long.parseLong(dto.lastSeq()), dto.deletedAt() != null, false,
                         objectMapper.writeValueAsString(dto));
             }).list());
             userItems.sort(Comparator.comparingLong(FrozenItem::seq).thenComparing(FrozenItem::entityType));
@@ -249,21 +339,24 @@ public class SyncRoundPullService {
             List<FrozenItem> allLedgerItems = new ArrayList<>();
             for (SyncDtos.SyncRoundLedgerVector lv : ledgerVectors) {
                 UUID lid = lv.ledgerId();
+                long lSince = ledgerSinceSeqs.getOrDefault(lid, 0L);
                 List<FrozenItem> ledgerItems = new ArrayList<>();
 
                 List<LedgerDtos.CategoryDto> cats = jdbcClient.sql("""
                                 SELECT id, ledger_id, kind, parent_id, name, icon, sort,
                                        archived_at, created_at, updated_at, deleted_at, last_seq
                                 FROM categories
-                                WHERE ledger_id = :lid
+                                WHERE ledger_id = :lid AND last_seq > :sinceSeq
                                 ORDER BY (parent_id IS NOT NULL) ASC, last_seq ASC, id ASC
                                 """)
                         .param("lid", lid)
+                        .param("sinceSeq", lSince)
                         .query(SyncRoundPullService::mapCategoryDto)
                         .list();
                 for (LedgerDtos.CategoryDto cat : cats) {
                     ledgerItems.add(new FrozenItem(
                             "ledger", lid, "category", Long.parseLong(cat.lastSeq()), cat.deletedAt() != null,
+                            cat.parentId() != null,
                             objectMapper.writeValueAsString(cat)
                     ));
                 }
@@ -277,22 +370,29 @@ public class SyncRoundPullService {
                                        note, source, import_source_id, biz_date, biz_time,
                                        created_by, created_at, updated_at, deleted_at, last_seq
                                 FROM transactions
-                                WHERE scope = 'ledger' AND ledger_id = :lid
+                                WHERE scope = 'ledger' AND ledger_id = :lid AND last_seq > :sinceSeq
                                 ORDER BY last_seq ASC, id ASC
                                 """)
                         .param("lid", lid)
+                        .param("sinceSeq", lSince)
                         .query(SyncRoundPullService::mapTransactionRow)
                         .list();
-                Set<UUID> boundIds = ledgerAccountService.findBoundAccountIds(lid);
+                Set<UUID> boundIds = new HashSet<>();
+                for (var ba : frozenBoundAccounts.getOrDefault(lid.toString(), List.of())) {
+                    boundIds.add(ba.accountId());
+                }
                 for (TransactionRecord tx : ledgerTxns) {
                     ledgerItems.add(new FrozenItem(
-                            "ledger", lid, "transaction", tx.lastSeq(), tx.deletedAt() != null,
-                            objectMapper.writeValueAsString(TransactionService.toDtoForViewer(tx, userId, boundIds))
+                            "ledger", lid, "transaction", tx.lastSeq(), tx.deletedAt() != null, false,
+                            objectMapper.writeValueAsString(
+                                    TransactionService.toDtoForViewer(tx, userId, boundIds, viewerOwnedAccountIds))
                     ));
                 }
 
-                // Ensure categories appear before transactions at equal/earlier seq, ordered by seq ASC
-                ledgerItems.sort(Comparator.comparingLong(FrozenItem::seq).thenComparing(FrozenItem::entityType));
+                // Order by seq ASC, categories before transactions, parent categories before child categories
+                ledgerItems.sort(Comparator.comparingLong(FrozenItem::seq)
+                        .thenComparing(FrozenItem::entityType)
+                        .thenComparing(FrozenItem::isChildCategory));
                 allLedgerItems.addAll(ledgerItems);
             }
             batchInsertFrozenItems(roundId, allLedgerItems);
@@ -323,10 +423,15 @@ public class SyncRoundPullService {
 
         Instant now = clock.instant();
         SyncRoundRow round = loadAndValidateRound(req.syncRoundId(), actor.user().id(), reqSyncEpoch, now);
+        enforceMaterializedSinceSeqFloor(round, "user", sinceSeq);
 
         UUID snapshotId;
         Instant snapshotExpiresAt;
         if (req.snapshotId() == null) {
+            if (req.pageToken() != null && !req.pageToken().isBlank()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "page_token requires snapshot_id");
+            }
             snapshotId = UUID.randomUUID();
             snapshotExpiresAt = round.expiresAt();
             jdbcClient.sql("""
@@ -349,9 +454,12 @@ public class SyncRoundPullService {
                     .update();
         } else {
             SnapshotRow snap = loadAndValidateSnapshot(req.snapshotId(), round.id(), actor.user().id(), "user", null, now);
+            if (snap.sinceSeq() != sinceSeq) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.SYNC_ROUND_INCONSISTENT,
+                        "since_seq does not match snapshot_id");
+            }
             snapshotId = snap.id();
             snapshotExpiresAt = snap.expiresAt();
-            sinceSeq = snap.sinceSeq();
         }
 
         int offset = parsePageToken(req.pageToken());
@@ -454,10 +562,15 @@ public class SyncRoundPullService {
 
         long highWatermark = Long.parseLong(vector.highWatermark());
         long ledgerVersion = Long.parseLong(vector.ledgerVersion());
+        enforceMaterializedSinceSeqFloor(round, req.ledgerId().toString(), sinceSeq);
 
         UUID snapshotId;
         Instant snapshotExpiresAt;
         if (req.snapshotId() == null) {
+            if (req.pageToken() != null && !req.pageToken().isBlank()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "page_token requires snapshot_id");
+            }
             snapshotId = UUID.randomUUID();
             snapshotExpiresAt = round.expiresAt();
             jdbcClient.sql("""
@@ -487,9 +600,12 @@ public class SyncRoundPullService {
         } else {
             SnapshotRow snap = loadAndValidateSnapshot(
                     req.snapshotId(), round.id(), actor.user().id(), "ledger", req.ledgerId(), now);
+            if (snap.sinceSeq() != sinceSeq) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.SYNC_ROUND_INCONSISTENT,
+                        "since_seq does not match snapshot_id");
+            }
             snapshotId = snap.id();
             snapshotExpiresAt = snap.expiresAt();
-            sinceSeq = snap.sinceSeq();
         }
 
         int offset = parsePageToken(req.pageToken());
@@ -523,6 +639,13 @@ public class SyncRoundPullService {
         long liveLedgerSeq = jdbcClient.sql("SELECT current_seq FROM ledger_seq_counters WHERE ledger_id = :lid")
                 .param("lid", req.ledgerId()).query(Long.class).optional().orElse(0L);
 
+        Map<String, List<LedgerDtos.LedgerBoundAccountDto>> frozenBoundMap = objectMapper.readValue(
+                round.boundAccountsJson(),
+                new TypeReference<Map<String, List<LedgerDtos.LedgerBoundAccountDto>>>() {});
+        List<LedgerDtos.LedgerBoundAccountDto> boundAccounts = frozenBoundMap.containsKey(req.ledgerId().toString())
+                ? frozenBoundMap.get(req.ledgerId().toString())
+                : ledgerAccountService.listBoundAccountsInternal(req.ledgerId(), actor.user().id());
+
         return new SyncDtos.SyncPullLedgerResponse(
                 snapshotId,
                 round.id(),
@@ -538,8 +661,18 @@ public class SyncRoundPullService {
                 hasMore,
                 nextPageToken,
                 pageItems,
-                ledgerAccountService.listBoundAccountsInternal(req.ledgerId())
+                boundAccounts
         );
+    }
+
+    private void enforceMaterializedSinceSeqFloor(SyncRoundRow round, String scopeKey, long requestedSinceSeq) {
+        Map<String, String> floors = objectMapper.readValue(
+                round.materializedSinceSeqsJson(), new TypeReference<Map<String, String>>() {});
+        String floorStr = floors.get(scopeKey);
+        if (floorStr != null && requestedSinceSeq < Long.parseLong(floorStr)) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.SYNC_ROUND_INCONSISTENT,
+                    "Requested since_seq is older than the sync_round_id materialized floor; open a new sync round");
+        }
     }
 
     private SyncRoundRow loadAndValidateRound(UUID roundId, UUID userId, long reqSyncEpoch, Instant now) {
@@ -547,6 +680,8 @@ public class SyncRoundPullService {
                         SELECT id, user_id, instance_id, sync_epoch, user_high_watermark,
                                ledgers_json::text AS ledgers_json,
                                account_balance_versions_json::text AS abv_json,
+                               bound_accounts_json::text AS bound_accounts_json,
+                               materialized_since_seqs_json::text AS since_seqs_json,
                                expires_at, invalidated_at
                         FROM sync_rounds
                         WHERE id = :id AND user_id = :uid
@@ -563,6 +698,8 @@ public class SyncRoundPullService {
                             rs.getLong("user_high_watermark"),
                             rs.getString("ledgers_json"),
                             rs.getString("abv_json"),
+                            rs.getString("bound_accounts_json"),
+                            rs.getString("since_seqs_json"),
                             rs.getTimestamp("expires_at").toInstant(),
                             inv == null ? null : inv.toInstant()
                     );
@@ -762,6 +899,7 @@ public class SyncRoundPullService {
             String entityType,
             long seq,
             boolean deleted,
+            boolean isChildCategory,
             String recordJson
     ) {
     }
@@ -774,6 +912,8 @@ public class SyncRoundPullService {
             long userHighWatermark,
             String ledgersJson,
             String accountBalanceVersionsJson,
+            String boundAccountsJson,
+            String materializedSinceSeqsJson,
             Instant expiresAt,
             Instant invalidatedAt
     ) {

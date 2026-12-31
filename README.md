@@ -91,7 +91,15 @@ docker compose up -d
 curl http://127.0.0.1:8080/api/v1/meta
 ```
 
-> 服务端默认监听 `127.0.0.1:8080`；如需对公网或局域网提供访问，请配置反向代理（HTTPS）并合理设置 `CASHEW_BIND_HOST` 与 `CASHEW_PORT`。
+> 服务端默认监听 `127.0.0.1:8080`；如需对公网或局域网提供访问，请配置反向代理（HTTPS）并合理设置 `CASHEW_BIND_HOST` 与 `CASHEW_PORT`；反代层建议剥离外部伪造的 `Forwarded` 头。首次初始化管理员完成后，建议从环境配置中移除 `CASHEW_BOOTSTRAP_ADMIN_PASSWORD`。
+
+#### 备份恢复与代次轮换
+
+从历史数据库备份恢复后、对外恢复服务前，**必须**单事务执行 [scripts/rotate-epochs-after-restore.sql](scripts/rotate-epochs-after-restore.sql) 轮换 `sync_epoch` 与 `auth_epoch` 并全量撤销旧 `refresh_token`，使旧设备安全隔离未发草稿并在重新登录后重建一致快照：
+
+```bash
+docker compose exec -T postgres psql -U "${POSTGRES_USER:-cashew}" -d "${POSTGRES_DB:-cashew}" -v ON_ERROR_STOP=1 < scripts/rotate-epochs-after-restore.sql
+```
 
 ### 2. 运行客户端
 

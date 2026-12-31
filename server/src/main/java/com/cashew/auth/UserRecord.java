@@ -9,6 +9,7 @@ public record UserRecord(
         String passwordHash,
         String nickname,
         boolean admin,
+        long tokenVersion,
         Instant createdAt,
         Instant updatedAt
 ) {

@@ -20,9 +20,18 @@ const _frequencies = {
 };
 
 /// Figma 29. The server owns the generation cursor and actual postings.
-class RecurringTasksScreen extends StatelessWidget {
+class RecurringTasksScreen extends StatefulWidget {
   const RecurringTasksScreen({super.key, required this.controller});
   final CashewAppController controller;
+
+  @override
+  State<RecurringTasksScreen> createState() => _RecurringTasksScreenState();
+}
+
+class _RecurringTasksScreenState extends State<RecurringTasksScreen> {
+  final Set<String> _togglingIds = <String>{};
+
+  CashewAppController get controller => widget.controller;
 
   void _edit(BuildContext context, [RecurringTaskDto? task]) {
     Navigator.of(context).push(
@@ -31,6 +40,24 @@ class RecurringTasksScreen extends StatelessWidget {
             _RecurringTaskForm(controller: controller, existing: task),
       ),
     );
+  }
+
+  Future<void> _toggleTask(RecurringTaskDto task, bool value) async {
+    if (_togglingIds.contains(task.id)) return;
+    setState(() => _togglingIds.add(task.id));
+    try {
+      await controller.toggleRecurringTask(task.id, value);
+    } on AccountStorageException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(e.message)));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _togglingIds.remove(task.id));
+      }
+    }
   }
 
   @override
@@ -76,7 +103,6 @@ class RecurringTasksScreen extends StatelessWidget {
                   : 1,
             );
           final enabled = tasks.where((t) => t.enabled).length;
-          final accounts = {for (final a in controller.accounts) a.id: a.name};
           final ledgers = {for (final l in controller.ledgers) l.id: l.name};
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
@@ -112,20 +138,21 @@ class RecurringTasksScreen extends StatelessWidget {
                 _TaskCard(
                   key: Key('recurring_task_${task.id}'),
                   task: task,
-                  account: accounts[task.txnTemplate.accountId] ?? '账户不可用',
-                  destination: accounts[task.txnTemplate.toAccountId],
+                  account:
+                      controller.displayAccountName(
+                        task.txnTemplate.accountId,
+                        ledgerId: task.ledgerId,
+                      ) ??
+                      '账户不可用',
+                  destination: controller.displayAccountName(
+                    task.txnTemplate.toAccountId,
+                    ledgerId: task.ledgerId,
+                  ),
                   ledger: ledgers[task.ledgerId] ?? task.detachedLedgerName,
                   onEdit: () => _edit(context, task),
-                  onToggle: (value) async {
-                    try {
-                      await controller.toggleRecurringTask(task.id, value);
-                    } on AccountStorageException catch (e) {
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context)
-                            .showSnackBar(SnackBar(content: Text(e.message)));
-                      }
-                    }
-                  },
+                  onToggle: _togglingIds.contains(task.id)
+                      ? null
+                      : (value) => _toggleTask(task, value),
                 ),
               ],
             ],
@@ -151,7 +178,7 @@ class _TaskCard extends StatelessWidget {
   final String? destination;
   final String? ledger;
   final VoidCallback onEdit;
-  final ValueChanged<bool> onToggle;
+  final ValueChanged<bool>? onToggle;
 
   String get _schedule {
     final rule = task.rule;
@@ -167,6 +194,7 @@ class _TaskCard extends StatelessWidget {
     null || 'manual_pause' => null,
     'category_archived' => '分类已归档',
     'account_archived' => '账户已归档',
+    'account_unbound' => '账户已解绑',
     'ledger_deleted' => '账本已删除',
     'ledger_migrated' => '账本已迁移',
     'ledger_revoked' => '成员资格已失效',

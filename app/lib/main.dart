@@ -35,6 +35,7 @@ Future<void> main() async {
     database: database,
     apiClient: CashewApiClient(clientVersion: installedVersion.version),
     appUpdates: appUpdates,
+    tokenStore: FlutterSecureTokenStore(),
   );
   await controller.initialize();
   runApp(

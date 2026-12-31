@@ -91,7 +91,7 @@ class TransactionRepository {
     _validateAmount(amountCent);
     final normalizedNote = _normalizeNote(note);
     final normalizedBizTime = _normalizeBizTime(bizTime);
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final ledger = await _findActiveLedger(instanceId, userId, ledgerId);
@@ -295,7 +295,7 @@ class TransactionRepository {
     }
     final normalizedNote = _normalizeNote(note);
     final normalizedBizTime = _normalizeBizTime(bizTime);
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final fromAccount = await _findOwnedActiveAccount(
@@ -320,6 +320,12 @@ class TransactionRepository {
             message: '挂靠账本不存在或无权限',
           );
         }
+        await _requireBoundToLedgerIfConfigured(
+          instanceId: instanceId,
+          userId: userId,
+          ledgerId: ledgerId,
+          accountIds: [fromAccountId, toAccountId],
+        );
       }
 
       if (savingPlanId != null && savingPlanId.isNotEmpty) {
@@ -467,7 +473,7 @@ class TransactionRepository {
     }
     final normalizedNote = _normalizeNote(note);
     final normalizedBizTime = _normalizeBizTime(bizTime);
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final ledger = await _findActiveLedger(instanceId, userId, ledgerId);
@@ -608,7 +614,7 @@ class TransactionRepository {
     }
     final normalizedNote = _normalizeNote(note);
     final normalizedBizTime = _normalizeBizTime(bizTime);
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final ledger = await _findActiveLedger(instanceId, userId, ledgerId);
@@ -796,7 +802,7 @@ class TransactionRepository {
     }
     final normalizedNote = _normalizeNote(note);
     final normalizedBizTime = _normalizeBizTime(bizTime);
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final existing =
@@ -891,22 +897,64 @@ class TransactionRepository {
             .getSingle();
       }
 
-      final oldAccount = existing.accountId == null
-          ? null
-          : await _findOwnedAccountRaw(instanceId, userId, existing.accountId!);
-      final newAccount = await _findOwnedAccountRaw(
-        instanceId,
-        userId,
-        accountId,
-      );
-      _validateAccountEditBoundaryLocal(
-        oldAccount: oldAccount,
-        newAccount: newAccount,
-        oldAmountCent: existing.amountCent,
-        newAmountCent: amountCent,
-        oldBizDate: existing.bizDate,
-        newBizDate: bizDate,
-      );
+      final isLedgerTransfer =
+          existing.scope == 'ledger' && existing.type == 'transfer';
+      final allowCrossUserAccountId =
+          existing.scope == 'ledger' &&
+          (existing.type == 'income' || existing.type == 'refund');
+
+      LocalAccount? oldAccount;
+      LocalAccount? newAccount;
+      if (allowCrossUserAccountId) {
+        oldAccount = existing.accountId == null
+            ? null
+            : await _findOwnedAccountOrNull(
+                instanceId,
+                userId,
+                existing.accountId!,
+              );
+        newAccount = await _resolveLedgerAccountForEdit(
+          instanceId: instanceId,
+          userId: userId,
+          ledgerId: existing.ledgerId!,
+          oldAccountId: existing.accountId,
+          newAccountId: accountId,
+          oldAmountCent: existing.amountCent,
+          newAmountCent: amountCent,
+          oldBizDate: existing.bizDate,
+          newBizDate: bizDate,
+          allowMemberInflow: true,
+        );
+      } else {
+        oldAccount = existing.accountId == null
+            ? null
+            : await _findOwnedAccountRaw(
+                instanceId,
+                userId,
+                existing.accountId!,
+              );
+        newAccount = await _findOwnedAccountRaw(instanceId, userId, accountId);
+        _validateAccountEditBoundaryLocal(
+          oldAccount: oldAccount,
+          newAccount: newAccount,
+          oldAmountCent: existing.amountCent,
+          newAmountCent: amountCent,
+          oldBizDate: existing.bizDate,
+          newBizDate: bizDate,
+        );
+        if (existing.scope == 'ledger' &&
+            existing.ledgerId != null &&
+            (existing.accountId != accountId ||
+                existing.amountCent != amountCent ||
+                existing.bizDate != bizDate)) {
+          await _requireBoundToLedgerIfConfigured(
+            instanceId: instanceId,
+            userId: userId,
+            ledgerId: existing.ledgerId!,
+            accountIds: [accountId],
+          );
+        }
+      }
 
       if (existing.scope == 'user' && existing.type == 'transfer') {
         if (toAccountId == null || toAccountId.isEmpty) {
@@ -958,6 +1006,12 @@ class TransactionRepository {
               message: '挂靠账本不存在或无权限',
             );
           }
+          await _requireBoundToLedgerIfConfigured(
+            instanceId: instanceId,
+            userId: userId,
+            ledgerId: targetLedgerId,
+            accountIds: [accountId, toAccountId],
+          );
         }
 
         final nextSavingPlanId = clearSavingPlanId
@@ -1007,7 +1061,7 @@ class TransactionRepository {
           final affected = <LocalAccount>{
             ?oldAccount,
             ?oldTo,
-            newAccount,
+            ?newAccount,
             newTo,
           };
           for (final acc in affected) {
@@ -1051,6 +1105,124 @@ class TransactionRepository {
             'account_id': accountId,
             'to_account_id': toAccountId,
             'saving_plan_id': nextSavingPlanId,
+            'note': normalizedNote,
+            'biz_date': bizDate,
+            'biz_time': normalizedBizTime,
+          },
+          timestamp: timestamp,
+        );
+      } else if (isLedgerTransfer) {
+        // Form 5: ledger-scope cross-user transfer edit
+        final ledger = await _findActiveLedger(
+          instanceId,
+          userId,
+          existing.ledgerId!,
+        );
+        if (ledger == null) {
+          throw const TransactionStorageException(
+            errorCode: 'AUTH_FORBIDDEN',
+            message: '目标账本不存在或无权限',
+          );
+        }
+        final targetToAccountId = toAccountId ?? existing.toAccountId;
+        if (targetToAccountId == null || targetToAccountId.isEmpty) {
+          throw const TransactionStorageException(
+            errorCode: 'VALIDATION_FAILED',
+            message: '转账必须指定转入账户',
+          );
+        }
+        if (accountId == targetToAccountId) {
+          throw const TransactionStorageException(
+            errorCode: 'SAME_ACCOUNT_TRANSFER_FORBIDDEN',
+            message: '转出账户与转入账户不能相同',
+          );
+        }
+        // Destination MUST be another member's bound account (not self)
+        final ownedTo = await _findOwnedAccountOrNull(
+          instanceId,
+          userId,
+          targetToAccountId,
+        );
+        if (ownedTo != null) {
+          throw const TransactionStorageException(
+            errorCode: 'VALIDATION_FAILED',
+            message: '跨成员账本转账的转入账户必须为其他成员的绑定账户',
+          );
+        }
+        await _resolveLedgerAccountForEdit(
+          instanceId: instanceId,
+          userId: userId,
+          ledgerId: existing.ledgerId!,
+          oldAccountId: existing.toAccountId,
+          newAccountId: targetToAccountId,
+          oldAmountCent: existing.amountCent,
+          newAmountCent: amountCent,
+          oldBizDate: existing.bizDate,
+          newBizDate: bizDate,
+          allowMemberInflow: true,
+        );
+
+        await (_db.update(_db.localTransactions)..where(
+              (t) =>
+                  t.instanceId.equals(instanceId) &
+                  t.userId.equals(userId) &
+                  t.id.equals(transactionId),
+            ))
+            .write(
+              LocalTransactionsCompanion(
+                amountCent: Value(amountCent),
+                accountId: Value(accountId),
+                toAccountId: Value(targetToAccountId),
+                note: Value(normalizedNote),
+                bizDate: Value(bizDate),
+                bizTime: Value(normalizedBizTime),
+                updatedAt: Value(timestamp),
+              ),
+            );
+
+        final financialChanged =
+            existing.amountCent != amountCent ||
+            existing.accountId != accountId ||
+            existing.toAccountId != targetToAccountId ||
+            existing.bizDate != bizDate;
+        if (financialChanged) {
+          final affected = <LocalAccount>{?oldAccount, ?newAccount};
+          for (final acc in affected) {
+            await _incrementLocalAccountBalanceVersion(
+              instanceId,
+              userId,
+              acc,
+              timestamp,
+            );
+          }
+        }
+
+        final deps = await _outbox.findActiveMutationIdsForEntities(
+          instanceId: instanceId,
+          userId: userId,
+          entityIds: [transactionId, accountId],
+        );
+        await _outbox.enqueueOrCoalesce(
+          mutationId: mutationId,
+          instanceId: instanceId,
+          userId: userId,
+          scope: 'ledger',
+          entityType: 'transaction',
+          operation: 'update',
+          entityId: transactionId,
+          ledgerId: existing.ledgerId,
+          membershipEpoch: ledger.membershipEpoch,
+          contentEpoch: ledger.contentEpoch,
+          baseSeq: existing.lastSeq,
+          dependsOn: deps,
+          payload: {
+            'type': 'transfer',
+            'amount_cent': amountCent,
+            'account_id': accountId,
+            'to_account_id': targetToAccountId,
+            'category_id': null,
+            'original_transaction_id': null,
+            'saving_plan_id': null,
             'note': normalizedNote,
             'biz_date': bizDate,
             'biz_time': normalizedBizTime,
@@ -1211,7 +1383,7 @@ class TransactionRepository {
             existing.accountId != accountId ||
             existing.bizDate != bizDate;
         if (financialChanged) {
-          if (oldAccount != null && oldAccount.id != newAccount.id) {
+          if (oldAccount != null && oldAccount.id != newAccount?.id) {
             await _incrementLocalAccountBalanceVersion(
               instanceId,
               userId,
@@ -1219,12 +1391,14 @@ class TransactionRepository {
               timestamp,
             );
           }
-          await _incrementLocalAccountBalanceVersion(
-            instanceId,
-            userId,
-            newAccount,
-            timestamp,
-          );
+          if (newAccount != null) {
+            await _incrementLocalAccountBalanceVersion(
+              instanceId,
+              userId,
+              newAccount,
+              timestamp,
+            );
+          }
         }
 
         final deps = await _outbox.findActiveMutationIdsForEntities(
@@ -1285,7 +1459,7 @@ class TransactionRepository {
     required String mutationId,
     String? nowIso,
   }) async {
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final existing =
@@ -1685,6 +1859,161 @@ class TransactionRepository {
               t.membershipStatus.equals('active'),
         ))
         .getSingleOrNull();
+  }
+
+  Future<void> _requireBoundToLedgerIfConfigured({
+    required String instanceId,
+    required String userId,
+    required String ledgerId,
+    required List<String> accountIds,
+  }) async {
+    final boundRows =
+        await (_db.select(_db.localLedgerBoundAccounts)..where(
+              (t) =>
+                  t.instanceId.equals(instanceId) &
+                  t.userId.equals(userId) &
+                  t.ledgerId.equals(ledgerId),
+            ))
+            .get();
+    if (boundRows.isEmpty) return;
+    final boundIds = {for (final b in boundRows) b.accountId};
+    for (final aid in accountIds) {
+      if (!boundIds.contains(aid)) {
+        throw const TransactionStorageException(
+          errorCode: 'ACCOUNT_NOT_BOUND_TO_LEDGER',
+          message: '该账户尚未绑定到当前账本，请先在账本详情中绑定',
+        );
+      }
+    }
+  }
+
+  Future<LocalAccount?> _resolveLedgerAccountForEdit({
+    required String instanceId,
+    required String userId,
+    required String ledgerId,
+    required String? oldAccountId,
+    required String newAccountId,
+    required int oldAmountCent,
+    required int newAmountCent,
+    required String oldBizDate,
+    required String newBizDate,
+    required bool allowMemberInflow,
+  }) async {
+    final boundRows =
+        await (_db.select(_db.localLedgerBoundAccounts)..where(
+              (t) =>
+                  t.instanceId.equals(instanceId) &
+                  t.userId.equals(userId) &
+                  t.ledgerId.equals(ledgerId),
+            ))
+            .get();
+    final ledgerHasBindings = boundRows.isNotEmpty;
+    final boundById = {for (final b in boundRows) b.accountId: b};
+
+    final switched = oldAccountId != newAccountId;
+    final financialChanged =
+        switched || oldAmountCent != newAmountCent || oldBizDate != newBizDate;
+
+    final oldOwned = oldAccountId == null
+        ? null
+        : await _findOwnedAccountOrNull(instanceId, userId, oldAccountId);
+    final newOwned = await _findOwnedAccountOrNull(
+      instanceId,
+      userId,
+      newAccountId,
+    );
+
+    if (oldOwned != null && newOwned != null) {
+      _validateAccountEditBoundaryLocal(
+        oldAccount: oldOwned,
+        newAccount: newOwned,
+        oldAmountCent: oldAmountCent,
+        newAmountCent: newAmountCent,
+        oldBizDate: oldBizDate,
+        newBizDate: newBizDate,
+      );
+      if (ledgerHasBindings &&
+          financialChanged &&
+          !boundById.containsKey(newAccountId)) {
+        throw const TransactionStorageException(
+          errorCode: 'ACCOUNT_NOT_BOUND_TO_LEDGER',
+          message: '该账户尚未绑定到当前账本，请先在账本详情中绑定',
+        );
+      }
+      return newOwned;
+    }
+
+    if (switched && oldOwned != null && oldOwned.archivedAt != null) {
+      throw const TransactionStorageException(
+        errorCode: 'ACCOUNT_ARCHIVED',
+        message: '已归档账户的历史流水仅允许修改备注',
+      );
+    }
+    final oldBound = oldAccountId == null ? null : boundById[oldAccountId];
+    if (oldBound != null && oldBound.archivedAt != null && financialChanged) {
+      throw const TransactionStorageException(
+        errorCode: 'ACCOUNT_ARCHIVED',
+        message: '已归档账户的历史流水仅允许修改备注',
+      );
+    }
+
+    if (newOwned != null) {
+      if (newOwned.archivedAt != null && financialChanged) {
+        throw const TransactionStorageException(
+          errorCode: 'ACCOUNT_ARCHIVED',
+          message: '不能将流水换入已归档账户',
+        );
+      }
+      if (ledgerHasBindings && !boundById.containsKey(newAccountId)) {
+        throw const TransactionStorageException(
+          errorCode: 'ACCOUNT_NOT_BOUND_TO_LEDGER',
+          message: '该账户尚未绑定到当前账本，请先在账本详情中绑定',
+        );
+      }
+      final balanceInput = BalanceAccountInput(
+        id: newOwned.id,
+        accountGroup: newOwned.accountGroup,
+        includeInNetWorth: newOwned.includeInNetWorth,
+        openingBalanceCent: newOwned.openingBalanceCent,
+        openingEffectiveDate: newOwned.openingEffectiveDate,
+        archivedAt: newOwned.archivedAt,
+        deletedAt: newOwned.deletedAt,
+      );
+      if (AccountBalanceEngine.isDateBeforeOpeningEffectiveDate(
+        account: balanceInput,
+        bizDate: newBizDate,
+      )) {
+        throw const TransactionStorageException(
+          errorCode: 'OPENING_EFFECTIVE_DATE_VIOLATION',
+          message: '记账日期早于该账户期初生效日',
+        );
+      }
+      return newOwned;
+    }
+
+    final newBound = boundById[newAccountId];
+    if (newBound == null) {
+      if (!switched && !financialChanged) {
+        return null; // note-only edit on an unbound historical member account
+      }
+      throw const TransactionStorageException(
+        errorCode: 'FOREIGN_ACCOUNT_FORBIDDEN',
+        message: '无权使用未绑定到当前账本的他人账户',
+      );
+    }
+    if (!allowMemberInflow) {
+      throw const TransactionStorageException(
+        errorCode: 'ACCOUNT_INFLOW_ONLY',
+        message: '他人绑定账户仅支持查看与转入资金，不支持支出或转出',
+      );
+    }
+    if (newBound.archivedAt != null && financialChanged) {
+      throw const TransactionStorageException(
+        errorCode: 'ACCOUNT_ARCHIVED',
+        message: '该成员账户已归档，不可变更金额或日期',
+      );
+    }
+    return null;
   }
 
   /// Resolves an account for ledger-scope writes.

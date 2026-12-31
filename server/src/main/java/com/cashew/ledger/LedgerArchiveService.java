@@ -21,7 +21,17 @@ class LedgerArchiveService {
     }
 
     record Counts(int archived, int transfers, int tasks) {}
-    private record Item(UUID id, UUID user, String kind, UUID account, UUID destination) {}
+    private record Item(
+            UUID id,
+            UUID user,
+            String kind,
+            String txType,
+            UUID account,
+            UUID destination,
+            UUID fromOwner,
+            UUID toOwner
+    ) {}
+    private record CrossUserTaskRef(UUID id, UUID userId) {}
 
     // A transfer, cross-user inflow, or never-run task can be a user's only link to this ledger.
     private List<Item> affected(UUID ledger, UUID target) {
@@ -35,27 +45,71 @@ class LedgerArchiveService {
                            ELSE t.owner_user_id
                        END AS uid,
                        t.scope AS kind,
+                       t.type AS tx_type,
                        t.account_id,
-                       t.to_account_id
+                       t.to_account_id,
+                       a_from.user_id AS from_owner,
+                       a_to.user_id AS to_owner
                 FROM transactions t
                 LEFT JOIN accounts a_from ON a_from.id = t.account_id
                 LEFT JOIN accounts a_to ON a_to.id = t.to_account_id
                 WHERE t.ledger_id = :ledger
+                  AND t.deleted_at IS NULL
                   AND (
                       :all
                       OR t.owner_user_id = :target
                       OR a_from.user_id = :target
                       OR a_to.user_id = :target
                   )
-                  AND (t.scope = 'user' OR (NOT t.author_detached AND t.deleted_at IS NULL))
+                  AND (t.scope = 'user' OR NOT t.author_detached)
                 UNION ALL
-                SELECT id, user_id, 'task', (txn_template->>'account_id')::uuid,
-                       (txn_template->>'to_account_id')::uuid
-                FROM recurring_tasks WHERE ledger_id = :ledger AND (:all OR user_id = :target)
+                SELECT id,
+                       user_id,
+                       'task',
+                       NULL,
+                       CASE WHEN COALESCE(txn_template->>'account_id', '') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                            THEN (txn_template->>'account_id')::uuid END,
+                       CASE WHEN COALESCE(txn_template->>'to_account_id', '') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                            THEN (txn_template->>'to_account_id')::uuid END,
+                       NULL,
+                       NULL
+                FROM recurring_tasks
+                WHERE ledger_id = :ledger
+                  AND deleted_at IS NULL
+                  AND (:all OR user_id = :target)
                 ORDER BY uid, id
                 """).param("ledger", ledger).param("all", target == null).param("target", target)
-                .query((rs, row) -> new Item(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
-                        rs.getString(3), rs.getObject(4, UUID.class), rs.getObject(5, UUID.class))).list();
+                .query((rs, row) -> new Item(
+                        rs.getObject(1, UUID.class),
+                        rs.getObject(2, UUID.class),
+                        rs.getString(3),
+                        rs.getString(4),
+                        rs.getObject(5, UUID.class),
+                        rs.getObject(6, UUID.class),
+                        rs.getObject(7, UUID.class),
+                        rs.getObject(8, UUID.class)
+                )).list();
+    }
+
+    private List<CrossUserTaskRef> otherMembersTasksUsingDepartingBoundAccounts(UUID ledger, UUID target) {
+        if (target == null) return List.of();
+        return db.sql("""
+                SELECT rt.id, rt.user_id
+                FROM recurring_tasks rt
+                JOIN accounts a ON a.user_id = :target AND a.deleted_at IS NULL
+                JOIN ledger_accounts la ON la.ledger_id = :ledger AND la.account_id = a.id
+                WHERE rt.ledger_id = :ledger
+                  AND rt.deleted_at IS NULL
+                  AND rt.enabled = TRUE
+                  AND rt.user_id <> :target
+                  AND (rt.txn_template->>'account_id' = a.id::text
+                       OR rt.txn_template->>'to_account_id' = a.id::text)
+                ORDER BY rt.user_id ASC, rt.id ASC
+                """)
+                .param("ledger", ledger)
+                .param("target", target)
+                .query((rs, rn) -> new CrossUserTaskRef(rs.getObject("id", UUID.class), rs.getObject("user_id", UUID.class)))
+                .list();
     }
 
     LockPlan lockPlan(UUID actor, UUID ledger, UUID target) {
@@ -70,25 +124,55 @@ class LedgerArchiveService {
         }
         for (var item : affected(ledger, target)) {
             users.add(item.user());
+            if (item.fromOwner() != null) users.add(item.fromOwner());
+            if (item.toOwner() != null) users.add(item.toOwner());
             accounts.add(item.account());
             accounts.add(item.destination());
         }
-        // Also lock owners of both ends of any ledger-scoped transactions involving departing/all users
-        users.addAll(db.sql("""
-                SELECT DISTINCT a.user_id
-                FROM transactions t
-                JOIN accounts a ON a.id IN (t.account_id, t.to_account_id)
-                WHERE t.ledger_id = :ledger AND t.scope = 'ledger' AND NOT t.author_detached AND t.deleted_at IS NULL
-                """).param("ledger", ledger).query(UUID.class).list());
+        for (var crossTask : otherMembersTasksUsingDepartingBoundAccounts(ledger, target)) {
+            users.add(crossTask.userId());
+        }
         return LockPlan.of(accounts, users, List.of(ledger));
     }
 
     Counts detach(LockedResources locked, UUID actor, UUID ledger, UUID target, Instant now) {
-        var plan = lockPlan(actor, ledger, target);
-        if (!plan.userIds().stream().allMatch(locked::hasLockedUser)
-                || !plan.accountIds().stream().allMatch(locked::hasLockedAccount)) {
+        var items = affected(ledger, target);
+        var crossTasks = otherMembersTasksUsingDepartingBoundAccounts(ledger, target);
+
+        var neededUsers = new HashSet<UUID>();
+        neededUsers.add(actor);
+        if (target != null) neededUsers.add(target);
+        var neededAccounts = new HashSet<UUID>();
+        for (var item : items) {
+            neededUsers.add(item.user());
+            if (item.fromOwner() != null) neededUsers.add(item.fromOwner());
+            if (item.toOwner() != null) neededUsers.add(item.toOwner());
+            if (item.account() != null) neededAccounts.add(item.account());
+            if (item.destination() != null) neededAccounts.add(item.destination());
+        }
+        for (var crossTask : crossTasks) {
+            neededUsers.add(crossTask.userId());
+        }
+        if (!neededUsers.stream().allMatch(locked::hasLockedUser)
+                || !neededAccounts.stream().allMatch(locked::hasLockedAccount)) {
             throw new LockSetChangedException("Ledger references changed");
         }
+
+        // Pause other members' active recurring tasks pointing to departing user's bound accounts BEFORE deleting bindings
+        for (var crossTask : crossTasks) {
+            long seq = locked.incrementUserSeq(crossTask.userId(), now);
+            db.sql("""
+                    UPDATE recurring_tasks
+                    SET enabled = FALSE, next_run_at = NULL, paused_reason = 'account_unbound',
+                        last_seq = :seq, updated_at = :now
+                    WHERE id = :id
+                    """)
+                    .param("seq", seq)
+                    .param("now", Timestamp.from(now))
+                    .param("id", crossTask.id())
+                    .update();
+        }
+
         // Automatically unbind departing user's accounts (or all bound accounts on ledger delete)
         if (target == null) {
             db.sql("DELETE FROM ledger_accounts WHERE ledger_id = :ledger")
@@ -103,38 +187,36 @@ class LedgerArchiveService {
         String name = db.sql("SELECT name FROM ledgers WHERE id=:id").param("id", ledger).query(String.class).single();
         int archived = 0, transfers = 0, tasks = 0;
         var changedAccounts = new HashSet<UUID>();
-        for (var item : affected(ledger, target)) {
+        for (var item : items) {
             if (item.kind().equals("task")) {
                 long seq = locked.incrementUserSeq(item.user(), now);
                 tasks += db.sql("""
                         UPDATE recurring_tasks t SET ledger_id = NULL, enabled = false, next_run_at = NULL,
                             paused_reason = :reason, detached_ledger_name = :name,
                             detached_category_name = (SELECT c.name FROM categories c
-                                WHERE c.id = (t.txn_template->>'category_id')::uuid AND c.ledger_id = t.ledger_id),
+                                WHERE c.id::text = t.txn_template->>'category_id' AND c.ledger_id = t.ledger_id),
                             txn_template = txn_template - 'category_id', last_seq = :seq, updated_at = :now
                         WHERE id = :id
                         """).param("reason", target == null ? "ledger_deleted" : "ledger_revoked")
                         .param("name", name).param("seq", seq).param("now", Timestamp.from(now)).param("id", item.id()).update();
                 continue;
             }
-            changedAccounts.add(item.account());
             if (item.kind().equals("user")) {
+                // Metadata-only ledger unlink on personal transfer does not change account balances
                 long seq = locked.incrementUserSeq(item.user(), now);
-                changedAccounts.add(item.destination());
                 transfers += db.sql("""
                         UPDATE transactions SET ledger_id = NULL, detached_ledger_name = :name,
                             last_seq = :seq, updated_at = :now WHERE id = :id
                         """).param("name", name).param("seq", seq).param("now", Timestamp.from(now)).param("id", item.id()).update();
                 continue;
             }
-            // Ledger-scope transaction: check whether Form 5 cross-user transfer or Form 1 expense/income/refund
-            String txType = db.sql("SELECT type FROM transactions WHERE id = :id").param("id", item.id()).query(String.class).single();
-            if ("transfer".equals(txType)) {
-                // Archive sender side as Form 4 expense ('跨用户转出') and receiver side as Form 4 income ('跨用户转入')
+            changedAccounts.add(item.account());
+            // Ledger-scope transaction: Form 5 cross-user transfer vs Form 1 expense/income/refund
+            if ("transfer".equals(item.txType())) {
                 changedAccounts.add(item.destination());
-                UUID fromOwner = item.account() == null ? null : db.sql("SELECT user_id FROM accounts WHERE id = :aid").param("aid", item.account()).query(UUID.class).optional().orElse(null);
-                UUID toOwner = item.destination() == null ? null : db.sql("SELECT user_id FROM accounts WHERE id = :aid").param("aid", item.destination()).query(UUID.class).optional().orElse(null);
-                if (fromOwner != null && (target == null || target.equals(fromOwner))) {
+                UUID fromOwner = item.fromOwner();
+                UUID toOwner = item.toOwner();
+                if (fromOwner != null) {
                     long seq = locked.incrementUserSeq(fromOwner, now);
                     archived += db.sql("""
                             INSERT INTO transactions (id, scope, owner_user_id, type, amount_cent, account_id,
@@ -148,43 +230,7 @@ class LedgerArchiveService {
                             """).param("archive", UUID.randomUUID()).param("uid", fromOwner).param("name", name)
                             .param("now", Timestamp.from(now)).param("seq", seq).param("id", item.id()).update();
                 }
-                if (toOwner != null && (target == null || target.equals(toOwner))) {
-                    long seq = locked.incrementUserSeq(toOwner, now);
-                    archived += db.sql("""
-                            INSERT INTO transactions (id, scope, owner_user_id, type, amount_cent, account_id,
-                                origin_ledger_id, origin_transaction_id, detached_ledger_name, detached_category_name, detached_at,
-                                note, source, biz_date, biz_time, created_by, created_at, updated_at, last_seq)
-                            SELECT :archive, 'user', :uid, 'income', t.amount_cent, t.to_account_id,
-                                t.ledger_id, t.id, :name, '跨用户转入', :now,
-                                t.note, t.source, t.biz_date, t.biz_time, t.created_by, t.created_at, :now, :seq
-                            FROM transactions t WHERE t.id = :id
-                            ON CONFLICT DO NOTHING
-                            """).param("archive", UUID.randomUUID()).param("uid", toOwner).param("name", name)
-                            .param("now", Timestamp.from(now)).param("seq", seq).param("id", item.id()).update();
-                }
-                // Only freeze ledger transfer when deleting ledger or either participant departs (remaining member still has Form 4 copy if deleted)
-                if (target != null && fromOwner != null && !target.equals(fromOwner)) {
-                    // Sender stayed; give sender their Form 4 copy too before detaching ledger copy so sender balance stays intact!
-                    if (!locked.hasLockedUser(fromOwner)) {
-                        throw new LockSetChangedException("Missing sender lock for cross-user transfer detach");
-                    }
-                    long seq = locked.incrementUserSeq(fromOwner, now);
-                    archived += db.sql("""
-                            INSERT INTO transactions (id, scope, owner_user_id, type, amount_cent, account_id,
-                                origin_ledger_id, origin_transaction_id, detached_ledger_name, detached_category_name, detached_at,
-                                note, source, biz_date, biz_time, created_by, created_at, updated_at, last_seq)
-                            SELECT :archive, 'user', :uid, 'expense', t.amount_cent, t.account_id,
-                                t.ledger_id, t.id, :name, '跨用户转出', :now,
-                                t.note, t.source, t.biz_date, t.biz_time, t.created_by, t.created_at, :now, :seq
-                            FROM transactions t WHERE t.id = :id
-                            ON CONFLICT DO NOTHING
-                            """).param("archive", UUID.randomUUID()).param("uid", fromOwner).param("name", name)
-                            .param("now", Timestamp.from(now)).param("seq", seq).param("id", item.id()).update();
-                }
-                if (target != null && toOwner != null && !target.equals(toOwner)) {
-                    if (!locked.hasLockedUser(toOwner)) {
-                        throw new LockSetChangedException("Missing receiver lock for cross-user transfer detach");
-                    }
+                if (toOwner != null) {
                     long seq = locked.incrementUserSeq(toOwner, now);
                     archived += db.sql("""
                             INSERT INTO transactions (id, scope, owner_user_id, type, amount_cent, account_id,
@@ -207,11 +253,7 @@ class LedgerArchiveService {
             }
             // Keep the original creation instant for deterministic account replay. Refunds snapshot
             // the category, without retaining a private-domain FK to another person's expense.
-            UUID accOwner = item.account() == null ? item.user()
-                    : db.sql("SELECT user_id FROM accounts WHERE id = :aid").param("aid", item.account()).query(UUID.class).optional().orElse(item.user());
-            if (!locked.hasLockedUser(accOwner)) {
-                throw new LockSetChangedException("Missing account owner lock for ledger archive");
-            }
+            UUID accOwner = item.fromOwner() != null ? item.fromOwner() : item.user();
             long seq = locked.incrementUserSeq(accOwner, now);
             archived += db.sql("""
                     INSERT INTO transactions (id, scope, owner_user_id, type, amount_cent, account_id,

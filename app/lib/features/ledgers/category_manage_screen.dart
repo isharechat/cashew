@@ -1,3 +1,4 @@
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:image_picker/image_picker.dart';
@@ -1209,7 +1210,12 @@ class _CategoryEditorSheetState extends State<_CategoryEditorSheet> {
         setState(() => _processingImage = false);
         return;
       }
-      final dataUri = CategoryIconCatalog.encodeCustomIconBytes(rawBytes);
+      final dataUri = rawBytes.length > 65536
+          ? await Isolate.run(
+              () => CategoryIconCatalog.encodeCustomIconBytes(rawBytes),
+            )
+          : CategoryIconCatalog.encodeCustomIconBytes(rawBytes);
+      if (!mounted) return;
       setState(() {
         _icon = dataUri;
         _iconMode = 'custom';

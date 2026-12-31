@@ -61,7 +61,6 @@ class _CashewSwipeActionRowState extends State<CashewSwipeActionRow>
     vsync: this,
     duration: const Duration(milliseconds: 180),
   );
-  double _offset = 0;
 
   double get _totalWidth => widget.actions.length * widget.actionWidth;
   bool get _swipeEnabled => widget.enabled && widget.actions.isNotEmpty;
@@ -69,28 +68,18 @@ class _CashewSwipeActionRowState extends State<CashewSwipeActionRow>
   @override
   void initState() {
     super.initState();
-    _controller.addListener(() {
-      if (mounted) {
-        setState(() => _offset = _controller.value * _totalWidth);
-      }
-    });
     if (widget.isOpen && _swipeEnabled) {
       _controller.value = 1;
-      _offset = _totalWidth;
     }
   }
 
   @override
   void didUpdateWidget(covariant CashewSwipeActionRow oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if ((!widget.isOpen || !_swipeEnabled) && _offset > 0) {
+    if ((!widget.isOpen || !_swipeEnabled) && _controller.value > 0) {
       _animateTo(0);
     } else if (widget.isOpen && !oldWidget.isOpen && _swipeEnabled) {
       _animateTo(1);
-    } else if (widget.isOpen &&
-        _swipeEnabled &&
-        oldWidget.actions.length != widget.actions.length) {
-      _offset = _controller.value * _totalWidth;
     }
   }
 
@@ -108,25 +97,24 @@ class _CashewSwipeActionRowState extends State<CashewSwipeActionRow>
     if (!_swipeEnabled) return;
     final total = _totalWidth;
     if (total <= 0) return;
-    final next = (_offset - details.delta.dx).clamp(0.0, total);
-    if (next == _offset) return;
+    final current = _controller.value * total;
+    final next = (current - details.delta.dx).clamp(0.0, total);
+    if (next == current) return;
     _controller.stop();
-    setState(() {
-      _offset = next;
-      _controller.value = next / total;
-    });
+    _controller.value = next / total;
   }
 
   void _handleDragEnd(DragEndDetails details) {
     if (!_swipeEnabled) return;
     final total = _totalWidth;
     if (total <= 0) return;
+    final current = _controller.value * total;
     final vx = details.primaryVelocity ?? 0;
     final shouldOpen = vx < -260
         ? true
         : vx > 260
         ? false
-        : _offset >= total * 0.4;
+        : current >= total * 0.4;
     _animateTo(shouldOpen ? 1 : 0);
     if (shouldOpen != widget.isOpen) {
       widget.onOpenChanged(shouldOpen);
@@ -134,7 +122,7 @@ class _CashewSwipeActionRowState extends State<CashewSwipeActionRow>
   }
 
   void _close() {
-    if (_offset > 0) {
+    if (_controller.value > 0) {
       _animateTo(0);
     }
     if (widget.isOpen) {
@@ -149,9 +137,7 @@ class _CashewSwipeActionRowState extends State<CashewSwipeActionRow>
     }
 
     final colors = context.cashewColors;
-    final fgBg = _offset > 0
-        ? (widget.foregroundColor ?? colors.surfaceCard)
-        : Colors.transparent;
+    final totalWidth = _totalWidth;
 
     return Semantics(
       customSemanticsActions: {
@@ -159,72 +145,83 @@ class _CashewSwipeActionRowState extends State<CashewSwipeActionRow>
           if (action.onTap != null)
             CustomSemanticsAction(label: action.label): action.onTap!,
       },
-      child: Stack(
-        children: [
-          if (_offset > 0)
-            Positioned.fill(
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (final action in widget.actions)
-                      SizedBox(
-                        width: widget.actionWidth,
-                        height: double.infinity,
-                        child: Material(
-                          color: action.backgroundColor,
-                          child: InkWell(
-                            key: action.key,
-                            onTap: action.onTap == null
-                                ? null
-                                : () {
-                                    _close();
-                                    action.onTap!();
-                                  },
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  action.icon,
-                                  size: 20,
-                                  color: action.foregroundColor,
+      child: AnimatedBuilder(
+        animation: _controller,
+        child: widget.child,
+        builder: (context, child) {
+          final offset = _controller.value * totalWidth;
+          final fgBg = offset > 0
+              ? (widget.foregroundColor ?? colors.surfaceCard)
+              : Colors.transparent;
+          return Stack(
+            children: [
+              if (offset > 0)
+                Positioned.fill(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final action in widget.actions)
+                          SizedBox(
+                            width: widget.actionWidth,
+                            height: double.infinity,
+                            child: Material(
+                              color: action.backgroundColor,
+                              child: InkWell(
+                                key: action.key,
+                                onTap: action.onTap == null
+                                    ? null
+                                    : () {
+                                        _close();
+                                        action.onTap!();
+                                      },
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      action.icon,
+                                      size: 20,
+                                      color: action.foregroundColor,
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      action.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: CashewTypography.captionMedium(
+                                        color: action.foregroundColor,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  action.label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: CashewTypography.captionMedium(
-                                    color: action.foregroundColor,
-                                  ),
-                                ),
-                              ],
+                              ),
                             ),
                           ),
-                        ),
-                      ),
-                  ],
+                      ],
+                    ),
+                  ),
+                ),
+              Transform.translate(
+                offset: Offset(-offset, 0),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: offset > 0 ? _close : null,
+                  onHorizontalDragUpdate:
+                      _swipeEnabled ? _handleDragUpdate : null,
+                  onHorizontalDragEnd: _swipeEnabled ? _handleDragEnd : null,
+                  child: ColoredBox(
+                    color: fgBg,
+                    child: AbsorbPointer(
+                      absorbing: offset > 0,
+                      child: child,
+                    ),
+                  ),
                 ),
               ),
-            ),
-          Transform.translate(
-            offset: Offset(-_offset, 0),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _offset > 0 ? _close : null,
-              onHorizontalDragUpdate: _swipeEnabled ? _handleDragUpdate : null,
-              onHorizontalDragEnd: _swipeEnabled ? _handleDragEnd : null,
-              child: ColoredBox(
-                color: fgBg,
-                child: AbsorbPointer(
-                  absorbing: _offset > 0,
-                  child: widget.child,
-                ),
-              ),
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }

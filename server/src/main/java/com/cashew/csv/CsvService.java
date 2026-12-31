@@ -12,14 +12,18 @@ import com.cashew.common.ErrorCode;
 import com.cashew.common.TimeFormatters;
 import com.cashew.common.Uint64Strings;
 import com.cashew.common.WriteTransactionLockOrderer;
+import com.cashew.ledger.LedgerAccountService;
 import com.cashew.meta.AppMeta;
 import com.cashew.meta.AppMetaRepository;
 import com.cashew.savingplan.SavingPlanService;
 import com.cashew.transaction.TransactionRepository;
+import com.cashew.transaction.TransactionService;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
@@ -54,6 +58,7 @@ public class CsvService {
     private final AccountReferenceInspector accountReferenceInspector;
     private final AccountAdjustmentAndSplitService accountBalanceService;
     private final TransactionRepository transactionRepository;
+    private final LedgerAccountService ledgerAccountService;
     private final SavingPlanService savingPlanService;
     private final AppMetaRepository appMetaRepository;
     private final WriteTransactionLockOrderer locks;
@@ -67,6 +72,7 @@ public class CsvService {
             AccountReferenceInspector accountReferenceInspector,
             AccountAdjustmentAndSplitService accountBalanceService,
             TransactionRepository transactionRepository,
+            LedgerAccountService ledgerAccountService,
             SavingPlanService savingPlanService,
             AppMetaRepository appMetaRepository,
             WriteTransactionLockOrderer locks,
@@ -79,6 +85,7 @@ public class CsvService {
         this.accountReferenceInspector = accountReferenceInspector;
         this.accountBalanceService = accountBalanceService;
         this.transactionRepository = transactionRepository;
+        this.ledgerAccountService = ledgerAccountService;
         this.savingPlanService = savingPlanService;
         this.appMetaRepository = appMetaRepository;
         this.locks = locks;
@@ -145,6 +152,7 @@ public class CsvService {
     // Export
     // -------------------------------------------------------------------------
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public String exportLedgerCsv(AuthenticatedUser actor, UUID ledgerId) {
         UUID userId = actor.user().id();
         transactionRepository.findActiveLedgerMembership(ledgerId, userId)
@@ -167,20 +175,31 @@ public class CsvService {
         for (ExportTxRow tx : txns) {
             effectiveKeyById.put(tx.id(), tx.effectiveKey());
         }
-        // Also resolve original keys for refunds whose originals might be soft-deleted
+        // Batch-resolve original keys for refunds whose originals might be soft-deleted
+        Set<UUID> missingOrigIds = new LinkedHashSet<>();
         for (ExportTxRow tx : txns) {
             if (tx.originalTransactionId() != null && !effectiveKeyById.containsKey(tx.originalTransactionId())) {
-                db.sql("SELECT COALESCE(import_source_id, id::text) FROM transactions WHERE id = :id")
-                        .param("id", tx.originalTransactionId()).query(String.class).optional()
-                        .ifPresent(k -> effectiveKeyById.put(tx.originalTransactionId(), k));
+                missingOrigIds.add(tx.originalTransactionId());
             }
+        }
+        if (!missingOrigIds.isEmpty()) {
+            db.sql("SELECT id, COALESCE(import_source_id, id::text) AS ek FROM transactions WHERE id IN (:ids)")
+                    .param("ids", missingOrigIds)
+                    .query((rs, rn) -> Map.entry(rs.getObject("id", UUID.class), rs.getString("ek")))
+                    .list()
+                    .forEach(e -> effectiveKeyById.put(e.getKey(), e.getValue()));
         }
 
         StringBuilder sb = new StringBuilder();
         sb.append(String.join(",", EXPECTED_HEADER)).append("\n");
         for (ExportTxRow tx : txns) {
             boolean isCreator = userId.equals(tx.createdBy()) && !tx.authorDetached();
-            String accountName = isCreator && tx.accountId() != null ? accountNames.getOrDefault(tx.accountId(), "") : "";
+            boolean ownsAccount = tx.accountId() != null && !tx.authorDetached() && accountNames.containsKey(tx.accountId());
+            boolean ownsToAccount = tx.toAccountId() != null && !tx.authorDetached() && accountNames.containsKey(tx.toAccountId());
+            String accountName = (isCreator || ownsAccount) && tx.accountId() != null
+                    ? accountNames.getOrDefault(tx.accountId(), "") : "";
+            String toAccountName = (isCreator || ownsToAccount) && tx.toAccountId() != null
+                    ? accountNames.getOrDefault(tx.toAccountId(), "") : "";
             String planName = isCreator && tx.savingPlanId() != null ? planNames.getOrDefault(tx.savingPlanId(), "") : "";
             String catPath = tx.categoryId() == null ? "" : categoryPaths.getOrDefault(tx.categoryId(), "");
             String refundOrigKey = tx.originalTransactionId() == null ? "" : effectiveKeyById.getOrDefault(tx.originalTransactionId(), "");
@@ -191,7 +210,7 @@ public class CsvService {
                     tx.bizTime() == null ? "" : tx.bizTime(),
                     typeToCn(tx.type()),
                     escapeFormula(accountName),
-                    "",
+                    escapeFormula(toAccountName),
                     "",
                     "",
                     escapeFormula(catPath),
@@ -205,6 +224,7 @@ public class CsvService {
         return sb.toString();
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public String exportPersonalTransfersCsv(AuthenticatedUser actor) {
         UUID userId = actor.user().id();
         Map<UUID, String> accountNames = loadAllUserAccountNames(userId);
@@ -561,8 +581,18 @@ public class CsvService {
             UUID id, String type, long amountCent, LocalDate bizDate, String bizTime,
             String accountName, String toAccountName, String linkedLedgerName, UUID linkedLedgerId,
             String categoryPath, String refundOriginalKey, String savingPlanName, String note,
-            boolean deleted, long refundedSoFarCent
+            boolean deleted, long refundedSoFarCent, long activeRefundCount
     ) {}
+
+    private record ParsedCsvLine(int lineNumber, List<String> fields) {}
+
+    private static final class RowLimitExceededException extends RuntimeException {
+        private final int lineNumber;
+        RowLimitExceededException(int lineNumber) {
+            super("CSV exceeds maximum " + MAX_DATA_ROWS + " data rows");
+            this.lineNumber = lineNumber;
+        }
+    }
 
     private AnalysisResult analyzeCsv(
             UUID userId,
@@ -573,9 +603,12 @@ public class CsvService {
     ) {
         boolean isLedgerMode = targetLedgerId != null;
         List<CsvLineError> errors = new ArrayList<>();
-        List<List<String>> parsedRows;
+        List<ParsedCsvLine> parsedRows;
         try {
-            parsedRows = parseRfc4180(rawCsv == null ? "" : rawCsv);
+            parsedRows = parseRfc4180WithLines(rawCsv == null ? "" : rawCsv, MAX_DATA_ROWS);
+        } catch (RowLimitExceededException ex) {
+            errors.add(new CsvLineError(ex.lineNumber, null, ErrorCode.CSV_ROW_LIMIT_EXCEEDED, ex.getMessage()));
+            return new AnalysisResult(new CsvPrecheckResponse(null, false, MAX_DATA_ROWS, 0, 0, 1, false, 0, List.of(), errors), List.of());
         } catch (IllegalArgumentException ex) {
             errors.add(new CsvLineError(1, null, ErrorCode.CSV_SYNTAX_ERROR, ex.getMessage()));
             return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of());
@@ -586,9 +619,9 @@ public class CsvService {
             return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of());
         }
 
-        List<String> header = parsedRows.getFirst().stream().map(String::trim).toList();
+        List<String> header = parsedRows.getFirst().fields().stream().map(String::trim).toList();
         if (!EXPECTED_HEADER.equals(header)) {
-            errors.add(new CsvLineError(1, null, ErrorCode.CSV_HEADER_INVALID,
+            errors.add(new CsvLineError(parsedRows.getFirst().lineNumber(), null, ErrorCode.CSV_HEADER_INVALID,
                     "CSV header does not match Cashew v1 format"));
             return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of());
         }
@@ -599,6 +632,11 @@ public class CsvService {
                     "CSV exceeds maximum 5000 data rows"));
             return new AnalysisResult(new CsvPrecheckResponse(null, false, MAX_DATA_ROWS, 0, 0, 1, false, 0, List.of(), errors), List.of());
         }
+
+        Set<UUID> targetLedgerBoundAccounts = isLedgerMode
+                ? ledgerAccountService.findBoundAccountIds(targetLedgerId)
+                : Set.of();
+        Map<UUID, Set<UUID>> boundAccountsByLinkedLedger = new HashMap<>();
 
         // Load user accounts, saving plans, ledgers, categories, and existing scoped transactions (active + tombstones!)
         Map<String, AccountRecord> activeAccountByName = new HashMap<>();
@@ -649,8 +687,9 @@ public class CsvService {
         int unkeyedCount = 0;
 
         for (int i = 1; i < parsedRows.size(); i++) {
-            int lineNo = i + 1;
-            List<String> cols = parsedRows.get(i);
+            ParsedCsvLine parsedLine = parsedRows.get(i);
+            int lineNo = parsedLine.lineNumber();
+            List<String> cols = parsedLine.fields();
             if (cols.size() != EXPECTED_HEADER.size()) {
                 errors.add(new CsvLineError(lineNo, null, ErrorCode.CSV_SYNTAX_ERROR,
                         "Expected " + EXPECTED_HEADER.size() + " columns, got " + cols.size()));
@@ -660,15 +699,15 @@ public class CsvService {
             String bizDateStr = cols.get(1).trim();
             String bizTimeStr = cols.get(2).trim();
             String typeCn = cols.get(3).trim();
-            String accName = unescapeFormula(cols.get(4).trim());
-            String toAccName = unescapeFormula(cols.get(5).trim());
-            String linkedLedgerName = unescapeFormula(cols.get(6).trim());
+            String accName = unescapeFormula(cols.get(4)).trim();
+            String toAccName = unescapeFormula(cols.get(5)).trim();
+            String linkedLedgerName = unescapeFormula(cols.get(6)).trim();
             String linkedLedgerIdStr = cols.get(7).trim();
-            String categoryPath = unescapeFormula(cols.get(8).trim());
-            String refundOrigKey = unescapeFormula(cols.get(9).trim());
-            String savingPlanName = unescapeFormula(cols.get(10).trim());
+            String categoryPath = unescapeFormula(cols.get(8)).trim();
+            String refundOrigKey = unescapeFormula(cols.get(9)).trim();
+            String savingPlanName = unescapeFormula(cols.get(10)).trim();
             String note = unescapeFormula(cols.get(11));
-            String importSourceId = unescapeFormula(cols.get(13).trim());
+            String importSourceId = unescapeFormula(cols.get(13)).trim();
             if (note.codePointCount(0, note.length()) > 500 || importSourceId.codePointCount(0, importSourceId.length()) > 128) {
                 String field = note.codePointCount(0, note.length()) > 500 ? "note" : "import_source_id";
                 errors.add(new CsvLineError(lineNo, field, ErrorCode.VALIDATION_FAILED, field + " exceeds storage limit"));
@@ -687,6 +726,58 @@ public class CsvService {
             if (!isLedgerMode && !"transfer".equals(txType)) {
                 errors.add(new CsvLineError(lineNo, "type", ErrorCode.VALIDATION_FAILED, "Personal transfer CSV only accepts 转账 rows"));
                 continue;
+            }
+
+            // Reject non-applicable populated columns so malformed CSV rows are caught cleanly
+            if (isLedgerMode) {
+                if (!toAccName.isEmpty()) {
+                    errors.add(new CsvLineError(lineNo, "to_account_name", ErrorCode.VALIDATION_FAILED,
+                            "to_account_name must be empty for ledger CSV rows"));
+                    continue;
+                }
+                if (!linkedLedgerName.isEmpty() || !linkedLedgerIdStr.isEmpty()) {
+                    errors.add(new CsvLineError(lineNo, "linked_ledger_name", ErrorCode.VALIDATION_FAILED,
+                            "linked_ledger columns must be empty for ledger CSV rows"));
+                    continue;
+                }
+                if ("expense".equals(txType)) {
+                    if (!refundOrigKey.isEmpty()) {
+                        errors.add(new CsvLineError(lineNo, "refund_original_key", ErrorCode.VALIDATION_FAILED,
+                                "refund_original_key must be empty for expense rows"));
+                        continue;
+                    }
+                    if (!savingPlanName.isEmpty()) {
+                        errors.add(new CsvLineError(lineNo, "saving_plan_name", ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                                "saving_plan_name is not allowed for expense rows"));
+                        continue;
+                    }
+                } else if ("income".equals(txType) && !refundOrigKey.isEmpty()) {
+                    errors.add(new CsvLineError(lineNo, "refund_original_key", ErrorCode.VALIDATION_FAILED,
+                            "refund_original_key must be empty for income rows"));
+                    continue;
+                } else if ("refund".equals(txType)) {
+                    if (!categoryPath.isEmpty()) {
+                        errors.add(new CsvLineError(lineNo, "category_path", ErrorCode.VALIDATION_FAILED,
+                                "category_path must be empty for refund rows"));
+                        continue;
+                    }
+                    if (!savingPlanName.isEmpty()) {
+                        errors.add(new CsvLineError(lineNo, "saving_plan_name", ErrorCode.VALIDATION_FAILED,
+                                "saving_plan_name must be empty for refund rows"));
+                        continue;
+                    }
+                }
+            } else {
+                if (!categoryPath.isEmpty()) {
+                    errors.add(new CsvLineError(lineNo, "category_path", ErrorCode.VALIDATION_FAILED,
+                            "category_path must be empty for personal transfer rows"));
+                    continue;
+                }
+                if (!refundOrigKey.isEmpty()) {
+                    errors.add(new CsvLineError(lineNo, "refund_original_key", ErrorCode.VALIDATION_FAILED,
+                            "refund_original_key must be empty for personal transfer rows"));
+                    continue;
+                }
             }
 
             Long amountCent = parseYuanToCents(amountStr);
@@ -741,21 +832,19 @@ public class CsvService {
                 linkedLedgerIdStr = linkedId.toString();
                 linkedLedgerName = userLedgerNameById.get(linkedId);
             }
-            String effectiveKey;
-            boolean unkeyed = importSourceId.isEmpty();
-            if (unkeyed) {
-                unkeyedCount++;
-                effectiveKey = "fp-" + sha256Hex(String.join("|",
-                        amountStr, bizDateStr, bizTimeStr, txType, accName, toAccName,
-                        linkedLedgerName, linkedLedgerIdStr, categoryPath, refundOrigKey, savingPlanName, note)).substring(0, 32);
-            } else {
-                effectiveKey = importSourceId;
-            }
-
             String canonicalSig = canonicalSignature(
                     txType, amountCent, bizDate, normalizedTime, accName, toAccName,
                     linkedLedgerName, linkedLedgerIdStr, categoryPath, refundOrigKey, savingPlanName,
                     note.isEmpty() ? null : note);
+
+            String effectiveKey;
+            boolean unkeyed = importSourceId.isEmpty();
+            if (unkeyed) {
+                unkeyedCount++;
+                effectiveKey = "fp-" + sha256Hex(canonicalSig).substring(0, 32);
+            } else {
+                effectiveKey = importSourceId;
+            }
 
             RawParsedRow parsed = new RawParsedRow(
                     lineNo, txType, amountCent, bizDate, normalizedTime, accName, toAccName,
@@ -769,15 +858,17 @@ public class CsvService {
         List<PreparedRow> toInsert = new ArrayList<>();
         Map<String, RawParsedRow> pendingOriginalsByKey = new HashMap<>();
         for (RawParsedRow r : rawRows) {
-            if ("expense".equals(r.type())) {
+            // Only rows that will actually be inserted (not already existing/soft-deleted in DB) can act as file originals!
+            if ("expense".equals(r.type()) && !existingByEffectiveKey.containsKey(r.effectiveKey())) {
                 pendingOriginalsByKey.putIfAbsent(r.effectiveKey(), r);
             }
         }
 
-        // Track opening date warnings per account
+        // Track opening date warnings per account & refund counts per original
         Map<UUID, LocalDate> earliestByAccount = new HashMap<>();
         Map<UUID, List<Integer>> linesByAccount = new HashMap<>();
         Map<String, Long> refundTotalsByOrigKey = new HashMap<>();
+        Map<String, Long> refundCountsByOrigKey = new HashMap<>();
 
         for (RawParsedRow r : rawRows) {
             // Check intra-file duplicate key
@@ -823,6 +914,11 @@ public class CsvService {
                         "Account is archived: " + r.accName()));
                 continue;
             }
+            if (isLedgerMode && !targetLedgerBoundAccounts.isEmpty() && !targetLedgerBoundAccounts.contains(acc.id())) {
+                errors.add(new CsvLineError(r.lineNumber(), "account_name", ErrorCode.ACCOUNT_NOT_BOUND_TO_LEDGER,
+                        "Account is not bound to target ledger: " + r.accName()));
+                continue;
+            }
 
             // Check opening_effective_date
             LocalDate effDate = adjustedOpeningDates.getOrDefault(acc.id(), acc.openingEffectiveDate());
@@ -835,6 +931,10 @@ public class CsvService {
                     continue;
                 }
             }
+
+            // Resolve optional linked ledger for personal transfers (disambiguating duplicate names via linked_ledger_id!)
+            UUID linkedLedgerId = isLedgerMode || r.linkedLedgerIdStr().isEmpty()
+                    ? null : UUID.fromString(r.linkedLedgerIdStr());
 
             // Resolve to_account for transfer
             UUID toAccId = null;
@@ -855,6 +955,15 @@ public class CsvService {
                             "Source and destination accounts cannot be identical"));
                     continue;
                 }
+                if (linkedLedgerId != null) {
+                    Set<UUID> linkedBound = boundAccountsByLinkedLedger.computeIfAbsent(
+                            linkedLedgerId, ledgerAccountService::findBoundAccountIds);
+                    if (!linkedBound.isEmpty() && (!linkedBound.contains(acc.id()) || !linkedBound.contains(toAcc.id()))) {
+                        errors.add(new CsvLineError(r.lineNumber(), "linked_ledger_id", ErrorCode.ACCOUNT_NOT_BOUND_TO_LEDGER,
+                                "Transfer accounts are not bound to linked ledger"));
+                        continue;
+                    }
+                }
                 LocalDate toEff = adjustedOpeningDates.getOrDefault(toAcc.id(), toAcc.openingEffectiveDate());
                 if (toEff != null && r.bizDate().isBefore(toEff)) {
                     earliestByAccount.merge(toAcc.id(), r.bizDate(), (a, b) -> a.isBefore(b) ? a : b);
@@ -867,10 +976,6 @@ public class CsvService {
                 }
                 toAccId = toAcc.id();
             }
-
-            // Resolve optional linked ledger for personal transfers (disambiguating duplicate names via linked_ledger_id!)
-            UUID linkedLedgerId = isLedgerMode || r.linkedLedgerIdStr().isEmpty()
-                    ? null : UUID.fromString(r.linkedLedgerIdStr());
 
             UUID catId = null;
             if ("expense".equals(r.type()) || "income".equals(r.type())) {
@@ -911,18 +1016,18 @@ public class CsvService {
                 ExistingTxFingerprint dbOrig = existingByEffectiveKey.get(r.refundOriginalKey());
                 RawParsedRow fileOrig = pendingOriginalsByKey.get(r.refundOriginalKey());
 
-                long origAmountCent;
                 LocalDate origDate;
                 long alreadyRefunded;
+                long existingRefundCount;
                 if (dbOrig != null && !dbOrig.deleted() && "expense".equals(dbOrig.type())) {
                     resolvedOrigId = dbOrig.id();
-                    origAmountCent = dbOrig.amountCent();
                     origDate = dbOrig.bizDate();
                     alreadyRefunded = dbOrig.refundedSoFarCent();
+                    existingRefundCount = dbOrig.activeRefundCount();
                 } else if (fileOrig != null) {
-                    origAmountCent = fileOrig.amountCent();
                     origDate = fileOrig.bizDate();
                     alreadyRefunded = 0L;
+                    existingRefundCount = 0L;
                 } else {
                     errors.add(new CsvLineError(r.lineNumber(), "refund_original_key", ErrorCode.REFUND_ORIGINAL_INVALID,
                             "Original expense not found for key: " + r.refundOriginalKey()));
@@ -933,6 +1038,13 @@ public class CsvService {
                             "Refund date cannot precede original expense date"));
                     continue;
                 }
+                long nextRefundCount = refundCountsByOrigKey.getOrDefault(r.refundOriginalKey(), existingRefundCount) + 1L;
+                if (nextRefundCount > TransactionService.MAX_REFUNDS_PER_ORIGINAL) {
+                    errors.add(new CsvLineError(r.lineNumber(), "refund_original_key", ErrorCode.REFUND_COUNT_LIMIT_REACHED,
+                            "A single expense can have at most " + TransactionService.MAX_REFUNDS_PER_ORIGINAL + " active refunds"));
+                    continue;
+                }
+                refundCountsByOrigKey.put(r.refundOriginalKey(), nextRefundCount);
                 long runningRefunds = refundTotalsByOrigKey.getOrDefault(r.refundOriginalKey(), alreadyRefunded) + r.amountCent();
                 refundTotalsByOrigKey.put(r.refundOriginalKey(), runningRefunds);
             }
@@ -1111,7 +1223,18 @@ public class CsvService {
         if (raw == null || raw.isBlank()) return List.of();
         try {
             CsvOpeningDateAdjustment[] arr = objectMapper.readValue(raw, CsvOpeningDateAdjustment[].class);
+            if (arr == null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid opening_date_adjustments_json");
+            }
+            for (CsvOpeningDateAdjustment adj : arr) {
+                if (adj == null || adj.accountId() == null) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                            "opening_date_adjustments_json contains null item or missing account_id");
+                }
+            }
             return Arrays.asList(arr);
+        } catch (ApiException ex) {
+            throw ex;
         } catch (Exception ex) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid opening_date_adjustments_json");
         }
@@ -1122,13 +1245,23 @@ public class CsvService {
     // -------------------------------------------------------------------------
 
     public static List<List<String>> parseRfc4180(String input) {
+        return parseRfc4180WithLines(input, Integer.MAX_VALUE - 2)
+                .stream()
+                .map(ParsedCsvLine::fields)
+                .toList();
+    }
+
+    private static List<ParsedCsvLine> parseRfc4180WithLines(String input, int maxDataRows) {
         String text = input.startsWith("\uFEFF") ? input.substring(1) : input;
-        List<List<String>> rows = new ArrayList<>();
+        List<ParsedCsvLine> rows = new ArrayList<>();
         List<String> currentRow = new ArrayList<>();
         StringBuilder field = new StringBuilder();
         boolean inQuotes = false;
+        boolean justClosedQuote = false;
         int i = 0;
         int n = text.length();
+        int currentLine = 1;
+        int rowStartLine = 1;
 
         while (i < n) {
             char c = text.charAt(i);
@@ -1139,14 +1272,59 @@ public class CsvService {
                         i += 2;
                     } else {
                         inQuotes = false;
+                        justClosedQuote = true;
                         i++;
                     }
                 } else {
-                    field.append(c);
-                    i++;
+                    if (c == '\r') {
+                        if (i + 1 < n && text.charAt(i + 1) == '\n') {
+                            field.append("\r\n");
+                            i += 2;
+                        } else {
+                            field.append(c);
+                            i++;
+                        }
+                        currentLine++;
+                    } else if (c == '\n') {
+                        field.append(c);
+                        currentLine++;
+                        i++;
+                    } else {
+                        field.append(c);
+                        i++;
+                    }
                 }
             } else {
-                if (c == '"' && field.isEmpty()) {
+                if (justClosedQuote) {
+                    if (c == ',') {
+                        currentRow.add(field.toString());
+                        field.setLength(0);
+                        justClosedQuote = false;
+                        i++;
+                    } else if (c == '\r' || c == '\n') {
+                        if (c == '\r' && i + 1 < n && text.charAt(i + 1) == '\n') i++;
+                        currentRow.add(field.toString());
+                        field.setLength(0);
+                        justClosedQuote = false;
+                        if (!(currentRow.size() == 1 && currentRow.getFirst().isEmpty())) {
+                            if (rows.size() > maxDataRows) {
+                                throw new RowLimitExceededException(rowStartLine);
+                            }
+                            rows.add(new ParsedCsvLine(rowStartLine, currentRow));
+                        }
+                        currentRow = new ArrayList<>();
+                        currentLine++;
+                        rowStartLine = currentLine;
+                        i++;
+                    } else {
+                        throw new IllegalArgumentException(
+                                "Unexpected character after closing quote at line " + currentLine);
+                    }
+                } else if (c == '"') {
+                    if (!field.isEmpty()) {
+                        throw new IllegalArgumentException(
+                                "Unexpected quote inside unquoted CSV field at line " + currentLine);
+                    }
                     inQuotes = true;
                     i++;
                 } else if (c == ',') {
@@ -1158,9 +1336,14 @@ public class CsvService {
                     currentRow.add(field.toString());
                     field.setLength(0);
                     if (!(currentRow.size() == 1 && currentRow.getFirst().isEmpty())) {
-                        rows.add(currentRow);
+                        if (rows.size() > maxDataRows) {
+                            throw new RowLimitExceededException(rowStartLine);
+                        }
+                        rows.add(new ParsedCsvLine(rowStartLine, currentRow));
                     }
                     currentRow = new ArrayList<>();
+                    currentLine++;
+                    rowStartLine = currentLine;
                     i++;
                 } else {
                     field.append(c);
@@ -1169,26 +1352,47 @@ public class CsvService {
             }
         }
         if (inQuotes) {
-            throw new IllegalArgumentException("Unterminated quoted CSV field");
+            throw new IllegalArgumentException("Unterminated quoted CSV field at line " + rowStartLine);
         }
-        if (!field.isEmpty() || !currentRow.isEmpty()) {
+        if (!field.isEmpty() || !currentRow.isEmpty() || justClosedQuote) {
             currentRow.add(field.toString());
             if (!(currentRow.size() == 1 && currentRow.getFirst().isEmpty())) {
-                rows.add(currentRow);
+                if (rows.size() > maxDataRows) {
+                    throw new RowLimitExceededException(rowStartLine);
+                }
+                rows.add(new ParsedCsvLine(rowStartLine, currentRow));
             }
         }
         return rows;
     }
 
+    private static boolean isFormulaTrigger(char c) {
+        return c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r' || c == '\n';
+    }
+
+    private static boolean needsFormulaGuard(String value) {
+        if (value == null || value.isEmpty()) return false;
+        char first = value.charAt(0);
+        if (isFormulaTrigger(first)) return true;
+        if (first == ' ') {
+            for (int i = 1; i < value.length(); i++) {
+                char ch = value.charAt(i);
+                if (ch != ' ') {
+                    return isFormulaTrigger(ch);
+                }
+            }
+        }
+        return false;
+    }
+
     public static String escapeFormula(String value) {
         if (value == null || value.isEmpty()) return "";
-        char c = value.charAt(0);
-        if (c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r') {
+        if (needsFormulaGuard(value)) {
             return "'" + value;
         }
-        if (c == '\'' && value.length() > 1) {
-            char next = value.charAt(1);
-            if (next == '=' || next == '+' || next == '-' || next == '@' || next == '\t' || next == '\r' || next == '\'') {
+        if (value.charAt(0) == '\'' && value.length() > 1) {
+            String rest = value.substring(1);
+            if (rest.charAt(0) == '\'' || needsFormulaGuard(rest)) {
                 return "'" + value;
             }
         }
@@ -1198,9 +1402,9 @@ public class CsvService {
     public static String unescapeFormula(String value) {
         if (value == null || value.length() < 2) return value == null ? "" : value;
         if (value.charAt(0) == '\'') {
-            char next = value.charAt(1);
-            if (next == '=' || next == '+' || next == '-' || next == '@' || next == '\t' || next == '\r' || next == '\'') {
-                return value.substring(1);
+            String rest = value.substring(1);
+            if (rest.charAt(0) == '\'' || needsFormulaGuard(rest)) {
+                return rest;
             }
         }
         return value;
@@ -1211,20 +1415,25 @@ public class CsvService {
     }
 
     public static List<String> decodeCategoryPath(String path) {
+        if (path == null || path.isEmpty()) return null;
         List<String> parts = new ArrayList<>();
         StringBuilder cur = new StringBuilder();
         for (int i = 0; i < path.length(); i++) {
             char c = path.charAt(i);
             if (c == '\\') {
                 if (i + 1 >= path.length()) return null;
-                cur.append(path.charAt(++i));
+                char next = path.charAt(++i);
+                if (next != '\\' && next != '/') return null;
+                cur.append(next);
             } else if (c == '/') {
+                if (cur.isEmpty()) return null;
                 parts.add(cur.toString());
                 cur.setLength(0);
             } else {
                 cur.append(c);
             }
         }
+        if (cur.isEmpty()) return null;
         parts.add(cur.toString());
         return parts;
     }
@@ -1415,11 +1624,13 @@ public class CsvService {
 
         Map<UUID, String> keyById = new HashMap<>();
         Map<UUID, Long> refundedByOrig = new HashMap<>();
+        Map<UUID, Long> refundCountByOrig = new HashMap<>();
         for (DbRow r : rows) {
             String ek = (r.importSourceId() != null && !r.importSourceId().isBlank()) ? r.importSourceId() : r.id().toString();
             keyById.put(r.id(), ek);
             if (!r.deleted() && "refund".equals(r.type()) && r.originalTxId() != null) {
                 refundedByOrig.merge(r.originalTxId(), r.amountCent(), Long::sum);
+                refundCountByOrig.merge(r.originalTxId(), 1L, Long::sum);
             }
         }
 
@@ -1437,7 +1648,7 @@ public class CsvService {
             ExistingTxFingerprint fp = new ExistingTxFingerprint(
                     r.id(), r.type(), r.amountCent(), r.bizDate(), r.bizTime(),
                     accName, toAccName, linkedLedgerName, linkedLedgerId, catPath, origKey, planName,
-                    r.note(), r.deleted(), refundedByOrig.getOrDefault(r.id(), 0L));
+                    r.note(), r.deleted(), refundedByOrig.getOrDefault(r.id(), 0L), refundCountByOrig.getOrDefault(r.id(), 0L));
             map.put(ek, fp);
             // Also index by raw id string so manual transactions exported with effective_key=id match cleanly
             map.putIfAbsent(r.id().toString(), fp);

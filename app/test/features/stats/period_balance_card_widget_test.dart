@@ -1,3 +1,4 @@
+import 'package:cashew_app/core/domain/cashew_clock.dart';
 import 'package:cashew_app/core/network/cashew_api_client.dart';
 import 'package:cashew_app/core/storage/cashew_database.dart';
 import 'package:cashew_app/core/theme/theme.dart';
@@ -222,6 +223,13 @@ Future<({CashewDatabase db, CashewAppController ctrl})> _seed({
 }
 
 void main() {
+  setUp(() {
+    CashewClock.debugNowOverride = () => DateTime.utc(2026, 12, 30, 4, 0);
+  });
+  tearDown(() {
+    CashewClock.debugNowOverride = null;
+  });
+
   testWidgets(
     'shows opening/closing/delta card with future badge and help sheet (includes archived & non-net-worth own accounts, excludes other members)',
     (tester) async {

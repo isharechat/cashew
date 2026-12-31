@@ -109,6 +109,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
 
         UserRecord liveUser = userOpt.get();
+        if (liveUser.tokenVersion() != decoded.tokenVersion()) {
+            SecurityConfig.writeError(request, response, objectMapper, clock,
+                    HttpServletResponse.SC_UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                    "Session invalidated after credential update");
+            return;
+        }
         List<GrantedAuthority> authorities = new ArrayList<>();
         authorities.add(new SimpleGrantedAuthority("ROLE_USER"));
         if (liveUser.admin()) {

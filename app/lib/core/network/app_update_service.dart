@@ -74,7 +74,10 @@ class AppUpdateService {
       throw const FormatException('Invalid release version or build number');
     }
     final releasePage = _httpsUri(release['release_url']);
-    if (buildNumber <= installedBuild) {
+    final semverCmp = _compareSemver(version, installed.version);
+    if (semverCmp == null ||
+        semverCmp < 0 ||
+        (semverCmp == 0 && buildNumber <= installedBuild)) {
       return const AppUpdateResult(AppUpdateStatus.current);
     }
     return AppUpdateResult(
@@ -87,6 +90,28 @@ class AppUpdateService {
     );
   }
 
+  static int? _compareSemver(String a, String b) {
+    List<int>? parse(String s) {
+      final parts = s.trim().split('.');
+      if (parts.length != 3) return null;
+      final out = <int>[];
+      for (final p in parts) {
+        final v = int.tryParse(p);
+        if (v == null || v < 0) return null;
+        out.add(v);
+      }
+      return out;
+    }
+
+    final pa = parse(a);
+    final pb = parse(b);
+    if (pa == null || pb == null) return null;
+    for (var i = 0; i < 3; i++) {
+      if (pa[i] != pb[i]) return pa[i].compareTo(pb[i]);
+    }
+    return 0;
+  }
+
   Future<Map<String, dynamic>> _readManifest(http.Client client) async {
     var uri = _httpsUri(manifestUrl);
     for (var redirects = 0; redirects <= 5; redirects++) {
@@ -95,14 +120,15 @@ class AppUpdateService {
         ..headers['accept'] = 'application/json';
       final response = await client.send(request);
       if (response.statusCode == 200) {
-        final body = StringBuffer();
-        await for (final chunk in utf8.decoder.bind(response.stream)) {
-          body.write(chunk);
-          if (body.length > 64 * 1024) {
+        const maxBytes = 64 * 1024;
+        final rawBytes = <int>[];
+        await for (final chunk in response.stream) {
+          if (rawBytes.length + chunk.length > maxBytes) {
             throw const FormatException('Release manifest is too large');
           }
+          rawBytes.addAll(chunk);
         }
-        return _object(jsonDecode(body.toString()));
+        return _object(jsonDecode(utf8.decode(rawBytes)));
       }
       await response.stream.drain<void>();
       final location = response.headers['location'];

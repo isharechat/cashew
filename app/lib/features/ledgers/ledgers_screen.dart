@@ -52,10 +52,16 @@ class _CashewLedgersScreenState extends State<CashewLedgersScreen> {
 
   Future<void> _openHiddenLedgersSheet() async {
     final ctrl = widget.controller;
-    await showCashewBottomSheet<void>(
+    final action = await showCashewBottomSheet<({String type, String? ledgerId})>(
       context: context,
       builder: (sheetContext) => _HiddenLedgersSheet(controller: ctrl),
     );
+    if (!mounted || action == null) return;
+    if (action.type == 'join') {
+      await _openJoinSheet();
+    } else if (action.type == 'detail' && action.ledgerId != null) {
+      await _openDetail(action.ledgerId!);
+    }
   }
 
   @override
@@ -242,11 +248,37 @@ class _SquareIconButton extends StatelessWidget {
 }
 
 /// `LedgerSearchBar` (`20:4377`): `358×42, r=12`, white fill, search glyph.
-class _LedgerSearchBar extends StatelessWidget {
+class _LedgerSearchBar extends StatefulWidget {
   const _LedgerSearchBar({required this.query, required this.onChanged});
 
   final String query;
   final ValueChanged<String> onChanged;
+
+  @override
+  State<_LedgerSearchBar> createState() => _LedgerSearchBarState();
+}
+
+class _LedgerSearchBarState extends State<_LedgerSearchBar> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.query,
+  );
+
+  @override
+  void didUpdateWidget(covariant _LedgerSearchBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.query != _controller.text) {
+      _controller.value = TextEditingValue(
+        text: widget.query,
+        selection: TextSelection.collapsed(offset: widget.query.length),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -265,7 +297,8 @@ class _LedgerSearchBar extends StatelessWidget {
           Expanded(
             child: TextField(
               key: const Key('ledgers_search_field'),
-              onChanged: onChanged,
+              controller: _controller,
+              onChanged: widget.onChanged,
               style: CashewTypography.body(color: colors.ink)
                   .copyWith(fontSize: 14),
               cursorColor: colors.brandText,
@@ -279,10 +312,13 @@ class _LedgerSearchBar extends StatelessWidget {
               ),
             ),
           ),
-          if (query.isNotEmpty)
+          if (widget.query.isNotEmpty)
             InkWell(
               key: const Key('ledgers_search_clear'),
-              onTap: () => onChanged(''),
+              onTap: () {
+                _controller.clear();
+                widget.onChanged('');
+              },
               customBorder: const CircleBorder(),
               child: Padding(
                 padding: const EdgeInsets.all(6),
@@ -423,12 +459,8 @@ class _HiddenLedgersSheet extends StatelessWidget {
       onClose: () => Navigator.of(context).pop(),
       trailing: TextButton.icon(
         key: const Key('hidden_ledgers_join_button'),
-        onPressed: () async {
-          Navigator.of(context).pop();
-          await showCashewBottomSheet<void>(
-            context: context,
-            builder: (sheetContext) => _JoinLedgerSheet(controller: controller),
-          );
+        onPressed: () {
+          Navigator.of(context).pop((type: 'join', ledgerId: null));
         },
         icon: const Icon(Icons.add_rounded, size: 21),
         label: const Text('加入账本'),
@@ -476,16 +508,10 @@ class _HiddenLedgersSheet extends StatelessWidget {
                           ledgerId: ledger.id,
                           hidden: false,
                         );
-                        if (context.mounted) Navigator.of(context).pop();
                         if (context.mounted) {
-                          await Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => LedgerDetailScreen(
-                                controller: controller,
-                                ledgerId: ledger.id,
-                              ),
-                            ),
-                          );
+                          Navigator.of(
+                            context,
+                          ).pop((type: 'detail', ledgerId: ledger.id));
                         }
                       },
                     ),

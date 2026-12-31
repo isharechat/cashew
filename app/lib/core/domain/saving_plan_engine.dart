@@ -1,4 +1,5 @@
 import '../storage/cashew_database.dart';
+import 'account_balance_engine.dart';
 
 /// Pure Dart saving plan progress & per-plan capped overall progress engine (`docs/design.md` §10).
 class SavingPlanInput {
@@ -66,18 +67,19 @@ abstract final class SavingPlanEngine {
     required String todayBizDate,
   }) {
     final progressById = <String, SavingPlanProgress>{};
-    var totalSavedActive = 0;
-    var cappedSavedSum = 0;
-    var targetSumActive = 0;
+    var totalSavedActive = BigInt.zero;
+    var cappedSavedSum = BigInt.zero;
+    var targetSumActive = BigInt.zero;
 
     for (final plan in plans) {
       if (plan.deletedAt != null) continue;
-      final endCap = (plan.endDate != null && plan.endDate!.compareTo(todayBizDate) < 0)
+      final endCap =
+          (plan.endDate != null && plan.endDate!.compareTo(todayBizDate) < 0)
           ? plan.endDate!
           : todayBizDate;
 
-      var savedToday = 0;
-      var futureSaved = 0;
+      var savedToday = BigInt.zero;
+      var futureSaved = BigInt.zero;
       final linked = <LocalTransaction>[];
 
       for (final tx in allTransactions) {
@@ -93,22 +95,29 @@ abstract final class SavingPlanEngine {
 
         linked.add(tx);
         if (tx.bizDate.compareTo(endCap) <= 0) {
-          savedToday += tx.amountCent;
+          savedToday += BigInt.from(tx.amountCent);
         } else {
-          futureSaved += tx.amountCent;
+          futureSaved += BigInt.from(tx.amountCent);
         }
       }
 
-      final target = plan.targetAmountCent;
-      final ratio = target > 0 ? (savedToday / target).clamp(0.0, 1.0) : 0.0;
-      final pct = target > 0 ? ((savedToday * 100) / target).round() : 0;
-      final achieved = target > 0 && savedToday >= target;
+      final target = BigInt.from(plan.targetAmountCent);
+      final achieved = target > BigInt.zero && savedToday >= target;
+      final ratio = target > BigInt.zero
+          ? (savedToday.toDouble() / target.toDouble()).clamp(0.0, 1.0)
+          : 0.0;
+      var pct = target > BigInt.zero
+          ? ((savedToday.toDouble() * 100.0) / target.toDouble()).round()
+          : 0;
+      if (!achieved && pct >= 100) {
+        pct = 99;
+      }
 
       progressById[plan.id] = SavingPlanProgress(
         planId: plan.id,
-        savedAsOfTodayCent: savedToday,
-        futureSavedCent: futureSaved,
-        targetAmountCent: target,
+        savedAsOfTodayCent: AccountBalanceOverflow.checkedCents(savedToday),
+        futureSavedCent: AccountBalanceOverflow.checkedCents(futureSaved),
+        targetAmountCent: plan.targetAmountCent,
         barRatio: ratio,
         percentDisplay: pct,
         isAchieved: achieved,
@@ -122,12 +131,18 @@ abstract final class SavingPlanEngine {
       }
     }
 
-    final overallPct = targetSumActive > 0
-        ? ((cappedSavedSum * 100) / targetSumActive).round()
+    var overallPct = targetSumActive > BigInt.zero
+        ? ((cappedSavedSum.toDouble() * 100.0) / targetSumActive.toDouble())
+              .round()
         : 0;
+    if (cappedSavedSum < targetSumActive && overallPct >= 100) {
+      overallPct = 99;
+    }
 
     return SavingPlansOverview(
-      totalSavedActiveCent: totalSavedActive,
+      totalSavedActiveCent: AccountBalanceOverflow.checkedCents(
+        totalSavedActive,
+      ),
       overallProgressPercent: overallPct,
       progressByPlanId: progressById,
     );

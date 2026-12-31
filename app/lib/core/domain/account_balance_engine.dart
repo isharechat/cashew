@@ -395,22 +395,30 @@ abstract final class AccountBalanceEngine {
         ? _previousDayIso(startDate)
         : null;
 
-    var openingTotal = 0;
-    var closingTotal = 0;
+    var openingTotal = BigInt.zero;
+    var closingTotal = BigInt.zero;
     for (final account in activeAccounts) {
-      openingTotal += openingAsOfDate == null
-          ? account.openingBalanceCent
+      final openingBal = openingAsOfDate == null
+          ? (isDateBeforeOpeningEffectiveDate(
+                  account: account,
+                  bizDate: effectiveEndDate,
+                )
+                ? 0
+                : account.openingBalanceCent)
           : computeAccountBalanceAsOf(
               account: account,
               transactions: transactions,
               adjustments: adjustments,
               asOfDate: openingAsOfDate,
             );
-      closingTotal += computeAccountBalanceAsOf(
-        account: account,
-        transactions: transactions,
-        adjustments: adjustments,
-        asOfDate: effectiveEndDate,
+      openingTotal += BigInt.from(openingBal);
+      closingTotal += BigInt.from(
+        computeAccountBalanceAsOf(
+          account: account,
+          transactions: transactions,
+          adjustments: adjustments,
+          asOfDate: effectiveEndDate,
+        ),
       );
     }
 
@@ -451,9 +459,11 @@ abstract final class AccountBalanceEngine {
     }
 
     return PeriodBalanceSummary(
-      openingBalanceCent: openingTotal,
-      closingBalanceCent: closingTotal,
-      deltaCent: closingTotal - openingTotal,
+      openingBalanceCent: AccountBalanceOverflow.checkedCents(openingTotal),
+      closingBalanceCent: AccountBalanceOverflow.checkedCents(closingTotal),
+      deltaCent: AccountBalanceOverflow.checkedCents(
+        closingTotal - openingTotal,
+      ),
       accountCount: activeAccounts.length,
       effectiveStartDate: startDate,
       effectiveEndDate: effectiveEndDate,
@@ -490,19 +500,20 @@ abstract final class AccountBalanceEngine {
     required String yearMonth,
     required List<BalanceTransactionInput> transactions,
   }) {
-    final refundedByOrig = <String, int>{};
+    final refundedByOrig = <String, BigInt>{};
     for (final tx in transactions) {
       if (tx.deletedAt != null) continue;
       if (tx.scope != 'ledger') continue;
       if (tx.ledgerId != ledgerId) continue;
       if (tx.type == 'refund' && tx.originalTransactionId != null) {
         refundedByOrig[tx.originalTransactionId!] =
-            (refundedByOrig[tx.originalTransactionId!] ?? 0) + tx.amountCent;
+            (refundedByOrig[tx.originalTransactionId!] ?? BigInt.zero) +
+            BigInt.from(tx.amountCent);
       }
     }
 
-    var income = 0;
-    var expense = 0;
+    var income = BigInt.zero;
+    var expense = BigInt.zero;
     final prefix = '$yearMonth-';
 
     for (final tx in transactions) {
@@ -513,12 +524,14 @@ abstract final class AccountBalanceEngine {
 
       switch (tx.type) {
         case 'income':
-          income += tx.amountCent;
+          income += BigInt.from(tx.amountCent);
         case 'expense':
-          final net = tx.amountCent - (refundedByOrig[tx.id] ?? 0);
-          if (net > 0) {
+          final net =
+              BigInt.from(tx.amountCent) -
+              (refundedByOrig[tx.id] ?? BigInt.zero);
+          if (net > BigInt.zero) {
             expense += net;
-          } else if (net < 0) {
+          } else if (net < BigInt.zero) {
             income += -net;
           }
         case 'refund':
@@ -531,9 +544,9 @@ abstract final class AccountBalanceEngine {
     return LedgerMonthlySummary(
       ledgerId: ledgerId,
       yearMonth: yearMonth,
-      incomeCent: income,
-      expenseCent: expense,
-      balanceCent: income - expense,
+      incomeCent: AccountBalanceOverflow.checkedCents(income),
+      expenseCent: AccountBalanceOverflow.checkedCents(expense),
+      balanceCent: AccountBalanceOverflow.checkedCents(income - expense),
     );
   }
 
@@ -548,19 +561,20 @@ abstract final class AccountBalanceEngine {
     required String yearMonth,
     required List<BalanceTransactionInput> transactions,
   }) {
-    final refundedByOrig = <String, int>{};
+    final refundedByOrig = <String, BigInt>{};
     for (final tx in transactions) {
       if (tx.deletedAt != null) continue;
       if (tx.scope != 'ledger') continue;
       if (tx.ledgerId != ledgerId) continue;
       if (tx.type == 'refund' && tx.originalTransactionId != null) {
         refundedByOrig[tx.originalTransactionId!] =
-            (refundedByOrig[tx.originalTransactionId!] ?? 0) + tx.amountCent;
+            (refundedByOrig[tx.originalTransactionId!] ?? BigInt.zero) +
+            BigInt.from(tx.amountCent);
       }
     }
 
     final prefix = '$yearMonth-';
-    final byCategory = <String, int>{};
+    final byCategory = <String, BigInt>{};
 
     for (final tx in transactions) {
       if (tx.deletedAt != null) continue;
@@ -569,14 +583,20 @@ abstract final class AccountBalanceEngine {
       if (!tx.bizDate.startsWith(prefix)) continue;
 
       if (tx.type == 'expense' && tx.categoryId != null) {
-        final net = tx.amountCent - (refundedByOrig[tx.id] ?? 0);
-        if (net > 0) {
-          byCategory[tx.categoryId!] = (byCategory[tx.categoryId!] ?? 0) + net;
+        final net =
+            BigInt.from(tx.amountCent) -
+            (refundedByOrig[tx.id] ?? BigInt.zero);
+        if (net > BigInt.zero) {
+          byCategory[tx.categoryId!] =
+              (byCategory[tx.categoryId!] ?? BigInt.zero) + net;
         }
       }
     }
 
-    return byCategory;
+    return {
+      for (final e in byCategory.entries)
+        e.key: AccountBalanceOverflow.checkedCents(e.value),
+    };
   }
 
   /// Builds the guided before/after review when shifting `opening_effective_date` earlier
@@ -653,10 +673,14 @@ abstract final class AccountBalanceEngine {
 
     // Exact net delta between keeping the old opening balance under the new state
     // and the true current balance before the shift/edit.
-    final netImpact = balanceIfKeepOpening - balanceBeforeShift;
+    final netImpact = AccountBalanceOverflow.checkedCents(
+      BigInt.from(balanceIfKeepOpening) - BigInt.from(balanceBeforeShift),
+    );
 
     // Suggested new opening balance offsets the net delta so today's real balance stays unchanged.
-    final suggestedOpening = account.openingBalanceCent - netImpact;
+    final suggestedOpening = AccountBalanceOverflow.checkedCents(
+      BigInt.from(account.openingBalanceCent) - BigInt.from(netImpact),
+    );
     final shiftedWithSuggested = BalanceAccountInput(
       id: account.id,
       accountGroup: account.accountGroup,

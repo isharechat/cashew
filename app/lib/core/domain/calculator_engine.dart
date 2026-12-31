@@ -132,7 +132,7 @@ class CalculatorEngine {
       return;
     }
     final last = _expression[_expression.length - 1];
-    if (last == plusSymbol || last == minusSymbol) {
+    if (last == plusSymbol || last == minusSymbol || last == '-') {
       _expression = '${_expression.substring(0, _expression.length - 1)}$op';
       return;
     }

@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/contracts/contracts.dart';
+import '../../core/domain/cashew_clock.dart';
 import '../../core/network/network.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
@@ -33,6 +34,7 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
   List<LedgerMemberDto>? _members;
   String? _membersError;
   bool _togglingHidden = false;
+  bool _commandBusy = false;
 
   dynamic get _ledger {
     for (final ledger in widget.controller.ledgers) {
@@ -90,6 +92,7 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
   }
 
   Future<void> _confirmDelete() async {
+    if (_commandBusy) return;
     final ledger = _ledger;
     if (ledger == null) return;
     final confirmed = await showCashewConfirmDialog(
@@ -101,26 +104,13 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       confirmLabel: '删除',
       tone: CashewConfirmTone.destructive,
     );
-    if (!confirmed) return;
+    if (!confirmed || !mounted) return;
 
     final ctrl = widget.controller;
-    final session = ctrl.activeSession;
-    if (session == null) return;
+    if (ctrl.activeSession == null) return;
+    setState(() => _commandBusy = true);
     try {
-      final summary = await ctrl.apiClient.deleteLedger(
-        session.serverUrl,
-        session.accessToken,
-        widget.ledgerId,
-        DestructiveLedgerCommandRequest(
-          commandId: _newCommandId(),
-          syncEpoch: session.syncEpoch,
-          membershipEpoch: ledger.membershipEpoch as String,
-          expectedLedgerVersion: ledger.ledgerVersion as String,
-          contentEpoch: ledger.contentEpoch as String,
-        ),
-      );
-      // 服务端已删除账本并下发 tombstone；本地通过一次同步轮拉取权威状态。
-      await ctrl.syncNow();
+      final summary = await ctrl.deleteLedgerCommand(ledgerId: widget.ledgerId);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -132,6 +122,103 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(_deleteErrorMessage(e))));
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
+    }
+  }
+
+  Future<void> _confirmLeave() async {
+    if (_commandBusy) return;
+    final ledger = _ledger;
+    if (ledger == null) return;
+    final confirmed = await showCashewConfirmDialog(
+      context: context,
+      title: '退出账本',
+      message:
+          '确认退出「${ledger.name}」？退出后你将不再看到该账本流水，你在该账本中的个人历史记录将转为个人归档流水保留。',
+      confirmLabel: '退出账本',
+      tone: CashewConfirmTone.destructive,
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _commandBusy = true);
+    try {
+      await widget.controller.leaveLedgerCommand(ledgerId: widget.ledgerId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已退出「${ledger.name}」')));
+      Navigator.of(context).maybePop();
+    } on CashewApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
+    }
+  }
+
+  Future<void> _confirmRemoveMember(LedgerMemberDto member) async {
+    if (_commandBusy) return;
+    final confirmed = await showCashewConfirmDialog(
+      context: context,
+      title: '移除成员',
+      message: '确认将「${member.nickname}」移出该账本？其历史流水在账本内将转为只读归档记录。',
+      confirmLabel: '移除',
+      tone: CashewConfirmTone.destructive,
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _commandBusy = true);
+    try {
+      await widget.controller.removeLedgerMemberCommand(
+        ledgerId: widget.ledgerId,
+        targetUserId: member.userId,
+      );
+      if (!mounted) return;
+      await _loadMembers();
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已移除成员「${member.nickname}」')));
+    } on CashewApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
+    }
+  }
+
+  Future<void> _confirmTransferOwnership(LedgerMemberDto member) async {
+    if (_commandBusy) return;
+    final confirmed = await showCashewConfirmDialog(
+      context: context,
+      title: '移交创建者',
+      message: '确认将账本创建者权限移交给「${member.nickname}」？移交后你将变为普通成员。',
+      confirmLabel: '确认移交',
+      tone: CashewConfirmTone.warning,
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _commandBusy = true);
+    try {
+      await widget.controller.transferLedgerOwnershipCommand(
+        ledgerId: widget.ledgerId,
+        newOwnerUserId: member.userId,
+      );
+      if (!mounted) return;
+      await _loadMembers();
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已将创建者权限移交给「${member.nickname}」')));
+    } on CashewApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
     }
   }
 
@@ -147,10 +234,12 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
   }
 
   Future<void> _openInviteSheet() async {
+    if (_commandBusy) return;
     final ctrl = widget.controller;
     final session = ctrl.activeSession;
     final ledger = _ledger;
     if (session == null || ledger == null) return;
+    setState(() => _commandBusy = true);
     try {
       final response = await ctrl.apiClient.createLedgerInvite(
         session.serverUrl,
@@ -163,6 +252,7 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
           expectedLedgerVersion: ledger.ledgerVersion as String,
         ),
       );
+      await ctrl.persistLedgerVersion(widget.ledgerId, response.ledgerVersion);
       if (!mounted) return;
       await showCashewBottomSheet<void>(
         context: context,
@@ -183,10 +273,13 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
           ),
         ),
       );
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
     }
   }
 
   Future<void> _confirmMigrate() async {
+    if (_commandBusy) return;
     final ctrl = widget.controller;
     final ledger = _ledger;
     if (ledger == null) return;
@@ -269,6 +362,7 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
                     sourceLedgerId: widget.ledgerId,
                     targetLedgerId: v,
                   );
+                  if (!ctx.mounted) return;
                   setDialogState(() {
                     preview = nextPrev;
                     commandId = const Uuid().v4();
@@ -285,7 +379,8 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
         },
       ),
     );
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
+    setState(() => _commandBusy = true);
     try {
       final outcome = await ctrl.migrateLedgerTransactions(
         sourceLedgerId: widget.ledgerId,
@@ -302,10 +397,13 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(e.toString())));
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
     }
   }
 
   Future<void> _confirmClearTransactions() async {
+    if (_commandBusy) return;
     final ctrl = widget.controller;
     final ledger = _ledger;
     if (ledger == null) return;
@@ -348,7 +446,8 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       confirmLabel: isIdempotentRetry ? '幂等重试清除' : '确认清除',
       confirmEnabled: canExec,
     );
-    if (!confirmed) return;
+    if (!confirmed || !mounted) return;
+    setState(() => _commandBusy = true);
     try {
       final outcome = await ctrl.clearLedgerTransactions(
         widget.ledgerId,
@@ -364,6 +463,8 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(e.toString())));
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
     }
   }
 
@@ -483,7 +584,7 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
                     ],
                   ),
                   const SizedBox(height: 10),
-                  // Card 2 — Card_LedgerActions (owner-only).
+                  // Card 2 — Card_LedgerActions (owner actions or member leave).
                   if (_isOwner) ...[
                     _DetailCard(
                       children: [
@@ -503,6 +604,17 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
                           label: '删除账本',
                           key: const Key('ledger_detail_delete'),
                           onTap: _confirmDelete,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                  ] else ...[
+                    _DetailCard(
+                      children: [
+                        _ActionRow(
+                          label: '退出账本',
+                          key: const Key('ledger_detail_leave'),
+                          onTap: _confirmLeave,
                         ),
                       ],
                     ),
@@ -592,6 +704,37 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
                                   ? '我'
                                   : member.nickname,
                               isOwner: member.role == 'owner',
+                              trailing:
+                                  _isOwner &&
+                                      member.userId !=
+                                          ctrl.activeSession?.userId
+                                  ? PopupMenuButton<String>(
+                                      key: Key(
+                                        'ledger_member_actions_${member.userId}',
+                                      ),
+                                      icon: Icon(
+                                        Icons.more_horiz_rounded,
+                                        color: colors.ink3,
+                                      ),
+                                      onSelected: (action) {
+                                        if (action == 'transfer') {
+                                          _confirmTransferOwnership(member);
+                                        } else if (action == 'remove') {
+                                          _confirmRemoveMember(member);
+                                        }
+                                      },
+                                      itemBuilder: (_) => const [
+                                        PopupMenuItem(
+                                          value: 'transfer',
+                                          child: Text('移交创建者'),
+                                        ),
+                                        PopupMenuItem(
+                                          value: 'remove',
+                                          child: Text('移除成员'),
+                                        ),
+                                      ],
+                                    )
+                                  : null,
                             ),
                         if (_isOwner) ...[
                           _Divider(),
@@ -622,10 +765,10 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
   static String _formatTimestamp(String raw) {
     final parsed = DateTime.tryParse(raw);
     if (parsed == null) return raw;
-    final local = parsed.toLocal();
+    final sh = CashewClock.nowShanghai(parsed);
     String two(int v) => v.toString().padLeft(2, '0');
-    return '${local.year}-${two(local.month)}-${two(local.day)} '
-        '${two(local.hour)}:${two(local.minute)}';
+    return '${sh.year}-${two(sh.month)}-${two(sh.day)} '
+        '${two(sh.hour)}:${two(sh.minute)}';
   }
 }
 
@@ -780,10 +923,15 @@ class _SwitchRow extends StatelessWidget {
 
 /// Member row: gradient avatar + nickname + role badge (创建者 / 成员).
 class _MemberRow extends StatelessWidget {
-  const _MemberRow({required this.nickname, required this.isOwner});
+  const _MemberRow({
+    required this.nickname,
+    required this.isOwner,
+    this.trailing,
+  });
 
   final String nickname;
   final bool isOwner;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -839,6 +987,7 @@ class _MemberRow extends StatelessWidget {
               ],
             ),
           ),
+          ?trailing,
         ],
       ),
     );

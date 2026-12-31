@@ -466,6 +466,18 @@ class SyncConflictAndSecurityTest extends AbstractIntegrationTest {
         assertThat(ref2.statusCode()).isEqualTo(401);
         assertThat(parseJson(ref2.body()).get("error_code").asText()).isEqualTo("AUTH_REFRESH_REVOKED");
 
+        // Old access token is immediately revoked by token_version bump
+        HttpResponse<String> oldTokenMe = get("/api/v1/auth/me", actor.token());
+        assertThat(oldTokenMe.statusCode()).isEqualTo(401);
+
+        // Re-login with new password to verify sync_epoch rotation rejects push with 409 SYNC_EPOCH_MISMATCH
+        HttpResponse<String> relogin = postJson("/api/v1/auth/login", bodyMap(
+                "email", "cft_security@example.com",
+                "password", "NewStrongPass456!"
+        ), null);
+        assertThat(relogin.statusCode()).isEqualTo(200);
+        String freshToken = parseJson(relogin.body()).get("access_token").asText();
+
         // Rotate sync_epoch on server -> push with old sync_epoch returns 409 SYNC_EPOCH_MISMATCH
         jdbcClient.sql("UPDATE app_meta SET sync_epoch = sync_epoch + 1").update();
         HttpResponse<String> staleEpochPush = postJson("/api/v1/sync/push", bodyMap(
@@ -484,7 +496,7 @@ class SyncConflictAndSecurityTest extends AbstractIntegrationTest {
                                 "name", "旧代次账户"
                         )
                 ))
-        ), actor.token());
+        ), freshToken);
         assertThat(staleEpochPush.statusCode()).isEqualTo(409);
         assertThat(parseJson(staleEpochPush.body()).get("error_code").asText()).isEqualTo("SYNC_EPOCH_MISMATCH");
     }

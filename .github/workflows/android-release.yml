@@ -80,8 +80,27 @@ jobs:
           keystore="$RUNNER_TEMP/cashew-release.p12"
           trap 'rm -f android/key.properties "$keystore"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=cashew\nkeyPassword=%s\n' \
-            "$keystore" "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > android/key.properties
+          KEYSTORE_PATH="$keystore" python3 - <<'PY'
+import os
+from pathlib import Path
+
+def escape_prop(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("=", "\\=")
+        .replace(":", "\\:")
+    )
+
+ks = escape_prop(os.environ["KEYSTORE_PATH"])
+pw = escape_prop(os.environ["KEYSTORE_PASSWORD"])
+Path("android/key.properties").write_text(
+    f"storeFile={ks}\nstorePassword={pw}\nkeyAlias=cashew\nkeyPassword={pw}\n",
+    encoding="utf-8",
+)
+PY
           unset KEYSTORE_BASE64 KEYSTORE_PASSWORD
           flutter build apk --release \
             --dart-define="CASHEW_UPDATE_CHANNEL=$CHANNEL" \

@@ -1,5 +1,6 @@
 import 'package:cashew_app/core/network/cashew_api_client.dart';
 import 'package:cashew_app/core/storage/cashew_database.dart';
+import 'package:cashew_app/core/storage/local_preferences_repository.dart';
 import 'package:cashew_app/core/theme/theme.dart';
 import 'package:cashew_app/features/auth/cashew_app_controller.dart';
 import 'package:cashew_app/features/stats/statistics_screen.dart';
@@ -421,6 +422,11 @@ void main() {
       expect(find.text('+¥125.00'), findsNothing);
 
       // 3. Stats income tab displays refundIncome row without negative categories.
+      await ctrl.setBillViewPeriod(
+        mode: BillViewMode.month,
+        year: 2026,
+        month: 12,
+      );
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);

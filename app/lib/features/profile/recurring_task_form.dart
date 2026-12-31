@@ -61,6 +61,25 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
     };
   }
 
+  Set<String> _selectableIds({required bool to}) {
+    final sel = _selectableAccounts(to: to);
+    return {
+      for (final a in sel.ownAccounts) a.id,
+      for (final b in sel.memberAccounts) b.accountId,
+    };
+  }
+
+  String? _firstSelectableId({required bool to, String? excludeId}) {
+    final sel = _selectableAccounts(to: to);
+    for (final a in sel.ownAccounts) {
+      if (a.id != excludeId) return a.id;
+    }
+    for (final b in sel.memberAccounts) {
+      if (b.accountId != excludeId) return b.accountId;
+    }
+    return null;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -71,9 +90,12 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
       text: tpl == null ? '' : CashewMoneyFormat.formatCents(tpl.amountCent),
     );
     _type = tpl?.type ?? 'expense';
-    _accountId = task == null ? _accounts.firstOrNull?.id : tpl?.accountId;
-    _toId = tpl?.toAccountId;
+    // Initialize _ledgerId BEFORE selecting default accounts & categories!
     _ledgerId = task == null ? _ctrl.selectedLedger?.id : task.ledgerId;
+    _accountId = task == null
+        ? _firstSelectableId(to: false)
+        : tpl?.accountId;
+    _toId = tpl?.toAccountId;
     _categoryId = task == null ? _categories.keys.firstOrNull : tpl?.categoryId;
     _frequency = task?.rule.frequency ?? 'monthly';
     _month = task?.rule.monthOfYear ?? 1;
@@ -98,14 +120,18 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
     setState(() {
       _type = type;
       _error = null;
+      _ledgerId ??= _ctrl.selectedLedger?.id;
+      final srcIds = _selectableIds(to: false);
+      if (_accountId == null || !srcIds.contains(_accountId)) {
+        _accountId = _firstSelectableId(to: false);
+      }
       if (_transfer) {
         _categoryId = null;
-        _ledgerId ??= _ctrl.selectedLedger?.id;
-        if (_toId == null || _toId == _accountId) {
-          _toId = _accounts.where((a) => a.id != _accountId).firstOrNull?.id;
+        final dstIds = _selectableIds(to: true);
+        if (_toId == null || _toId == _accountId || !dstIds.contains(_toId)) {
+          _toId = _firstSelectableId(to: true, excludeId: _accountId);
         }
       } else {
-        _ledgerId ??= _ctrl.selectedLedger?.id;
         _categoryId = _categories.keys.firstOrNull;
       }
     });
@@ -165,7 +191,17 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
     if (!mounted || picked == null || picked.ledgerId == _ledgerId) return;
     setState(() {
       _ledgerId = picked.ledgerId;
-      _categoryId = null;
+      final srcIds = _selectableIds(to: false);
+      if (_accountId == null || !srcIds.contains(_accountId)) {
+        _accountId = _firstSelectableId(to: false);
+      }
+      if (_transfer) {
+        final dstIds = _selectableIds(to: true);
+        if (_toId == null || _toId == _accountId || !dstIds.contains(_toId)) {
+          _toId = _firstSelectableId(to: true, excludeId: _accountId);
+        }
+      }
+      _categoryId = _transfer ? null : _categories.keys.firstOrNull;
       _error = null;
     });
   }
@@ -216,15 +252,16 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
   Future<void> _save() async {
     FocusScope.of(context).unfocus();
     final cents = CashewMoneyFormat.parseInputCents(_amount.text);
-    final ids = _accounts.map((a) => a.id).toSet();
+    final srcIds = _selectableIds(to: false);
+    final dstIds = _selectableIds(to: true);
     if (cents == null ||
         cents <= 0 ||
         cents > CashewMoneyFormat.maxSingleAmountCent ||
-        !ids.contains(_accountId)) {
+        !srcIds.contains(_accountId)) {
       setState(() => _error = '请填写有效金额并选择账户');
       return;
     }
-    if (_transfer && (!ids.contains(_toId) || _toId == _accountId)) {
+    if (_transfer && (!dstIds.contains(_toId) || _toId == _accountId)) {
       setState(() => _error = '转账任务需选择两个不同的账户');
       return;
     }
@@ -282,10 +319,15 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
       if (mounted) Navigator.pop(context);
     } on AccountStorageException catch (e) {
       if (mounted) {
-        setState(() {
-          _error = e.message;
-          _busy = false;
-        });
+        setState(() => _error = e.message);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = '保存失败：$e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
       }
     }
   }
@@ -306,7 +348,6 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
   @override
   Widget build(BuildContext context) {
     final colors = context.cashewColors;
-    final accounts = {for (final a in _accounts) a.id: a.name};
     final ledger = _ctrl.ledgers
         .where((l) => l.id == _ledgerId && l.deletedAt == null)
         .firstOrNull;
@@ -371,14 +412,16 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
                   row(
                     'account',
                     _transfer ? '转出账户' : '账户',
-                    accounts[_accountId] ?? '请选择账户',
+                    _ctrl.displayAccountName(_accountId, ledgerId: _ledgerId) ??
+                        '请选择账户',
                     () => _account(false),
                   ),
                   if (_transfer)
                     row(
                       'to_account',
                       '转入账户',
-                      accounts[_toId] ?? '请选择账户',
+                      _ctrl.displayAccountName(_toId, ledgerId: _ledgerId) ??
+                          '请选择账户',
                       () => _account(true),
                     ),
                   row(

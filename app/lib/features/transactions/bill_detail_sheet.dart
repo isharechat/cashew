@@ -71,26 +71,9 @@ class BillDetailSheet extends StatefulWidget {
         !isFrozen &&
         !tx.accountMasked &&
         !isPersonalArchive;
-    final activeRefunds =
-        ctrl.allTransactions
-            .where(
-              (t) =>
-                  t.deletedAt == null &&
-                  t.type == 'refund' &&
-                  t.originalTransactionId == tx.id,
-            )
-            .toList(growable: false)
-          ..sort((a, b) {
-            final d = b.bizDate.compareTo(a.bizDate);
-            if (d != 0) return d;
-            final t = (b.bizTime ?? '').compareTo(a.bizTime ?? '');
-            if (t != 0) return t;
-            return b.createdAt.compareTo(a.createdAt);
-          });
-    final alreadyRefundedCent = activeRefunds.fold<int>(
-      0,
-      (sum, t) => sum + t.amountCent,
-    );
+    final refundStats = ctrl.refundStatsByOriginalId[tx.id];
+    final alreadyRefundedCent = refundStats?.refundedCent ?? 0;
+    final activeRefundCount = refundStats?.count ?? 0;
     final remainingRefundableCent = (tx.amountCent - alreadyRefundedCent).clamp(
       0,
       tx.amountCent,
@@ -99,7 +82,7 @@ class BillDetailSheet extends StatefulWidget {
         tx.scope == 'ledger' &&
         tx.type == 'expense' &&
         !isFrozen &&
-        activeRefunds.length < TransactionRepository.maxRefundsPerOriginal;
+        activeRefundCount < TransactionRepository.maxRefundsPerOriginal;
     return (
       canRefund: canRefund,
       canCopy: canCopy,
@@ -168,35 +151,13 @@ class BillDetailSheet extends StatefulWidget {
         transaction.scope == 'user' && transaction.originTransactionId != null;
     if (isPersonalArchive) {
       // §5.4 Form 4: frozen amount/date/account/plan — dedicated note-only edit
-      final noteCtrl = TextEditingController(text: transaction.note ?? '');
-      final confirmed = await showDialog<bool>(
+      final editedNote = await showDialog<String>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: ctx.cashewColors.surfaceCard,
-          title: const Text('编辑归档流水备注'),
-          content: TextField(
-            key: const Key('archive_note_only_input'),
-            controller: noteCtrl,
-            decoration: const InputDecoration(
-              labelText: '备注（金额/日期/账户已冻结不可修改）',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const Key('archive_note_only_save_btn'),
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('保存备注'),
-            ),
-          ],
-        ),
+        builder: (_) =>
+            _ArchiveNoteEditDialog(initialNote: transaction.note ?? ''),
       );
       var saved = false;
-      if (confirmed == true && context.mounted) {
+      if (editedNote != null && context.mounted) {
         try {
           await controller.updateTransactionOffline(
             transactionId: transaction.id,
@@ -204,7 +165,7 @@ class BillDetailSheet extends StatefulWidget {
             accountId: transaction.accountId!,
             bizDate: transaction.bizDate,
             bizTime: transaction.bizTime,
-            note: noteCtrl.text,
+            note: editedNote,
           );
           saved = true;
         } on TransactionStorageException catch (e) {
@@ -214,7 +175,6 @@ class BillDetailSheet extends StatefulWidget {
           }
         }
       }
-      noteCtrl.dispose();
       return saved;
     }
 
@@ -1554,6 +1514,11 @@ class _RefundEntrySheetState extends State<_RefundEntrySheet> {
                       hasPendingExpression: _engine.hasPendingExpression,
                       saveLabel: _saving ? '保存中' : '保存',
                       saveKey: const Key('refund_submit_btn'),
+                      secondaryLabel: '清零',
+                      onSecondaryTap: () => setState(() {
+                        _engine.clear();
+                        _error = null;
+                      }),
                       onKeyTap: _onKeypadTap,
                       onSave: _submit,
                       onSaveAndContinue: null,
@@ -1564,6 +1529,54 @@ class _RefundEntrySheetState extends State<_RefundEntrySheet> {
           ),
         );
       },
+    );
+  }
+}
+
+class _ArchiveNoteEditDialog extends StatefulWidget {
+  const _ArchiveNoteEditDialog({required this.initialNote});
+
+  final String initialNote;
+
+  @override
+  State<_ArchiveNoteEditDialog> createState() => _ArchiveNoteEditDialogState();
+}
+
+class _ArchiveNoteEditDialogState extends State<_ArchiveNoteEditDialog> {
+  late final TextEditingController _noteCtrl = TextEditingController(
+    text: widget.initialNote,
+  );
+
+  @override
+  void dispose() {
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: context.cashewColors.surfaceCard,
+      title: const Text('编辑归档流水备注'),
+      content: TextField(
+        key: const Key('archive_note_only_input'),
+        controller: _noteCtrl,
+        decoration: const InputDecoration(
+          labelText: '备注（金额/日期/账户已冻结不可修改）',
+          border: OutlineInputBorder(),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('archive_note_only_save_btn'),
+          onPressed: () => Navigator.of(context).pop(_noteCtrl.text),
+          child: const Text('保存备注'),
+        ),
+      ],
     );
   }
 }

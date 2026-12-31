@@ -103,6 +103,9 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
   String? _selectedLedgerId;
   bool _personalTransfersOnly = false;
   String? _exportedCsv;
+  int _exportedRowCount = 0;
+  int _exportedByteLength = 0;
+  String _exportedPreviewText = '';
 
   /// Whether the exported CSV came from the server's authoritative endpoint.
   bool _exportIsAuthoritative = false;
@@ -110,6 +113,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
   /// §5.3: whether the opening-date shift also adjusts the opening balance.
   CsvOpeningShiftMode _openingShiftMode = CsvOpeningShiftMode.adjustOpening;
   String _importCsv = '';
+  int _importRowCount = 0;
   CsvServerPrecheckResult? _serverPrecheck;
   (String csv, bool personalOnly, String? ledgerId)? _boundPrecheckTuple;
   bool _confirmUnkeyed = false;
@@ -164,10 +168,28 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
     return !_busy;
   }
 
+  void _setExportedCsv(String? csv) {
+    _exportedCsv = csv;
+    if (csv == null) {
+      _exportedRowCount = 0;
+      _exportedByteLength = 0;
+      _exportedPreviewText = '';
+    } else {
+      _exportedRowCount = _dataRowCount(csv);
+      _exportedByteLength = utf8.encode(csv).length;
+      _exportedPreviewText = _buildTruncatedPreview(csv);
+    }
+  }
+
+  void _setImportCsv(String csv, {int? precomputedRowCount}) {
+    _importCsv = csv;
+    _importRowCount = precomputedRowCount ?? (csv.isEmpty ? 0 : _dataRowCount(csv));
+  }
+
   Future<void> _runExport() async {
     final scope = (_personalTransfersOnly, _selectedLedgerId);
     setState(() {
-      _exportedCsv = null;
+      _setExportedCsv(null);
       _busy = true;
       _statusMessage = '正在联网导出服务端权威 CSV...';
     });
@@ -180,7 +202,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
         return;
       }
       setState(() {
-        _exportedCsv = result.csv;
+        _setExportedCsv(result.csv);
         _exportIsAuthoritative = result.isServerAuthoritative;
         _statusMessage = result.isServerAuthoritative
             ? '已导出服务器上的最新记录，本机未同步的修改不在文件中'
@@ -204,9 +226,10 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
         type: FileType.custom,
         allowedExtensions: const ['csv'],
       );
-      if (picked == null) return;
+      if (!mounted || picked == null) return;
 
       final bytes = await picked.readAsBytes();
+      if (!mounted) return;
       final csv = utf8
           .decode(bytes, allowMalformed: false)
           .replaceFirst('\uFEFF', '');
@@ -223,7 +246,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
       }
 
       setState(() {
-        _importCsv = csv;
+        _setImportCsv(csv, precomputedRowCount: dataRows);
         _selectedFileName = picked.name;
         _selectedFileBytes = bytes.length;
         _importStage = _CsvImportStage.picker;
@@ -231,6 +254,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
         _statusMessage = null;
       });
     } on FormatException {
+      if (!mounted) return;
       setState(() => _statusMessage = '文件不是有效的 UTF-8 CSV，请另存为 UTF-8 后重试');
     } catch (e) {
       if (!mounted) return;
@@ -341,7 +365,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
       if (!mounted) return;
       setState(() {
         _invalidatePrecheck();
-        _importCsv = '';
+        _setImportCsv('');
         _selectedFileName = null;
         _selectedFileBytes = null;
         _importStage = _CsvImportStage.picker;
@@ -362,7 +386,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
       _importStage = _CsvImportStage.picker;
       _selectedFileName = null;
       _selectedFileBytes = null;
-      _importCsv = '';
+      _setImportCsv('');
       _invalidatePrecheck();
       _statusMessage = null;
     });
@@ -380,7 +404,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
     if (_personalTransfersOnly == personalTransfersOnly) return;
     setState(() {
       _personalTransfersOnly = personalTransfersOnly;
-      _exportedCsv = null;
+      _setExportedCsv(null);
       _statusMessage = null;
       _importStage = _CsvImportStage.picker;
       _invalidatePrecheck();
@@ -421,7 +445,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
     if (!mounted || selected == null || selected == _selectedLedgerId) return;
     setState(() {
       _selectedLedgerId = selected;
-      _exportedCsv = null;
+      _setExportedCsv(null);
       _statusMessage = null;
       _invalidatePrecheck();
       _importStage = _CsvImportStage.picker;
@@ -483,7 +507,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
       builder: (_) => _CsvPasteSheet(_importCsv, _targetLabel),
     );
     if (!mounted || csv == null) return;
-    _importCsv = csv;
+    _setImportCsv(csv);
     _selectedFileName = null;
     _selectedFileBytes = null;
     await _runPreflight();
@@ -796,7 +820,6 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
 
   Widget _buildExportResult(CashewColors colors) {
     final csv = _exportedCsv!;
-    final rows = _dataRowCount(csv);
     return CashewGlassCard(
       padding: const EdgeInsets.all(16),
       borderRadius: 18,
@@ -820,7 +843,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
             style: CashewTypography.body(color: colors.ink),
           ),
           Text(
-            '$rows 笔流水 · ${_fileSizeLabel(utf8.encode(csv).length)} · 刚刚生成',
+            '$_exportedRowCount 笔流水 · ${_fileSizeLabel(_exportedByteLength)} · 刚刚生成',
             style: CashewTypography.meta(color: colors.ink3),
           ),
           const SizedBox(height: 10),
@@ -833,7 +856,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
             ),
             child: SingleChildScrollView(
               child: SelectableText(
-                csv,
+                _exportedPreviewText,
                 key: const Key('csv_export_preview'),
                 style: CashewTypography.numeric(
                   fontSize: 11,
@@ -984,7 +1007,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
                               Text(
                                 _selectedFileName == null
                                     ? '支持 UTF-8 / BOM 与标准 14 列表头'
-                                    : '${_dataRowCount(_importCsv)} 行数据 · ${_fileSizeLabel(_selectedFileBytes)}',
+                                    : '$_importRowCount 行数据 · ${_fileSizeLabel(_selectedFileBytes)}',
                                 style: CashewTypography.meta(
                                   color: colors.ink3,
                                 ),
@@ -1678,6 +1701,15 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
 }
 
 const _maxCsvRows = 5000;
+const _maxPreviewLines = 50;
+
+String _buildTruncatedPreview(String csv) {
+  final lines = const LineSplitter().convert(csv);
+  if (lines.length <= _maxPreviewLines) return csv;
+  final remaining = lines.length - _maxPreviewLines;
+  return '${lines.take(_maxPreviewLines).join('\n')}\n… 其余 $remaining 行已省略（复制文本或保存文件包含完整内容）';
+}
+
 // Count logical records, including quoted multiline notes. A doubled quote
 // toggles twice, so it leaves the field state unchanged (RFC 4180).
 int _dataRowCount(String csv) {
@@ -1709,6 +1741,7 @@ class _CsvPasteSheet extends StatefulWidget {
 
 class _CsvPasteSheetState extends State<_CsvPasteSheet> {
   late final _draft = TextEditingController(text: widget.initialText);
+  late int _rowCount = _dataRowCount(widget.initialText);
 
   @override
   void dispose() {
@@ -1719,13 +1752,16 @@ class _CsvPasteSheetState extends State<_CsvPasteSheet> {
   Future<void> _paste() async {
     final data = await Clipboard.getData('text/plain');
     if (!mounted || data?.text == null) return;
-    setState(() => _draft.text = data!.text!);
+    setState(() {
+      _draft.text = data!.text!;
+      _rowCount = _dataRowCount(_draft.text);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.cashewColors;
-    final rows = _dataRowCount(_draft.text);
+    final rows = _rowCount;
     final submit = rows > _maxCsvRows || _draft.text.trim().isEmpty
         ? null
         : () => Navigator.of(context).pop(_draft.text);
@@ -1742,7 +1778,10 @@ class _CsvPasteSheetState extends State<_CsvPasteSheet> {
               children: [
                 TextButton(onPressed: _paste, child: const Text('从剪贴板粘贴')),
                 TextButton(
-                  onPressed: () => setState(_draft.clear),
+                  onPressed: () => setState(() {
+                    _draft.clear();
+                    _rowCount = 0;
+                  }),
                   child: const Text('清空'),
                 ),
                 Text(
@@ -1756,7 +1795,7 @@ class _CsvPasteSheetState extends State<_CsvPasteSheet> {
             TextField(
               key: const Key('csv_paste_input'),
               controller: _draft,
-              onChanged: (_) => setState(() {}),
+              onChanged: (v) => setState(() => _rowCount = _dataRowCount(v)),
               minLines: 8,
               maxLines: 12,
               style: CashewTypography.numeric(
