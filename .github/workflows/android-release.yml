@@ -1,0 +1,137 @@
+name: Android Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example, v1.0.0-beta.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      channel: ${{ steps.release.outputs.channel }}
+    steps:
+      - name: Validate release tag
+        id: release
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-beta\.[0-9]+)?$ ]]; then
+            echo 'Expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.N.' >&2
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          channel=stable
+          if [[ -n ${BASH_REMATCH[2]} ]]; then channel=beta; fi
+          printf 'tag=%s\nversion=%s\nchannel=%s\n' "$TAG" "$version" "$channel" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install build tools
+        run: |
+          git clone --depth 1 --branch 3.50.3 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+
+      - name: Build and verify signed APK
+        working-directory: app
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          MANIFEST_URL: ${{ steps.release.outputs.channel == 'beta' && vars.CASHEW_BETA_MANIFEST_URL || steps.release.outputs.channel == 'stable' && vars.CASHEW_STABLE_MANIFEST_URL || '' }}
+          TAG: ${{ steps.release.outputs.tag }}
+          EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+          CHANNEL: ${{ steps.release.outputs.channel }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?Configure the Android release keystore secret.}"
+          : "${KEYSTORE_PASSWORD:?Configure the Android release keystore password secret.}"
+          if [[ -n "$MANIFEST_URL" && "$MANIFEST_URL" != https://* ]]; then
+            echo 'The update manifest URL must use HTTPS.' >&2
+            exit 1
+          fi
+          umask 077
+          keystore="$RUNNER_TEMP/cashew-release.p12"
+          trap 'rm -f android/key.properties "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=cashew\nkeyPassword=%s\n' \
+            "$keystore" "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > android/key.properties
+          unset KEYSTORE_BASE64 KEYSTORE_PASSWORD
+          flutter build apk --release \
+            --dart-define="CASHEW_UPDATE_CHANNEL=$CHANNEL" \
+            --dart-define="CASHEW_UPDATE_MANIFEST_URL=$MANIFEST_URL"
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          tools="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          "$tools/apksigner" verify "$apk"
+          package=$("$tools/aapt" dump badging "$apk" | sed -n '1p')
+          if [[ ! "$package" =~ versionCode=\'([0-9]+)\'\ versionName=\'([^\']+)\' ]]; then
+            echo 'Could not read APK version.' >&2
+            exit 1
+          fi
+          build=${BASH_REMATCH[1]}
+          version=${BASH_REMATCH[2]}
+          if [[ "$version" != "$EXPECTED_VERSION" || "$build" -lt 1 ]]; then
+            echo "APK version $version+$build does not match tag $TAG." >&2
+            exit 1
+          fi
+          mkdir -p release
+          cp "$apk" release/cashew-android.apk
+          jq -n --arg channel "$CHANNEL" --arg version "$version" --argjson build "$build" \
+            --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG" \
+            '{channels:{($channel):{android:{version:$version,build_number:$build,release_url:$url}}}}' \
+            > release/updates.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: app/release/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: release
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Published assets are left intact."
+            exit 1
+          fi
+          flags=()
+          if [[ "$CHANNEL" == beta ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" release/cashew-android.apk release/updates.json \
+            --verify-tag --title "金小满 $TAG" --generate-notes "${flags[@]}"

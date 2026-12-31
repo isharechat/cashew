@@ -108,6 +108,12 @@ flutter run
 
 ### 3. 发布 Android 更新
 
+推送 `v1.0.1` 或 `v1.0.1-beta.1` 格式的标签会触发 [Android Release](.github/workflows/android-release.yml)，使用同一把发布密钥构建并校验 APK，将 `cashew-android.apk` 和 `updates.json` 上传到 GitHub Release。`-beta.N` 标签发布为预发布。已推送但尚未发布的标签可在 Actions 页面手动运行该工作流。
+
+自动发布需要仓库 Secrets `ANDROID_RELEASE_KEYSTORE_BASE64` 和 `ANDROID_RELEASE_KEYSTORE_PASSWORD`。密钥库使用 PKCS12 格式，别名为 `cashew`，密钥使用相同密码。每次发布前在 `app/pubspec.yaml` 更新版本和构建号，显示版本须与标签一致，同渠道构建号递增。可通过仓库 Variables `CASHEW_BETA_MANIFEST_URL` 和 `CASHEW_STABLE_MANIFEST_URL` 设置应用内检查更新使用的 HTTPS 地址。私有 GitHub Release 需要登录下载，App 的更新清单地址应可直接访问。
+
+#### 手动构建与验收
+
 首次预发布使用 Git 标签 `v1.0.0-beta.1`、发行渠道 `beta`，安装包版本为 `1.0.0+2`。为 Beta 包设置 `CASHEW_UPDATE_CHANNEL=beta`，并把更新清单放在随 Beta 发布持续更新的 HTTPS 地址。GitHub 的 `releases/latest` 不包含预发布版本。
 
 1. 在 `app/pubspec.yaml` 更新版本和构建号。同一平台、同一渠道的构建号必须递增。
