@@ -356,6 +356,65 @@ public class AccountService {
     }
 
     @Transactional
+    public AccountDtos.AccountDto unarchiveAccount(
+            AuthenticatedUser actor,
+            UUID accountId,
+            AccountDtos.ArchiveEntityRequest req
+    ) {
+        validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+        long expectedBaseSeq = parseUint64(req.baseSeq(), "base_seq");
+
+        // Unified lock order (§6.1): ① accounts row -> ② user_seq_counter
+        accountRepository.applyLockTimeout();
+        AccountRecord existing = accountRepository.findByIdForUpdate(accountId)
+                .filter(a -> a.userId().equals(actor.user().id()))
+                .orElseThrow(() -> new ApiException(
+                        HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found"));
+
+        if (existing.deletedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
+                    "Account has already been soft-deleted");
+        }
+        if (existing.lastSeq() != expectedBaseSeq) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                    "Account was modified concurrently (base_seq mismatch)");
+        }
+
+        Instant now = clock.instant();
+        long newSeq = accountRepository.lockAndIncrementUserSeq(actor.user().id(), now);
+
+        AccountRecord restored = new AccountRecord(
+                existing.id(),
+                existing.userId(),
+                existing.accountGroup(),
+                existing.subType(),
+                existing.iconKey(),
+                existing.name(),
+                existing.note(),
+                existing.includeInNetWorth(),
+                existing.openingBalanceCent(),
+                existing.openingEffectiveDate(),
+                existing.accountBalanceVersion(),
+                existing.sort(),
+                existing.creditLimitCent(),
+                existing.statementDay(),
+                existing.dueDayRuleType(),
+                existing.dueDayRuleValue(),
+                existing.statementDayInclusion(),
+                existing.debtBaselineState(),
+                existing.baselineStatementDate(),
+                existing.openingBilledDebtCent(),
+                null,
+                existing.createdAt(),
+                now,
+                null,
+                newSeq
+        );
+        accountRepository.update(restored);
+        return toDto(restored);
+    }
+
+    @Transactional
     public AccountDtos.AccountDto deleteAccount(
             AuthenticatedUser actor,
             UUID accountId,

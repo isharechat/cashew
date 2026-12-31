@@ -7,6 +7,7 @@ import '../../core/storage/storage.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import '../transactions/record_picker_sheets.dart';
 import '../transactions/record_transaction_screen.dart';
 
@@ -75,125 +76,129 @@ class _SavingPlansScreenState extends State<SavingPlansScreen> {
               .where((p) => p.status == 'archived')
               .toList();
           final accounts = {for (final a in ctrl.accounts) a.id: a.name};
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            children: [
-              _PlanSummary(overview: overview),
-              if (active.isEmpty) ...[
-                const SizedBox(height: 10),
-                CashewGlassCard(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 28,
-                    horizontal: 18,
-                  ),
-                  child: Column(
-                    children: [
-                      Icon(
-                        Icons.savings_outlined,
-                        size: 38,
-                        color: colors.ink3,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '还没有进行中的存钱计划',
-                        style: CashewTypography.billTitle(color: colors.ink),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '点击右上角「+ 新建」，设定你的第一个储蓄目标',
-                        textAlign: TextAlign.center,
-                        style: CashewTypography.caption(color: colors.ink3),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              for (final plan in active) ...[
-                const SizedBox(height: 10),
-                _SavingPlanCard(
-                  plan: plan,
-                  progress: overview.progressByPlanId[plan.id]!,
-                  accountName: accounts[plan.accountId],
-                  onTapCard: () => _openPlanForm(plan),
-                  onDeposit: () => _depositToPlan(plan),
-                ),
-              ],
-              const SizedBox(height: 10),
-              CashewGlassCard(
-                borderRadius: 14,
-                padding: EdgeInsets.zero,
-                child: InkWell(
-                  key: const Key('saving_plans_archived_toggle'),
-                  onTap: () =>
-                      setState(() => _archivedExpanded = !_archivedExpanded),
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 44),
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
-                    child: Row(
+          return CashewPullToRefresh(
+            controller: ctrl,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              children: [
+                _PlanSummary(overview: overview),
+                if (active.isEmpty) ...[
+                  const SizedBox(height: 10),
+                  CashewGlassCard(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 28,
+                      horizontal: 18,
+                    ),
+                    child: Column(
                       children: [
-                        Expanded(
-                          child: Text(
-                            '已归档计划 (${archived.length})',
-                            style: CashewTypography.labelMedium(
-                              color: colors.ink2,
-                            ),
-                          ),
-                        ),
                         Icon(
-                          _archivedExpanded
-                              ? Icons.arrow_drop_up_rounded
-                              : Icons.arrow_drop_down_rounded,
-                          size: 16,
-                          color: colors.ink2,
+                          Icons.savings_outlined,
+                          size: 38,
+                          color: colors.ink3,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '还没有进行中的存钱计划',
+                          style: CashewTypography.billTitle(color: colors.ink),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '点击右上角「+ 新建」，设定你的第一个储蓄目标',
+                          textAlign: TextAlign.center,
+                          style: CashewTypography.caption(color: colors.ink3),
                         ),
                       ],
                     ),
                   ),
-                ),
-              ),
-              if (_archivedExpanded && archived.isNotEmpty) ...[
+                ],
+                for (final plan in active) ...[
+                  const SizedBox(height: 10),
+                  _SavingPlanCard(
+                    plan: plan,
+                    progress: overview.progressByPlanId[plan.id]!,
+                    accountName: accounts[plan.accountId],
+                    onTapCard: () => _openPlanForm(plan),
+                    onDeposit: () => _depositToPlan(plan),
+                  ),
+                ],
                 const SizedBox(height: 10),
-                CashewFormCard(
-                  children: [
-                    for (final plan in archived)
-                      InkWell(
-                        onTap: () => _openPlanForm(plan),
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 56),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  plan.name,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: CashewTypography.billTitle(
-                                    color: colors.ink,
-                                  ),
-                                ),
+                CashewGlassCard(
+                  borderRadius: 14,
+                  padding: EdgeInsets.zero,
+                  child: InkWell(
+                    key: const Key('saving_plans_archived_toggle'),
+                    onTap: () =>
+                        setState(() => _archivedExpanded = !_archivedExpanded),
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '已归档计划 (${archived.length})',
+                              style: CashewTypography.labelMedium(
+                                color: colors.ink2,
                               ),
-                              const SizedBox(width: 12),
-                              Flexible(
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
+                            ),
+                          ),
+                          Icon(
+                            _archivedExpanded
+                                ? Icons.arrow_drop_up_rounded
+                                : Icons.arrow_drop_down_rounded,
+                            size: 16,
+                            color: colors.ink2,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (_archivedExpanded && archived.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  CashewFormCard(
+                    children: [
+                      for (final plan in archived)
+                        InkWell(
+                          onTap: () => _openPlanForm(plan),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 56),
+                            child: Row(
+                              children: [
+                                Expanded(
                                   child: Text(
-                                    CashewMoneyFormat.formatCents(
-                                      plan.targetAmountCent,
-                                    ),
-                                    style: CashewTypography.billAmount(
-                                      color: colors.ink2,
+                                    plan.name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: CashewTypography.billTitle(
+                                      color: colors.ink,
                                     ),
                                   ),
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 12),
+                                Flexible(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text(
+                                      CashewMoneyFormat.formatCents(
+                                        plan.targetAmountCent,
+                                      ),
+                                      style: CashewTypography.billAmount(
+                                        color: colors.ink2,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                  ],
-                ),
+                    ],
+                  ),
+                ],
               ],
-            ],
+            ),
           );
         },
       ),

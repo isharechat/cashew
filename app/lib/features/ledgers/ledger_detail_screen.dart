@@ -7,6 +7,7 @@ import '../../core/network/network.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import 'category_manage_screen.dart';
 import 'ledger_bound_accounts_screen.dart';
 import 'ledger_edit_screen.dart';
@@ -403,205 +404,228 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
               if (ledger == null) {
                 return const Center(child: Text('账本不存在'));
               }
-              return ListView(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  CashewBackTitleRow(
-                    backKey: const Key('ledger_detail_back_button'),
-                    title: '账本详情',
-                    onBack: () => Navigator.of(context).maybePop(),
-                  ),
-                  const SizedBox(height: 18),
-                  // Card 1 — Card_LedgerInfo.
-                  _DetailCard(
-                    children: [
-                      if (_isOwner) ...[
-                        _ActionRow(
-                          label: '修改',
-                          key: const Key('ledger_detail_edit'),
-                          onTap: () async {
-                            await Navigator.of(context).push(
-                              MaterialPageRoute<void>(
-                                builder: (_) => LedgerFormScreen(
-                                  controller: ctrl,
-                                  ledgerId: widget.ledgerId,
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                        _Divider(),
-                        _ActionRow(
-                          label: '分类管理',
-                          key: const Key('ledger_detail_categories'),
-                          onTap: () async {
-                            await Navigator.of(context).push(
-                              MaterialPageRoute<void>(
-                                builder: (_) => CashewCategoryManageScreen(
-                                  controller: ctrl,
-                                  ledgerId: widget.ledgerId,
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                        _Divider(),
-                      ],
-                      _ActionRow(
-                        label:
-                            '绑定账户（${ctrl.boundAccountsForLedger(widget.ledgerId).length}）',
-                        key: const Key('ledger_detail_bound_accounts'),
-                        onTap: () async {
-                          await Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => LedgerBoundAccountsScreen(
-                                controller: ctrl,
-                                ledgerId: widget.ledgerId,
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                      _Divider(),
-                      _SwitchRow(
-                        label: '隐藏账本',
-                        hint: '可在 "已隐藏账本" 页面恢复',
-                        value: ledger.hiddenAt != null,
-                        busy: _togglingHidden,
-                        onChanged: _toggleHidden,
-                      ),
-                      _Divider(),
-                      _InfoRow(
-                        label: '账本类型',
-                        value: _typeLabel(ledger.ledgerType as String),
-                      ),
-                      _Divider(),
-                      _InfoRow(
-                        label: '创建时间',
-                        value: _formatTimestamp(ledger.createdAt as String),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  // Card 2 — Card_LedgerActions (owner-only).
-                  if (_isOwner) ...[
-                    _DetailCard(
-                      children: [
-                        _ActionRow(
-                          label: '迁移账本',
-                          key: const Key('ledger_detail_migrate'),
-                          onTap: _confirmMigrate,
-                        ),
-                        _Divider(),
-                        _ActionRow(
-                          label: '清除账单',
-                          key: const Key('ledger_detail_clear'),
-                          onTap: _confirmClearTransactions,
-                        ),
-                        _Divider(),
-                        _ActionRow(
-                          label: '删除账本',
-                          key: const Key('ledger_detail_delete'),
-                          onTap: _confirmDelete,
-                        ),
-                      ],
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                    child: CashewBackTitleRow(
+                      backKey: const Key('ledger_detail_back_button'),
+                      title: '账本详情',
+                      onBack: () => Navigator.of(context).maybePop(),
                     ),
-                    const SizedBox(height: 10),
-                  ],
-                  // Card 3 — Card_Members.
-                  _DetailCard(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 4,
-                    ),
-                    children: [
-                      SizedBox(
-                        height: 46,
-                        child: Row(
-                          children: [
-                            Text(
-                              '账本成员',
-                              style: CashewTypography.detailRow(
-                                color: colors.ink,
-                              ),
-                            ),
-                            const Spacer(),
-                            InkWell(
-                              key: const Key('ledger_detail_permissions_help'),
-                              onTap: _showPermissionsDialog,
-                              borderRadius: BorderRadius.circular(8),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    '账本权限',
-                                    style: CashewTypography.caption(
-                                      color: colors.ink3,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Icon(
-                                    Icons.help_outline_rounded,
-                                    size: 20,
-                                    color: colors.ink3,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      _Divider(),
-                      if (_membersError != null)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          child: Row(
+                  ),
+                  Expanded(
+                    child: CashewPullToRefresh(
+                      controller: ctrl,
+                      child: ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
+                        children: [
+                          // Card 1 — Card_LedgerInfo.
+                          _DetailCard(
                             children: [
-                              Expanded(
-                                child: Text(
-                                  _membersError!,
-                                  style: CashewTypography.caption(
-                                    color: colors.ink3,
-                                  ),
+                              if (_isOwner) ...[
+                                _ActionRow(
+                                  label: '修改',
+                                  key: const Key('ledger_detail_edit'),
+                                  onTap: () async {
+                                    await Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => LedgerFormScreen(
+                                          controller: ctrl,
+                                          ledgerId: widget.ledgerId,
+                                        ),
+                                      ),
+                                    );
+                                  },
                                 ),
+                                _Divider(),
+                                _ActionRow(
+                                  label: '分类管理',
+                                  key: const Key('ledger_detail_categories'),
+                                  onTap: () async {
+                                    await Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) =>
+                                            CashewCategoryManageScreen(
+                                              controller: ctrl,
+                                              ledgerId: widget.ledgerId,
+                                            ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                                _Divider(),
+                              ],
+                              _ActionRow(
+                                label:
+                                    '绑定账户（${ctrl.boundAccountsForLedger(widget.ledgerId).length}）',
+                                key: const Key('ledger_detail_bound_accounts'),
+                                onTap: () async {
+                                  await Navigator.of(context).push(
+                                    MaterialPageRoute<void>(
+                                      builder: (_) => LedgerBoundAccountsScreen(
+                                        controller: ctrl,
+                                        ledgerId: widget.ledgerId,
+                                      ),
+                                    ),
+                                  );
+                                },
                               ),
-                              TextButton(
-                                onPressed: _loadMembers,
-                                child: const Text('重试'),
+                              _Divider(),
+                              _SwitchRow(
+                                label: '隐藏账本',
+                                hint: '可在 "已隐藏账本" 页面恢复',
+                                value: ledger.hiddenAt != null,
+                                busy: _togglingHidden,
+                                onChanged: _toggleHidden,
+                              ),
+                              _Divider(),
+                              _InfoRow(
+                                label: '账本类型',
+                                value: _typeLabel(ledger.ledgerType as String),
+                              ),
+                              _Divider(),
+                              _InfoRow(
+                                label: '创建时间',
+                                value: _formatTimestamp(
+                                  ledger.createdAt as String,
+                                ),
                               ),
                             ],
                           ),
-                        )
-                      else if (_members == null)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 18),
-                          child: Center(
-                            child: SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
+                          const SizedBox(height: 10),
+                          // Card 2 — Card_LedgerActions (owner-only).
+                          if (_isOwner) ...[
+                            _DetailCard(
+                              children: [
+                                _ActionRow(
+                                  label: '迁移账本',
+                                  key: const Key('ledger_detail_migrate'),
+                                  onTap: _confirmMigrate,
+                                ),
+                                _Divider(),
+                                _ActionRow(
+                                  label: '清除账单',
+                                  key: const Key('ledger_detail_clear'),
+                                  onTap: _confirmClearTransactions,
+                                ),
+                                _Divider(),
+                                _ActionRow(
+                                  label: '删除账本',
+                                  key: const Key('ledger_detail_delete'),
+                                  onTap: _confirmDelete,
+                                ),
+                              ],
                             ),
-                          ),
-                        )
-                      else ...[
-                        for (final member in _members!)
-                          if (member.status == 'active')
-                            _MemberRow(
-                              nickname:
-                                  member.userId == ctrl.activeSession?.userId
-                                  ? '我'
-                                  : member.nickname,
-                              isOwner: member.role == 'owner',
+                            const SizedBox(height: 10),
+                          ],
+                          // Card 3 — Card_Members.
+                          _DetailCard(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 4,
                             ),
-                        if (_isOwner) ...[
-                          _Divider(),
-                          _InviteRow(
-                            key: const Key('ledger_detail_invite'),
-                            onTap: _openInviteSheet,
+                            children: [
+                              SizedBox(
+                                height: 46,
+                                child: Row(
+                                  children: [
+                                    Text(
+                                      '账本成员',
+                                      style: CashewTypography.detailRow(
+                                        color: colors.ink,
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    InkWell(
+                                      key: const Key(
+                                        'ledger_detail_permissions_help',
+                                      ),
+                                      onTap: _showPermissionsDialog,
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            '账本权限',
+                                            style: CashewTypography.caption(
+                                              color: colors.ink3,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Icon(
+                                            Icons.help_outline_rounded,
+                                            size: 20,
+                                            color: colors.ink3,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              _Divider(),
+                              if (_membersError != null)
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          _membersError!,
+                                          style: CashewTypography.caption(
+                                            color: colors.ink3,
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton(
+                                        onPressed: _loadMembers,
+                                        child: const Text('重试'),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else if (_members == null)
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(vertical: 18),
+                                  child: Center(
+                                    child: SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              else ...[
+                                for (final member in _members!)
+                                  if (member.status == 'active')
+                                    _MemberRow(
+                                      nickname:
+                                          member.userId ==
+                                              ctrl.activeSession?.userId
+                                          ? '我'
+                                          : member.nickname,
+                                      isOwner: member.role == 'owner',
+                                    ),
+                                if (_isOwner) ...[
+                                  _Divider(),
+                                  _InviteRow(
+                                    key: const Key('ledger_detail_invite'),
+                                    onTap: _openInviteSheet,
+                                  ),
+                                ],
+                              ],
+                            ],
                           ),
                         ],
-                      ],
-                    ],
+                      ),
+                    ),
                   ),
                 ],
               );

@@ -486,6 +486,69 @@ class AccountRepository {
     });
   }
 
+  /// Restores an archived account locally and atomically enqueues a personal-domain Outbox mutation.
+  Future<LocalAccount> restoreAccountOffline({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required String mutationId,
+    String? nowIso,
+  }) async {
+    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    return _db.transaction(() async {
+      final existing = await findAccount(instanceId, userId, accountId);
+      if (existing == null) {
+        throw const AccountStorageException(
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: '账户不存在',
+        );
+      }
+      if (existing.deletedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'TOMBSTONE_CONFLICT',
+          message: '账户已删除',
+        );
+      }
+      if (existing.archivedAt == null) return existing;
+
+      final dependsOn = await _latestPendingMutationIdsForEntity(
+        instanceId,
+        userId,
+        accountId,
+      );
+
+      await (_db.update(_db.localAccounts)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(accountId),
+          ))
+          .write(
+            LocalAccountsCompanion(
+              archivedAt: const Value(null),
+              updatedAt: Value(timestamp),
+            ),
+          );
+
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account',
+        operation: 'unarchive',
+        entityId: accountId,
+        baseSeq: existing.lastSeq,
+        dependsOn: dependsOn,
+        payload: {'base_seq': existing.lastSeq},
+        timestamp: timestamp,
+        allowCoalesce: false,
+      );
+
+      return (await findAccount(instanceId, userId, accountId))!;
+    });
+  }
+
   /// Soft-deletes an unreferenced account locally and atomically enqueues an Outbox mutation.
   /// Rejects with `ENTITY_REFERENCED_ARCHIVE_ONLY` when [hasReferences] is true.
   Future<LocalAccount> deleteAccountOffline({

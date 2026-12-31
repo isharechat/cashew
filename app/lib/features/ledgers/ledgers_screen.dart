@@ -5,6 +5,7 @@ import '../../core/network/network.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import 'ledger_detail_screen.dart';
 import 'ledger_edit_screen.dart';
 import 'ledger_cover_art.dart';
@@ -118,29 +119,33 @@ class _CashewLedgersScreenState extends State<CashewLedgersScreen> {
                   ),
                   const SizedBox(height: 12),
                   Expanded(
-                    child: filtered.isEmpty
-                        ? _buildEmptyState(ctrl, hasQuery: query.isNotEmpty)
-                        : ListView.separated(
-                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                            itemCount: filtered.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 10),
-                            itemBuilder: (context, index) {
-                              final ledger = filtered[index];
-                              return _LedgerCoverCard(
-                                ledgerName: ledger.name,
-                                coverKey: ledger.coverKey,
-                                isActive: ledger.id == ctrl.selectedLedgerId,
-                                onTap: () async {
-                                  await ctrl.selectLedger(ledger.id);
-                                  if (context.mounted) {
-                                    Navigator.of(context).maybePop();
-                                  }
-                                },
-                                onOpenDetail: () => _openDetail(ledger.id),
-                              );
-                            },
-                          ),
+                    child: CashewPullToRefresh(
+                      controller: ctrl,
+                      child: filtered.isEmpty
+                          ? _buildEmptyState(ctrl, hasQuery: query.isNotEmpty)
+                          : ListView.separated(
+                              physics: const AlwaysScrollableScrollPhysics(),
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                              itemCount: filtered.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 10),
+                              itemBuilder: (context, index) {
+                                final ledger = filtered[index];
+                                return _LedgerCoverCard(
+                                  ledgerName: ledger.name,
+                                  coverKey: ledger.coverKey,
+                                  isActive: ledger.id == ctrl.selectedLedgerId,
+                                  onTap: () async {
+                                    await ctrl.selectLedger(ledger.id);
+                                    if (context.mounted) {
+                                      Navigator.of(context).maybePop();
+                                    }
+                                  },
+                                  onOpenDetail: () => _openDetail(ledger.id),
+                                );
+                              },
+                            ),
+                    ),
                   ),
                 ],
               );
@@ -154,15 +159,22 @@ class _CashewLedgersScreenState extends State<CashewLedgersScreen> {
   Widget _buildEmptyState(CashewAppController ctrl, {required bool hasQuery}) {
     final colors = context.cashewColors;
     if (hasQuery) {
-      return Center(
-        child: Text(
-          '未找到匹配的账本',
-          style: CashewTypography.body(color: colors.ink3),
+      return SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 120),
+          child: Center(
+            child: Text(
+              '未找到匹配的账本',
+              style: CashewTypography.body(color: colors.ink3),
+            ),
+          ),
         ),
       );
     }
     final zeroLedger = ctrl.ledgers.isEmpty;
     return SingleChildScrollView(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(24, 32, 24, 24),
       child: Column(
         children: [

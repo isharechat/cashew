@@ -8,6 +8,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
 import '../ledgers/ledger_bound_accounts_screen.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import '../transactions/bill_detail_sheet.dart';
 import '../transactions/bill_home_tab.dart';
 
@@ -426,54 +427,81 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
 
                             // Results List grouped by YYYY/MM
                             Expanded(
-                              child: groups.isEmpty
-                                  ? Center(
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.search_off_rounded,
-                                            size: 42,
-                                            color: colors.ink3,
-                                          ),
-                                          const SizedBox(height: 10),
-                                          Text(
-                                            '没有符合条件的账单',
-                                            key: const Key('search_empty_text'),
-                                            style: CashewTypography.body(
-                                              color: colors.ink3,
+                              child: CashewPullToRefresh(
+                                controller: ctrl,
+                                child: groups.isEmpty
+                                    ? LayoutBuilder(
+                                        builder: (context, constraints) =>
+                                            SingleChildScrollView(
+                                              physics:
+                                                  const AlwaysScrollableScrollPhysics(),
+                                              child: ConstrainedBox(
+                                                constraints: BoxConstraints(
+                                                  minHeight:
+                                                      constraints.maxHeight,
+                                                ),
+                                                child: Center(
+                                                  child: Column(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: [
+                                                      Icon(
+                                                        Icons
+                                                            .search_off_rounded,
+                                                        size: 42,
+                                                        color: colors.ink3,
+                                                      ),
+                                                      const SizedBox(
+                                                        height: 10,
+                                                      ),
+                                                      Text(
+                                                        '没有符合条件的账单',
+                                                        key: const Key(
+                                                          'search_empty_text',
+                                                        ),
+                                                        style:
+                                                            CashewTypography.body(
+                                                              color:
+                                                                  colors.ink3,
+                                                            ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
                                             ),
-                                          ),
-                                        ],
+                                      )
+                                    : ListView.separated(
+                                        physics:
+                                            const AlwaysScrollableScrollPhysics(),
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          2,
+                                          16,
+                                          28,
+                                        ),
+                                        itemCount: groups.length,
+                                        separatorBuilder: (_, _) =>
+                                            const SizedBox(height: 12),
+                                        itemBuilder: (context, index) {
+                                          final g = groups[index];
+                                          return _SearchMonthCard(
+                                            group: g,
+                                            catById: catById,
+                                            accById: accById,
+                                            txById: txById,
+                                            refundedByOriginalId:
+                                                refundedByOriginalId,
+                                            onTapTx: (tx) =>
+                                                BillDetailSheet.show(
+                                                  context,
+                                                  controller: ctrl,
+                                                  transaction: tx,
+                                                ),
+                                          );
+                                        },
                                       ),
-                                    )
-                                  : ListView.separated(
-                                      padding: const EdgeInsets.fromLTRB(
-                                        16,
-                                        2,
-                                        16,
-                                        28,
-                                      ),
-                                      itemCount: groups.length,
-                                      separatorBuilder: (_, _) =>
-                                          const SizedBox(height: 12),
-                                      itemBuilder: (context, index) {
-                                        final g = groups[index];
-                                        return _SearchMonthCard(
-                                          group: g,
-                                          catById: catById,
-                                          accById: accById,
-                                          txById: txById,
-                                          refundedByOriginalId:
-                                              refundedByOriginalId,
-                                          onTapTx: (tx) => BillDetailSheet.show(
-                                            context,
-                                            controller: ctrl,
-                                            transaction: tx,
-                                          ),
-                                        );
-                                      },
-                                    ),
+                              ),
                             ),
                           ],
                         ),

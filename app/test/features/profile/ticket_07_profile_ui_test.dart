@@ -177,8 +177,11 @@ void main() {
             theme: CashewTheme.light(),
             sheet: ServerSettingsSheet(
               serverUrl: serverUrl,
-              syncStatusLabel: '已同步',
-              syncStatusTone: ServerSyncStatusTone.synced,
+              initialConnectionResult: (
+                ok: true,
+                message: '连接正常（协议 v1 · ok）',
+                issue: null,
+              ),
               onTestConnection: () async =>
                   (ok: true, message: '连接正常（协议 v1 · ok）', issue: null),
             ),
@@ -190,7 +193,7 @@ void main() {
         expect(find.byType(TextField), findsNothing);
         expect(find.text('保存'), findsNothing);
         expect(find.text(serverUrl), findsOneWidget);
-        expect(find.text('已同步'), findsOneWidget);
+        expect(find.text('连接正常'), findsWidgets);
         expect(
           find.byKey(const Key('server_settings_switch_hint')),
           findsOneWidget,
@@ -217,8 +220,11 @@ void main() {
           theme: CashewTheme.dark(),
           sheet: ServerSettingsSheet(
             serverUrl: serverUrl,
-            syncStatusLabel: '已同步',
-            syncStatusTone: ServerSyncStatusTone.synced,
+            initialConnectionResult: (
+              ok: true,
+              message: '连接正常（协议 v1 · ok）',
+              issue: null,
+            ),
             onTestConnection: () async =>
                 (ok: true, message: '连接正常（协议 v1 · ok）', issue: null),
           ),
@@ -251,8 +257,6 @@ void main() {
               textScale: scale,
               sheet: ServerSettingsSheet(
                 serverUrl: 'https://cashew-self-hosted-long-domain.example.com:8443/api',
-                syncStatusLabel: '待处理 2',
-                syncStatusTone: ServerSyncStatusTone.pending,
                 onTestConnection: () async {
                   tested = true;
                   return (ok: true, message: '连接正常（协议 v1 · ok）', issue: null);
@@ -562,7 +566,8 @@ void main() {
           200,
           scrollable: find.byType(Scrollable).first,
         );
-        expect(find.text('未发草稿 1'), findsOneWidget);
+        expect(find.byKey(const Key('profile_unsent_badge')), findsNothing);
+        expect(find.textContaining('未发草稿'), findsNothing);
         await tester.tap(find.byKey(const Key('profile_logout_btn')));
         await tester.pumpAndSettle();
         expect(find.text('存在未同步草稿，确认退出？'), findsOneWidget);

@@ -455,6 +455,27 @@ void main() {
         isNotNull,
       );
 
+      // Archived account swipe reveals 恢复 and restores it to the active list
+      await tester.drag(
+        find.byKey(const Key('asset_row_$boundFundAccId')),
+        const Offset(-240, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('asset_swipe_restore_$boundFundAccId')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const Key('asset_swipe_restore_$boundFundAccId')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        ctrl.accounts
+            .firstWhere((a) => a.id == boundFundAccId)
+            .archivedAt,
+        isNull,
+      );
+
       // Swipe unreferenced credit card -> closes when free cash row swiped
       await tester.drag(
         find.byKey(const Key('asset_row_$creditAccId')),

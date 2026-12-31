@@ -8,6 +8,7 @@ import '../../core/storage/storage.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 
 /// Injectable image-picking hook for custom category icons (defaults to native
 /// `image_picker` gallery/camera; injectable in widget tests).
@@ -327,78 +328,98 @@ class _CashewCategoryManageScreenState
                       ),
                     ),
                   Expanded(
-                    child: roots.isEmpty
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.category_outlined,
-                                  size: 40,
-                                  color: colors.ink3,
-                                ),
-                                const SizedBox(height: 10),
-                                Text(
-                                  _kind == 'expense' ? '暂无支出分类' : '暂无收入分类',
-                                  style: CashewTypography.body(
-                                    color: colors.ink2,
-                                  ),
-                                ),
-                                if (_isOwner) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '点击下方「+ 添加分类」开始创建',
-                                    style: CashewTypography.caption(
-                                      color: colors.ink3,
+                    child: CashewPullToRefresh(
+                      controller: widget.controller,
+                      child: roots.isEmpty
+                          ? LayoutBuilder(
+                              builder: (context, constraints) =>
+                                  SingleChildScrollView(
+                                    physics:
+                                        const AlwaysScrollableScrollPhysics(),
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        minHeight: constraints.maxHeight,
+                                      ),
+                                      child: Center(
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.category_outlined,
+                                              size: 40,
+                                              color: colors.ink3,
+                                            ),
+                                            const SizedBox(height: 10),
+                                            Text(
+                                              _kind == 'expense'
+                                                  ? '暂无支出分类'
+                                                  : '暂无收入分类',
+                                              style: CashewTypography.body(
+                                                color: colors.ink2,
+                                              ),
+                                            ),
+                                            if (_isOwner) ...[
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                '点击下方「+ 添加分类」开始创建',
+                                                style: CashewTypography.caption(
+                                                  color: colors.ink3,
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
                                     ),
                                   ),
-                                ],
-                              ],
+                            )
+                          : ListView.separated(
+                              physics: const AlwaysScrollableScrollPhysics(),
+                              padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                              itemCount: roots.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 10),
+                              itemBuilder: (context, index) {
+                                final root = roots[index];
+                                final children = _children(root.id);
+                                final canExpand =
+                                    _isOwner || children.isNotEmpty;
+                                final expanded =
+                                    canExpand &&
+                                    _expandedRoots.contains(root.id);
+                                return _PrimaryCategoryCard(
+                                  key: Key('category_row_${root.id}'),
+                                  root: root,
+                                  children: children,
+                                  isDark: isDark,
+                                  isOwner: _isOwner,
+                                  canExpand: canExpand,
+                                  expanded: expanded,
+                                  onToggleExpand: !canExpand
+                                      ? null
+                                      : () => setState(() {
+                                          if (!_expandedRoots.remove(root.id)) {
+                                            _expandedRoots.add(root.id);
+                                          }
+                                        }),
+                                  onRootMenu: _isOwner
+                                      ? () => _openActionSheet(root)
+                                      : null,
+                                  onChildTap: (child) {
+                                    if (_isOwner) {
+                                      _openActionSheet(child);
+                                    }
+                                  },
+                                  onAddChild: _isOwner
+                                      ? () => _openEditor(
+                                          categoryId: null,
+                                          parentId: root.id,
+                                        )
+                                      : null,
+                                );
+                              },
                             ),
-                          )
-                        : ListView.separated(
-                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
-                            itemCount: roots.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 10),
-                            itemBuilder: (context, index) {
-                              final root = roots[index];
-                              final children = _children(root.id);
-                              final canExpand = _isOwner || children.isNotEmpty;
-                              final expanded =
-                                  canExpand && _expandedRoots.contains(root.id);
-                              return _PrimaryCategoryCard(
-                                key: Key('category_row_${root.id}'),
-                                root: root,
-                                children: children,
-                                isDark: isDark,
-                                isOwner: _isOwner,
-                                canExpand: canExpand,
-                                expanded: expanded,
-                                onToggleExpand: !canExpand
-                                    ? null
-                                    : () => setState(() {
-                                        if (!_expandedRoots.remove(root.id)) {
-                                          _expandedRoots.add(root.id);
-                                        }
-                                      }),
-                                onRootMenu: _isOwner
-                                    ? () => _openActionSheet(root)
-                                    : null,
-                                onChildTap: (child) {
-                                  if (_isOwner) {
-                                    _openActionSheet(child);
-                                  }
-                                },
-                                onAddChild: _isOwner
-                                    ? () => _openEditor(
-                                        categoryId: null,
-                                        parentId: root.id,
-                                      )
-                                    : null,
-                              );
-                            },
-                          ),
+                    ),
                   ),
                   if (_isOwner)
                     Container(

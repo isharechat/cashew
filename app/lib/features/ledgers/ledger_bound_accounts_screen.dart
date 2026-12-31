@@ -4,9 +4,11 @@ import '../../core/domain/account_catalog.dart';
 import '../../core/domain/money_format.dart';
 import '../../core/network/cashew_api_client.dart';
 import '../../core/storage/cashew_database.dart';
+import '../../core/sync/sync.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import '../transactions/record_transaction_screen.dart';
 
 /// Screen `24A 账本详情 · 绑定账户管理` (`42:12803`).
@@ -39,19 +41,36 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
   @override
   void initState() {
     super.initState();
-    _refresh();
+    _prefetchBoundAccounts();
   }
 
-  Future<void> _refresh() async {
-    if (_loading) return;
-    setState(() => _loading = true);
+  Future<void> _prefetchBoundAccounts() async {
     try {
       await widget.controller.refreshLedgerBoundAccounts(widget.ledgerId);
+    } catch (_) {
+      // Offline fallback: display cached local_ledger_bound_accounts rows.
+    }
+  }
+
+  Future<SyncResult?> _refresh() async {
+    if (_loading) return null;
+    setState(() => _loading = true);
+    SyncResult? result;
+    try {
+      result = await widget.controller.syncNow();
+      if (!result.succeeded) {
+        try {
+          await widget.controller.refreshLedgerBoundAccounts(widget.ledgerId);
+        } catch (_) {
+          // Offline fallback: keep cached local_ledger_bound_accounts rows.
+        }
+      }
     } catch (_) {
       // Offline fallback: display cached local_ledger_bound_accounts rows.
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+    return result;
   }
 
   LocalLedger? get _ledger {
@@ -279,7 +298,8 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
                   ),
                 ),
                 Expanded(
-                  child: RefreshIndicator(
+                  child: CashewPullToRefresh(
+                    controller: widget.controller,
                     onRefresh: _refresh,
                     child: NotificationListener<ScrollStartNotification>(
                       onNotification: (_) {
@@ -289,6 +309,7 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
                         return false;
                       },
                       child: ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                         children: [
                           CashewGlassCard(
