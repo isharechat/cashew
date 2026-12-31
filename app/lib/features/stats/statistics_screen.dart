@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/domain/account_balance_engine.dart';
-import '../../core/domain/cashew_clock.dart';
 import '../../core/domain/category_icon_catalog.dart';
 import '../../core/domain/money_format.dart';
 import '../../core/domain/statistics_engine.dart';
@@ -52,15 +51,6 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
     if (values.isEmpty) return '';
     final list = values.toList()..sort();
     return list.join(',');
-  }
-
-  static String? _formatSyncTimestamp(String? raw) {
-    if (raw == null || raw.isEmpty) return null;
-    final parsed = DateTime.tryParse(raw);
-    if (parsed == null) return raw;
-    final sh = CashewClock.nowShanghai(parsed);
-    String two(int v) => v.toString().padLeft(2, '0');
-    return '${two(sh.month)}-${two(sh.day)} ${two(sh.hour)}:${two(sh.minute)}';
   }
 
   @override
@@ -489,10 +479,6 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                 _cachedBalanceKey = balanceKey;
                 _cachedPeriodBalance = periodBalance;
               }
-              final syncedAtLabel = _formatSyncTimestamp(
-                freshness.oldestSyncedAt,
-              );
-
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -728,15 +714,6 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                               style: CashewTypography.meta(
                                 color: colors.pending,
                               ),
-                            ),
-                          ],
-                          if (syncedAtLabel != null) ...[
-                            const SizedBox(height: 4),
-                            Text(
-                              '数据同步于 $syncedAtLabel',
-                              key: const Key('stats_sync_timestamp'),
-                              textAlign: TextAlign.center,
-                              style: CashewTypography.meta(color: colors.ink3),
                             ),
                           ],
                           const SizedBox(height: 12),

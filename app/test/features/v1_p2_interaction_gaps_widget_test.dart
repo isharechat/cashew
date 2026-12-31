@@ -504,6 +504,8 @@ void main() {
       await _pump(tester, StatisticsScreen(controller: ctrl));
       expect(find.textContaining('最早同步时间'), findsNothing);
       expect(find.textContaining('2026-01-01 11:00'), findsNothing);
+      expect(find.textContaining('数据同步于'), findsNothing);
+      expect(find.byKey(const Key('stats_sync_timestamp')), findsNothing);
       expect(find.byKey(const Key('stats_sync_freshness')), findsNothing);
     });
 
