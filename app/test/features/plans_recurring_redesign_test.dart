@@ -430,14 +430,25 @@ void main() {
         await capture(tester, key, 'execution-$mode');
         await press('execution_confirm');
         expect(find.text('2月28日'), findsOneWidget);
+        await press('recurring_execution_time');
+        final timeWheels = find.byType(ListWheelScrollView);
+        expect(timeWheels, findsNWidgets(2));
+        final hourWheel =
+            tester.widget<ListWheelScrollView>(timeWheels.first).controller!
+                as FixedExtentScrollController;
+        final minuteWheel =
+            tester.widget<ListWheelScrollView>(timeWheels.last).controller!
+                as FixedExtentScrollController;
+        hourWheel.jumpToItem(9);
+        await tester.pumpAndSettle();
+        minuteWheel.jumpToItem(30);
+        await tester.pumpAndSettle();
+        await press('execution_time_confirm');
+        expect(find.text('09:30'), findsOneWidget);
         await press('recurring_save_btn');
-        expect(
-          ctrl.recurringTasks
-              .firstWhere((t) => t.name == '每月房租')
-              .rule
-              .dayOfYearMonth,
-          28,
-        );
+        final monthly = ctrl.recurringTasks.firstWhere((t) => t.name == '每月房租');
+        expect(monthly.rule.dayOfYearMonth, 28);
+        expect(monthly.rule.executionTime, '09:30');
         await tap(tester, find.text('每周储蓄'));
         await press('recurring_account');
         await press('pick_account_acc_b');
@@ -486,15 +497,22 @@ void main() {
       await tester.pumpAndSettle();
       Future<void> press(String id) => tap(tester, find.byKey(Key(id)));
       await press('saving_plans_create_btn');
-      expect(find.byType(TextField), findsNWidgets(2));
+      expect(find.byType(TextField), findsOneWidget);
       await tester.enterText(
         find.byKey(const Key('plan_form_name_input')),
         '旅行基金',
       );
-      await tester.enterText(
-        find.byKey(const Key('plan_form_target_input')),
-        '10000.01',
+      await press('plan_form_target_input');
+      expect(
+        find.byKey(const Key('plan_amount_keypad_sheet')),
+        findsOneWidget,
       );
+      for (final key in ['1', '0', '0', '0', '0', '.', '0', '1']) {
+        await tester.tap(find.byKey(Key('keypad_key_$key')));
+        await tester.pump();
+      }
+      await press('plan_amount_keypad_confirm_btn');
+      expect(find.text('¥10,000.01'), findsOneWidget);
       if (Platform.environment['CASHEW_CAPTURE_SCREENSHOTS'] == '1') {
         final context = tester.element(
           find.byKey(const Key('plan_form_account')),
@@ -619,7 +637,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(find.text('数码基金'), findsOneWidget);
         } else {
-          expect(find.text('转账 · 每周五'), findsOneWidget);
+          expect(find.text('转账 · 每周五 00:00'), findsOneWidget);
           await tester.tap(
             find.byWidgetPredicate(
               (widget) => widget is Switch && widget.value,

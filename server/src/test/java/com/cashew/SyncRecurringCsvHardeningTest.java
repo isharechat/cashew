@@ -15,6 +15,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -917,6 +918,70 @@ class SyncRecurringCsvHardeningTest extends AbstractIntegrationTest {
         }
         assertThat(jdbcClient.sql("SELECT COUNT(*) FROM transactions WHERE recurring_task_id IN (:ids)")
                 .param("ids", List.of(decimalTaskId, longNoteTaskId)).query(Integer.class).single()).isZero();
+    }
+
+    @Test
+    void recurringExecutionTimeIsValidatedAndDrivesDueCutoffAndBizTime() throws Exception {
+        // 2026-04-10T04:00:00Z == 2026-04-10 12:00 Asia/Shanghai
+        mutableClock.freezeAt(Instant.parse("2026-04-10T04:00:00Z"));
+        Actor alice = register("rec-time-alice@example.com", "Alice");
+        UUID acc = UUID.fromString(createAccount(alice, "定时任务卡", null, 50000L).get("id").stringValue());
+        UUID expCat = firstCategory(alice.ledgerId(), "expense");
+
+        // 1. Invalid execution_time (24:00) must be rejected with 400
+        HttpResponse<String> invalidRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", UUID.randomUUID(),
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "非法执行时间",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 1000L,
+                        "account_id", acc,
+                        "category_id", expCat
+                ),
+                "rule", bodyMap("frequency", "daily", "execution_time", "24:00"),
+                "start_date", "2026-04-10"
+        ), alice.token());
+        assertThat(invalidRes.statusCode()).as(invalidRes.body()).isEqualTo(400);
+
+        // 2. Valid 09:30 task: not due before 09:30, generated exactly at 09:30 with biz_time = 09:30
+        UUID taskId = UUID.randomUUID();
+        HttpResponse<String> createRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", taskId,
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "上午定时",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 2500L,
+                        "account_id", acc,
+                        "category_id", expCat
+                ),
+                "rule", bodyMap("frequency", "daily", "execution_time", "09:30"),
+                "start_date", "2026-04-10"
+        ), alice.token());
+        assertThat(createRes.statusCode()).as(createRes.body()).isEqualTo(201);
+        assertThat(parseJson(createRes.body()).at("/rule/execution_time").stringValue()).isEqualTo("09:30");
+
+        int beforeCutoff = recurringTaskScheduler.runDueTasks(LocalDate.of(2026, 4, 10), LocalTime.of(9, 29));
+        assertThat(beforeCutoff).isZero();
+
+        int atCutoff = recurringTaskScheduler.runDueTasks(LocalDate.of(2026, 4, 10), LocalTime.of(9, 30));
+        assertThat(atCutoff).isEqualTo(1);
+        Map<String, Object> tx = jdbcClient.sql(
+                        "SELECT biz_date::text AS biz_date, biz_time FROM transactions WHERE recurring_task_id = :id")
+                .param("id", taskId).query().singleRow();
+        assertThat(tx.get("biz_date")).isEqualTo("2026-04-10");
+        assertThat(tx.get("biz_time")).isEqualTo("09:30");
     }
 
 }

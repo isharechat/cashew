@@ -586,25 +586,6 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
     });
   }
 
-  static String _fmtCents(int cents) {
-    final neg = cents < 0;
-    final abs = cents.abs();
-    return '${neg ? '-' : ''}${abs ~/ 100}.${(abs % 100).toString().padLeft(2, '0')}';
-  }
-
-  static int? _parseYuanToCents(String raw) {
-    final trimmed = raw.trim().replaceAll(',', '');
-    if (trimmed.isEmpty) return 0;
-    final m = RegExp(r'^(-?)(\d+)(?:\.(\d{1,2}))?$').firstMatch(trimmed);
-    if (m == null) return null;
-    final neg = m.group(1) == '-';
-    final y = int.tryParse(m.group(2)!);
-    if (y == null) return null;
-    final f = int.parse((m.group(3) ?? '').padRight(2, '0'));
-    final total = y * 100 + f;
-    return neg ? -total : total;
-  }
-
   Future<void> _pickBank() async {
     final sub = AccountCatalog.findSubType(widget.subType);
     if (sub?.requiresBankPicker != true) return;
@@ -1905,35 +1886,34 @@ class _CreditLimitSheet extends StatefulWidget {
 }
 
 class _CreditLimitSheetState extends State<_CreditLimitSheet> {
-  late final TextEditingController _ctrl;
+  late int? _creditLimitCent = widget.initialCent;
   String? _error;
 
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = TextEditingController(
-      text: widget.initialCent != null
-          ? _AddEditAccountScreenState._fmtCents(widget.initialCent!)
-          : '',
+  Future<void> _pickAmount() async {
+    final picked = await CashewAmountKeypadSheet.show(
+      context,
+      title: '输入授信额度',
+      initialCent: _creditLimitCent,
+      allowZero: true,
+      allowClear: true,
+      clearLabel: '清除',
+      sheetKey: const Key('credit_limit_keypad_sheet'),
+      confirmKey: const Key('credit_limit_keypad_confirm_btn'),
     );
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
+    if (!mounted || picked == null) return;
+    setState(() {
+      _creditLimitCent = picked.cents;
+      _error = null;
+    });
   }
 
   void _confirm() {
-    final trimmed = _ctrl.text.trim();
-    if (trimmed.isEmpty) {
+    final cents = _creditLimitCent;
+    if (cents == null) {
       Navigator.of(context).pop(const CreditPickerChoice<int>(null));
       return;
     }
-    final cents = _AddEditAccountScreenState._parseYuanToCents(trimmed);
-    if (cents == null ||
-        cents < 0 ||
-        cents > CashewMoneyFormat.maxSingleAmountCent) {
+    if (cents < 0 || cents > CashewMoneyFormat.maxSingleAmountCent) {
       setState(() => _error = '请输入有效的授信额度（0 至 999,999,999.99）');
       return;
     }
@@ -1991,58 +1971,56 @@ class _CreditLimitSheetState extends State<_CreditLimitSheet> {
               ],
             ),
             const SizedBox(height: 16),
-            Container(
-              height: 48,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                color: colors.inputFill,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: _error != null ? colors.expense : colors.borderSubtle,
-                ),
-              ),
-              child: Row(
-                children: [
-                  Text(
-                    '¥',
-                    style: CashewTypography.numeric(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: colors.ink2,
-                    ),
+            InkWell(
+              key: const Key('credit_limit_input'),
+              borderRadius: BorderRadius.circular(14),
+              onTap: _pickAmount,
+              child: Container(
+                height: 48,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  color: colors.inputFill,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: _error != null
+                        ? colors.expense
+                        : colors.borderSubtle,
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      key: const Key('credit_limit_input'),
-                      controller: _ctrl,
-                      autofocus: true,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      textInputAction: TextInputAction.done,
-                      onSubmitted: (_) => _confirm(),
-                      onChanged: (_) {
-                        if (_error != null) setState(() => _error = null);
-                      },
+                ),
+                child: Row(
+                  children: [
+                    Text(
+                      '¥',
                       style: CashewTypography.numeric(
                         fontSize: 16,
-                        fontWeight: FontWeight.w500,
-                        color: colors.ink,
-                      ),
-                      decoration: InputDecoration(
-                        isDense: true,
-                        border: InputBorder.none,
-                        hintText: '例如 23000.00',
-                        hintStyle: CashewTypography.numeric(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w400,
-                          color: colors.inputPlaceholderOnWhite,
-                        ),
+                        fontWeight: FontWeight.w600,
+                        color: colors.ink2,
                       ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _creditLimitCent == null
+                            ? '点击使用自定义键盘输入'
+                            : CashewMoneyFormat.formatCents(
+                                _creditLimitCent!,
+                                includeCurrencySymbol: false,
+                              ),
+                        style: _creditLimitCent == null
+                            ? CashewTypography.numeric(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w400,
+                                color: colors.inputPlaceholderOnWhite,
+                              )
+                            : CashewTypography.numeric(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                                color: colors.ink,
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
             if (_error != null) ...[

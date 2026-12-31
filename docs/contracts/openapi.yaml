@@ -3012,6 +3012,10 @@ components:
       properties:
         frequency:
           $ref: "#/components/schemas/RecurringFrequency"
+        execution_time:
+          type: ["string", "null"]
+          pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+          description: "Local execution time HH:mm in Asia/Shanghai; defaults to 00:00 when absent"
         day_of_week:
           type: ["integer", "null"]
           minimum: 1

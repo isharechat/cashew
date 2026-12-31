@@ -630,7 +630,7 @@ class _ConflictEditDialog extends StatefulWidget {
 
 class _ConflictEditDialogState extends State<_ConflictEditDialog> {
   late final TextEditingController _noteCtrl;
-  late final TextEditingController _amountCtrl;
+  int? _amountCent;
   late final TextEditingController _bizDateCtrl;
   String? _dialogError;
 
@@ -644,18 +644,9 @@ class _ConflictEditDialogState extends State<_ConflictEditDialog> {
     _noteCtrl = TextEditingController(
       text: (d['note'] ?? d['name'] ?? '').toString(),
     );
-    final origCent = d['amount_cent'] is int
+    _amountCent = d['amount_cent'] is int
         ? d['amount_cent'] as int
         : int.tryParse('${d['amount_cent'] ?? ''}');
-    _amountCtrl = TextEditingController(
-      text: origCent != null
-          ? CashewMoneyFormat.formatCents(
-              origCent,
-              includeCurrencySymbol: false,
-              useGrouping: false,
-            )
-          : '',
-    );
     _bizDateCtrl = TextEditingController(
       text: (d['biz_date'] ?? '').toString(),
     );
@@ -664,21 +655,33 @@ class _ConflictEditDialogState extends State<_ConflictEditDialog> {
   @override
   void dispose() {
     _noteCtrl.dispose();
-    _amountCtrl.dispose();
     _bizDateCtrl.dispose();
     super.dispose();
   }
 
+  Future<void> _pickAmount() async {
+    final picked = await CashewAmountKeypadSheet.show(
+      context,
+      title: '金额（元）',
+      initialCent: _amountCent,
+      allowClear: true,
+      clearLabel: '清除',
+      sheetKey: const Key('conflict_edit_amount_keypad_sheet'),
+      confirmKey: const Key('conflict_edit_amount_keypad_confirm_btn'),
+    );
+    if (!mounted || picked == null) return;
+    setState(() {
+      _amountCent = picked.cents;
+      _dialogError = null;
+    });
+  }
+
   void _confirm() {
     if (_isTransaction) {
-      final rawAmt = _amountCtrl.text.trim();
-      final parsedAmt = rawAmt.isEmpty
-          ? null
-          : CashewMoneyFormat.parseInputCents(rawAmt);
-      if (rawAmt.isNotEmpty &&
-          (parsedAmt == null ||
-              parsedAmt <= 0 ||
-              parsedAmt > CashewMoneyFormat.maxSingleAmountCent)) {
+      final amountCent = _amountCent;
+      if (amountCent != null &&
+          (amountCent <= 0 ||
+              amountCent > CashewMoneyFormat.maxSingleAmountCent)) {
         setState(
           () => _dialogError = '金额须在 ¥0.01 至 ¥999,999,999.99 之间',
         );
@@ -705,11 +708,9 @@ class _ConflictEditDialogState extends State<_ConflictEditDialog> {
       if (_isAccount) 'name': value else 'note': value,
     };
     if (_isTransaction) {
-      final parsedAmt = CashewMoneyFormat.parseInputCents(
-        _amountCtrl.text.trim(),
-      );
-      if (parsedAmt != null && parsedAmt > 0) {
-        edits['amount_cent'] = parsedAmt;
+      final amountCent = _amountCent;
+      if (amountCent != null && amountCent > 0) {
+        edits['amount_cent'] = amountCent;
       }
       final d = _bizDateCtrl.text.trim();
       if (d.isNotEmpty) {
@@ -734,15 +735,20 @@ class _ConflictEditDialogState extends State<_ConflictEditDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (_isTransaction) ...[
-              TextField(
+              InkWell(
                 key: const Key('conflict_edit_amount_field'),
-                controller: _amountCtrl,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                decoration: const InputDecoration(
-                  labelText: '金额（元）',
-                  border: OutlineInputBorder(),
+                onTap: _pickAmount,
+                child: InputDecorator(
+                  decoration: const InputDecoration(
+                    labelText: '金额（元）',
+                    border: OutlineInputBorder(),
+                  ),
+                  child: Text(
+                    _amountCent == null
+                        ? '点击使用自定义键盘输入'
+                        : CashewMoneyFormat.formatCents(_amountCent!),
+                    style: CashewTypography.body(color: colors.ink),
+                  ),
                 ),
               ),
               const SizedBox(height: 10),

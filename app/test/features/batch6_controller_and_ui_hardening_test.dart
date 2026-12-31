@@ -726,10 +726,20 @@ void main() {
           find.byKey(const Key('asset_detail_confirm_split_btn')),
         );
         await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(const Key('credit_split_billed_input')),
-          '120.00',
+        await tester.tap(find.byKey(const Key('credit_split_billed_input')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('credit_split_keypad_sheet')),
+          findsOneWidget,
         );
+        for (final digit in ['1', '2', '0']) {
+          await tester.tap(find.byKey(Key('keypad_key_$digit')));
+          await tester.pump();
+        }
+        await tester.tap(
+          find.byKey(const Key('credit_split_keypad_confirm_btn')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('credit_split_confirm_btn')));
         await tester.pumpAndSettle();
 
