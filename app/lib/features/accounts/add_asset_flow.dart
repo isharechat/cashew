@@ -230,6 +230,15 @@ class _AddAssetSelectBankSheetState extends State<AddAssetSelectBankSheet> {
   Widget build(BuildContext context) {
     final colors = context.cashewColors;
     final banks = AccountCatalog.searchBanks(_query);
+    final groupedBanks = [
+      for (final category in AccountCatalog.bankCategories)
+        (
+          category,
+          banks
+              .where((b) => b.category == category)
+              .toList(growable: false),
+        ),
+    ].where((g) => g.$2.isNotEmpty).toList(growable: false);
     final maxH = MediaQuery.sizeOf(context).height * 0.86;
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
@@ -311,41 +320,69 @@ class _AddAssetSelectBankSheetState extends State<AddAssetSelectBankSheet> {
                 color: colors.surfaceCard,
                 borderRadius: BorderRadius.circular(CashewRadius.card),
               ),
-              child: ListView.separated(
-                shrinkWrap: true,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                itemCount: banks.length,
-                separatorBuilder: (_, _) =>
-                    Container(height: 1, color: colors.divider),
-                itemBuilder: (context, index) {
-                  final bank = banks[index];
-                  return InkWell(
-                    key: Key('bank_option_${bank.iconKey}'),
-                    onTap: () => Navigator.of(context).pop(bank),
-                    child: SizedBox(
-                      height: 54,
-                      child: Row(
-                        children: [
-                          CashewAccountIcon(
-                            iconKey: bank.iconKey,
-                            subType: 'bank_card',
-                            size: 30,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
+              child: groupedBanks.isEmpty
+                  ? SizedBox(
+                      height: 120,
+                      child: Center(
+                        child: Text(
+                          '未找到相关银行',
+                          style: CashewTypography.body(color: colors.ink2),
+                        ),
+                      ),
+                    )
+                  : ListView(
+                      shrinkWrap: true,
+                      padding: const EdgeInsets.only(bottom: 6),
+                      children: [
+                        for (final group in groupedBanks) ...[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
                             child: Text(
-                              bank.label,
-                              style: CashewTypography.detailRow(
-                                color: colors.ink,
+                              group.$1,
+                              style: CashewTypography.cjk(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: colors.ink3,
                               ),
                             ),
                           ),
+                          for (final bank in group.$2)
+                            InkWell(
+                              key: Key('bank_option_${bank.iconKey}'),
+                              onTap: () => Navigator.of(context).pop(bank),
+                              child: Container(
+                                height: 54,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                ),
+                                decoration: BoxDecoration(
+                                  border: Border(
+                                    bottom: BorderSide(color: colors.divider),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    CashewAccountIcon(
+                                      iconKey: bank.iconKey,
+                                      subType: 'bank_card',
+                                      size: 30,
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Text(
+                                        bank.label,
+                                        style: CashewTypography.detailRow(
+                                          color: colors.ink,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
                         ],
-                      ),
+                      ],
                     ),
-                  );
-                },
-              ),
             ),
           ),
         ],
