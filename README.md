@@ -64,7 +64,7 @@
 
 ### 1. Docker Compose 自部署服务端
 
-Compose 默认使用预构建镜像 `ghcr.io/isharechat/cashew-server:v1.0.0-beta.2`，支持 Linux `amd64` 和 `arm64`。私有镜像需先用有仓库访问权限的 GitHub 账号和具备 `read:packages` 权限的个人访问令牌执行 `docker login ghcr.io`。
+Compose 默认使用预构建镜像 `ghcr.io/isharechat/cashew-server:v1.0.0-beta.3`，支持 Linux `amd64` 和 `arm64`。私有镜像需先用有仓库访问权限的 GitHub 账号和具备 `read:packages` 权限的个人访问令牌执行 `docker login ghcr.io`。
 
 在项目根目录准备环境变量并启动 `postgres` 与 `cashew-server`：
 
@@ -130,7 +130,7 @@ flutter run
 
 推送 `v1.0.1` 或 `v1.0.1-beta.1` 格式的标签会触发 [Android Release](.github/workflows/android-release.yml)，使用同一把发布密钥构建并校验 APK，将 `cashew-android.apk` 和 `updates.json` 上传到 GitHub Release。`-beta.N` 标签发布为预发布。已推送但尚未发布的标签可在 Actions 页面手动运行该工作流。
 
-自动发布需要仓库 Secrets `ANDROID_RELEASE_KEYSTORE_BASE64` 和 `ANDROID_RELEASE_KEYSTORE_PASSWORD`。密钥库使用 PKCS12 格式，别名为 `cashew`，密钥使用相同密码。每次发布前在 `app/pubspec.yaml` 更新版本和构建号，显示版本须与标签一致，同渠道构建号递增。可通过仓库 Variables `CASHEW_BETA_MANIFEST_URL` 和 `CASHEW_STABLE_MANIFEST_URL` 设置应用内检查更新使用的 HTTPS 地址。私有 GitHub Release 需要登录下载，App 的更新清单地址应可直接访问。
+自动发布需要仓库 Secrets `ANDROID_RELEASE_KEYSTORE_BASE64` 和 `ANDROID_RELEASE_KEYSTORE_PASSWORD`。密钥库使用 PKCS12 格式，别名为 `cashew`，密钥使用相同密码。每次发布前在 `app/pubspec.yaml` 更新版本和构建号，显示版本须与标签一致，同渠道构建号递增。可通过仓库 Variables `CASHEW_BETA_MANIFEST_URL` 和 `CASHEW_STABLE_MANIFEST_URL` 设置应用内检查更新使用的 HTTPS 地址，指向工作流自动维护的固定清单地址，例如 `https://github.com/OWNER/REPO/releases/download/manifest-beta/updates.json`；每次发布后工作流会把 `updates.json` 覆盖上传到对应的 `manifest-beta` / `manifest-stable` 预发布。清单地址在打包时写入 App，未配置时「版本与更新」显示「当前渠道未配置更新」。私有 GitHub Release 需要登录下载，App 的更新清单地址应可直接访问。
 
 #### 手动构建与验收
 

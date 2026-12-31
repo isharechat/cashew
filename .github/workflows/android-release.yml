@@ -158,3 +158,18 @@ jobs:
           if [[ "$CHANNEL" == beta ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" release/cashew-android.apk release/updates.json \
             --verify-tag --title "金小满 $TAG" --generate-notes "${flags[@]}"
+
+      - name: Publish channel update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
+        run: |
+          set -euo pipefail
+          manifest_tag="manifest-$CHANNEL"
+          if ! gh release view "$manifest_tag" >/dev/null 2>&1; then
+            gh release create "$manifest_tag" \
+              --prerelease --title "更新清单（$CHANNEL）" \
+              --notes "应用内检查更新使用的 $CHANNEL 渠道清单，由发布工作流自动更新。"
+          fi
+          gh release upload "$manifest_tag" release/updates.json --clobber
