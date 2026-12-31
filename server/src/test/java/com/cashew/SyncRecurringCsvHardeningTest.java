@@ -665,4 +665,258 @@ class SyncRecurringCsvHardeningTest extends AbstractIntegrationTest {
         assertThat(CsvService.escapeFormula("  =CMD('calc')")).isEqualTo("'  =CMD('calc')");
         assertThat(CsvService.escapeFormula("\n=CMD('calc')")).isEqualTo("'\n=CMD('calc')");
     }
+
+    @Test
+    void recurringDecimalAmountRejectedOnRestAndSyncPush() throws Exception {
+        mutableClock.freezeAt(Instant.parse("2026-04-10T04:00:00Z"));
+        Actor alice = register("rec-amount-alice@example.com", "Alice");
+        UUID acc = UUID.fromString(createAccount(alice, "金额校验卡", null, 50000L).get("id").stringValue());
+        UUID expCat = firstCategory(alice.ledgerId(), "expense");
+
+        UUID restTaskId = UUID.randomUUID();
+        HttpResponse<String> restRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", restTaskId,
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "小数金额拒绝",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 123.9,
+                        "account_id", acc,
+                        "category_id", expCat
+                ),
+                "rule", bodyMap("frequency", "monthly", "day_of_month", 15),
+                "start_date", "2026-04-15"
+        ), alice.token());
+        assertThat(restRes.statusCode()).as(restRes.body()).isEqualTo(400);
+        assertThat(parseJson(restRes.body()).get("error_code").stringValue()).isEqualTo("VALIDATION_FAILED");
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM recurring_tasks WHERE id = :id")
+                .param("id", restTaskId).query(Integer.class).single()).isZero();
+
+        UUID pushTaskId = UUID.randomUUID();
+        HttpResponse<String> pushRes = postJson("/api/v1/sync/push", bodyMap(
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "mutations", List.of(bodyMap(
+                        "mutation_id", UUID.randomUUID(),
+                        "scope", "user",
+                        "entity_type", "recurring_task",
+                        "operation", "create",
+                        "entity_id", pushTaskId,
+                        "referenced_ledger_id", alice.ledgerId(),
+                        "referenced_ledger_membership_epoch", "1",
+                        "referenced_ledger_content_epoch", "1",
+                        "payload", bodyMap(
+                                "name", "同步小数金额拒绝",
+                                "ledger_id", alice.ledgerId(),
+                                "txn_template", bodyMap(
+                                        "type", "expense",
+                                        "amount_cent", 123.9,
+                                        "account_id", acc,
+                                        "category_id", expCat
+                                ),
+                                "rule", bodyMap("frequency", "monthly", "day_of_month", 15),
+                                "start_date", "2026-04-15"
+                        )
+                ))
+        ), alice.token());
+        assertThat(pushRes.statusCode()).isEqualTo(200);
+        JsonNode receipt = parseJson(pushRes.body()).at("/results/0");
+        assertThat(receipt.get("status").stringValue()).isEqualTo("rejected");
+        assertThat(receipt.get("error_code").stringValue()).isEqualTo("VALIDATION_FAILED");
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM recurring_tasks WHERE id = :id")
+                .param("id", pushTaskId).query(Integer.class).single()).isZero();
+    }
+
+    @Test
+    void recurringNoteNormalizedTrimmedAndValidatedOnGeneration() throws Exception {
+        mutableClock.freezeAt(Instant.parse("2026-04-10T04:00:00Z"));
+        Actor alice = register("rec-note-alice@example.com", "Alice");
+        UUID acc = UUID.fromString(createAccount(alice, "备注校验卡", null, 50000L).get("id").stringValue());
+        UUID expCat = firstCategory(alice.ledgerId(), "expense");
+
+        String validNote = "a".repeat(500);
+        UUID paddedTaskId = UUID.randomUUID();
+        HttpResponse<String> paddedRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", paddedTaskId,
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "备注首尾空白",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 1000L,
+                        "account_id", acc,
+                        "category_id", expCat,
+                        "note", "   " + validNote + "   "
+                ),
+                "rule", bodyMap("frequency", "daily"),
+                "start_date", "2026-04-10"
+        ), alice.token());
+        assertThat(paddedRes.statusCode()).as(paddedRes.body()).isEqualTo(201);
+        assertThat(parseJson(paddedRes.body()).at("/txn_template/note").stringValue()).isEqualTo(validNote);
+        String storedNote = jdbcClient.sql("SELECT txn_template->>'note' FROM recurring_tasks WHERE id = :id")
+                .param("id", paddedTaskId).query(String.class).single();
+        assertThat(storedNote).isEqualTo(validNote);
+
+        UUID tooLongTaskId = UUID.randomUUID();
+        HttpResponse<String> tooLongRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", tooLongTaskId,
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "备注超长",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 1000L,
+                        "account_id", acc,
+                        "category_id", expCat,
+                        "note", "  " + "b".repeat(501) + "  "
+                ),
+                "rule", bodyMap("frequency", "daily"),
+                "start_date", "2026-04-10"
+        ), alice.token());
+        assertThat(tooLongRes.statusCode()).as(tooLongRes.body()).isEqualTo(400);
+        assertThat(parseJson(tooLongRes.body()).get("error_code").stringValue()).isEqualTo("VALIDATION_FAILED");
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM recurring_tasks WHERE id = :id")
+                .param("id", tooLongTaskId).query(Integer.class).single()).isZero();
+
+        int generated = recurringTaskScheduler.runDueTasks(LocalDate.of(2026, 4, 10));
+        assertThat(generated).isEqualTo(1);
+        String generatedNote = jdbcClient.sql("SELECT note FROM transactions WHERE recurring_task_id = :id")
+                .param("id", paddedTaskId).query(String.class).single();
+        assertThat(generatedNote).isEqualTo(validNote);
+    }
+
+    @Test
+    void recurringUppercaseUuidTemplateStoredCanonicalAndArchivePausesTask() throws Exception {
+        mutableClock.freezeAt(Instant.parse("2026-04-10T04:00:00Z"));
+        Actor alice = register("rec-uuid-alice@example.com", "Alice");
+        UUID acc = UUID.fromString(createAccount(alice, "UUID校验卡", null, 50000L).get("id").stringValue());
+        UUID expCat = firstCategory(alice.ledgerId(), "expense");
+
+        UUID taskId = UUID.randomUUID();
+        HttpResponse<String> createRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", taskId,
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "大写UUID任务",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 2000L,
+                        "account_id", acc.toString().toUpperCase(java.util.Locale.ROOT),
+                        "category_id", expCat.toString().toUpperCase(java.util.Locale.ROOT)
+                ),
+                "rule", bodyMap("frequency", "monthly", "day_of_month", 15),
+                "start_date", "2026-04-15"
+        ), alice.token());
+        assertThat(createRes.statusCode()).as(createRes.body()).isEqualTo(201);
+        JsonNode created = parseJson(createRes.body());
+        assertThat(created.at("/txn_template/account_id").stringValue()).isEqualTo(acc.toString());
+        assertThat(created.at("/txn_template/category_id").stringValue()).isEqualTo(expCat.toString());
+
+        Map<String, Object> stored = jdbcClient.sql(
+                        "SELECT txn_template->>'account_id' AS aid, txn_template->>'category_id' AS cid FROM recurring_tasks WHERE id = :id")
+                .param("id", taskId).query().singleRow();
+        assertThat(stored.get("aid")).isEqualTo(acc.toString());
+        assertThat(stored.get("cid")).isEqualTo(expCat.toString());
+
+        String accSeq = jdbcClient.sql("SELECT last_seq FROM accounts WHERE id = :id")
+                .param("id", acc).query(Long.class).single().toString();
+        HttpResponse<String> archiveRes = postJson("/api/v1/accounts/" + acc + "/archive", bodyMap(
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "base_seq", accSeq
+        ), alice.token());
+        assertThat(archiveRes.statusCode()).as(archiveRes.body()).isEqualTo(200);
+
+        Map<String, Object> task = jdbcClient.sql(
+                        "SELECT enabled, paused_reason FROM recurring_tasks WHERE id = :id")
+                .param("id", taskId).query().singleRow();
+        assertThat(task.get("enabled")).isEqualTo(Boolean.FALSE);
+        assertThat(task.get("paused_reason")).isEqualTo("account_archived");
+    }
+
+
+    @Test
+    void recurringSchedulerPausesLegacyInvalidAmountAndNoteTemplates() throws Exception {
+        mutableClock.freezeAt(Instant.parse("2026-04-10T04:00:00Z"));
+        Actor alice = register("rec-legacy-alice@example.com", "Alice");
+        UUID acc = UUID.fromString(createAccount(alice, "旧数据校验卡", null, 50000L).get("id").stringValue());
+        UUID expCat = firstCategory(alice.ledgerId(), "expense");
+
+        UUID decimalTaskId = UUID.randomUUID();
+        HttpResponse<String> decimalRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", decimalTaskId,
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "旧小数金额任务",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 1000L,
+                        "account_id", acc,
+                        "category_id", expCat
+                ),
+                "rule", bodyMap("frequency", "daily"),
+                "start_date", "2026-04-10"
+        ), alice.token());
+        assertThat(decimalRes.statusCode()).as(decimalRes.body()).isEqualTo(201);
+        jdbcClient.sql("UPDATE recurring_tasks SET txn_template = jsonb_set(txn_template, '{amount_cent}', '123.9'::jsonb) WHERE id = :id")
+                .param("id", decimalTaskId).update();
+
+        UUID longNoteTaskId = UUID.randomUUID();
+        HttpResponse<String> noteRes = postJson("/api/v1/recurring-tasks", bodyMap(
+                "id", longNoteTaskId,
+                "mutation_id", UUID.randomUUID(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", "1",
+                "name", "旧超长备注任务",
+                "ledger_id", alice.ledgerId(),
+                "referenced_ledger_membership_epoch", "1",
+                "referenced_ledger_content_epoch", "1",
+                "txn_template", bodyMap(
+                        "type", "expense",
+                        "amount_cent", 1000L,
+                        "account_id", acc,
+                        "category_id", expCat
+                ),
+                "rule", bodyMap("frequency", "daily"),
+                "start_date", "2026-04-10"
+        ), alice.token());
+        assertThat(noteRes.statusCode()).as(noteRes.body()).isEqualTo(201);
+        jdbcClient.sql("UPDATE recurring_tasks SET txn_template = jsonb_set(txn_template, '{note}', to_jsonb(CAST(:note AS text))) WHERE id = :id")
+                .param("note", "n".repeat(501)).param("id", longNoteTaskId).update();
+
+        int generated = recurringTaskScheduler.runDueTasks(LocalDate.of(2026, 4, 10));
+        assertThat(generated).isZero();
+        for (UUID taskId : List.of(decimalTaskId, longNoteTaskId)) {
+            Map<String, Object> task = jdbcClient.sql(
+                            "SELECT enabled, paused_reason FROM recurring_tasks WHERE id = :id")
+                    .param("id", taskId).query().singleRow();
+            assertThat(task.get("enabled")).isEqualTo(Boolean.FALSE);
+            assertThat(task.get("paused_reason")).isEqualTo("invalid_template");
+        }
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM transactions WHERE recurring_task_id IN (:ids)")
+                .param("ids", List.of(decimalTaskId, longNoteTaskId)).query(Integer.class).single()).isZero();
+    }
+
 }

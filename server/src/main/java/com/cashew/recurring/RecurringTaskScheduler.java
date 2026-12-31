@@ -200,12 +200,32 @@ public class RecurringTaskScheduler {
 
             Instant now = clock.instant();
             String type = t.txnTemplate().path("type").asText("");
-            long amountCent = t.txnTemplate().path("amount_cent").asLong(0);
+            Long parsedAmountCent = parseAmountCentStrict(t.txnTemplate());
+            if (parsedAmountCent == null) {
+                log.warn("Recurring task {} has invalid amount_cent template; pausing", taskId);
+                autoPause(locked, t.userId(), taskId, "invalid_template", now);
+                return Outcome.PAUSED;
+            }
+            long amountCent = parsedAmountCent;
             UUID accountId = optUuid(t.txnTemplate(), "account_id");
             UUID toAccountId = optUuid(t.txnTemplate(), "to_account_id");
             UUID categoryId = optUuid(t.txnTemplate(), "category_id");
-            String note = t.txnTemplate().has("note") && !t.txnTemplate().get("note").isNull()
-                    ? t.txnTemplate().get("note").asText() : null;
+            String note;
+            JsonNode noteNode = t.txnTemplate().get("note");
+            if (noteNode == null || noteNode.isNull()) {
+                note = null;
+            } else if (!noteNode.isTextual()) {
+                log.warn("Recurring task {} has non-text note template; pausing", taskId);
+                autoPause(locked, t.userId(), taskId, "invalid_template", now);
+                return Outcome.PAUSED;
+            } else {
+                note = noteNode.asText().trim();
+                if (note.length() > 500) {
+                    log.warn("Recurring task {} has note exceeding 500 characters; pausing", taskId);
+                    autoPause(locked, t.userId(), taskId, "invalid_template", now);
+                    return Outcome.PAUSED;
+                }
+            }
 
             // Verify lock plan covers all referenced entities (avoid falsely auto-pausing on concurrent template edit)
             if (accountId != null && !locked.wasAccountPlanned(accountId)) {
@@ -476,6 +496,20 @@ public class RecurringTaskScheduler {
                 rs.getObject("next_run_at", LocalDate.class),
                 rs.getBoolean("deleted")
         )).optional().orElse(null);
+    }
+
+    private static Long parseAmountCentStrict(JsonNode tpl) {
+        if (tpl == null || !tpl.isObject()) return null;
+        JsonNode amountNode = tpl.get("amount_cent");
+        if (amountNode == null || amountNode.isNull()
+                || !amountNode.isIntegralNumber() || !amountNode.canConvertToLong()) {
+            return null;
+        }
+        long amountCent = amountNode.longValue();
+        if (amountCent < 1L || amountCent > RecurringTaskService.MAX_AMOUNT_CENT) {
+            return null;
+        }
+        return amountCent;
     }
 
     private static UUID optUuid(JsonNode node, String field) {

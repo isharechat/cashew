@@ -22,6 +22,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.sql.Date;
 import java.sql.Timestamp;
@@ -339,7 +340,8 @@ public class RecurringTaskService {
         if (ledgerId == null) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "ledger_id is required");
         }
-        validateTemplateAndTargets(userId, ledgerId, refMemEpoch, refContentEpoch, txnTemplate, enabled, locked);
+        JsonNode normalizedTemplate = validateTemplateAndTargets(
+                userId, ledgerId, refMemEpoch, refContentEpoch, txnTemplate, enabled, locked);
 
         LocalDate today = LocalDate.now(clock.withZone(BIZ_ZONE));
         LocalDate nextRun = enabled ? firstOccurrenceOnOrAfter(rule, startDate.isBefore(today) ? today : startDate) : null;
@@ -367,7 +369,7 @@ public class RecurringTaskService {
                     .param("uid", userId)
                     .param("name", name)
                     .param("lid", ledgerId)
-                    .param("tpl", objectMapper.writeValueAsString(txnTemplate))
+                    .param("tpl", objectMapper.writeValueAsString(normalizedTemplate))
                     .param("rule", objectMapper.writeValueAsString(rule))
                     .param("sdate", Date.valueOf(startDate))
                     .param("edate", endDate == null ? null : Date.valueOf(endDate))
@@ -419,7 +421,8 @@ public class RecurringTaskService {
         validateRule(rule);
 
         boolean nextEnabled = requestedEnabled != null ? requestedEnabled : existing.enabled();
-        validateTemplateAndTargets(userId, ledgerId, refMemEpoch, refContentEpoch, txnTemplate, nextEnabled, locked);
+        JsonNode normalizedTemplate = validateTemplateAndTargets(
+                userId, ledgerId, refMemEpoch, refContentEpoch, txnTemplate, nextEnabled, locked);
 
         // Only recompute next_run_at when schedule parameters or enabled state changed so metadata-only edits preserve schedule
         boolean scheduleChanged = !existing.enabled()
@@ -478,7 +481,7 @@ public class RecurringTaskService {
                 """)
                 .param("name", name)
                 .param("lid", ledgerId)
-                .param("tpl", objectMapper.writeValueAsString(txnTemplate))
+                .param("tpl", objectMapper.writeValueAsString(normalizedTemplate))
                 .param("rule", objectMapper.writeValueAsString(rule))
                 .param("sdate", Date.valueOf(startDate))
                 .param("edate", endDate == null ? null : Date.valueOf(endDate))
@@ -699,18 +702,19 @@ public class RecurringTaskService {
         return rule.path("day").asInt(fallback);
     }
 
-    private void validateTemplateAndTargets(
+    private JsonNode validateTemplateAndTargets(
             UUID userId,
             UUID ledgerId,
             String refMemEpoch,
             String refContentEpoch,
-            JsonNode tpl,
+            JsonNode rawTpl,
             boolean enabled,
             WriteTransactionLockOrderer.LockedResources locked
     ) {
-        if (tpl == null || !tpl.isObject()) {
+        if (rawTpl == null || !rawTpl.isObject()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "txn_template is required");
         }
+        JsonNode tpl = normalizeTemplate(rawTpl);
         if (tpl.has("saving_plan_id") && !tpl.get("saving_plan_id").isNull() && !tpl.get("saving_plan_id").asText("").isBlank()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.RECURRING_SAVING_PLAN_FORBIDDEN,
                     "Recurring tasks cannot bind saving_plan_id");
@@ -723,12 +727,10 @@ public class RecurringTaskService {
         if (!"expense".equals(type) && !"income".equals(type) && !"transfer".equals(type)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Unsupported recurring transaction type");
         }
-        long amountCent = tpl.path("amount_cent").asLong(-1);
-        if (amountCent < 1L || amountCent > MAX_AMOUNT_CENT) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.AMOUNT_OUT_OF_RANGE, "amount_cent out of range");
-        }
+        validateAmountCent(tpl);
         if (tpl.has("note") && !tpl.get("note").isNull()) {
-            if (!tpl.get("note").isTextual() || tpl.get("note").asText().trim().length() > 500) {
+            JsonNode noteNode = tpl.get("note");
+            if (!noteNode.isTextual() || noteNode.asText().length() > 500) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "txn_template.note must be at most 500 characters");
             }
         }
@@ -787,6 +789,48 @@ public class RecurringTaskService {
         // Keep acc referenced cleanly
         if (acc.archivedAt() != null && enabled) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED, "Account is archived");
+        }
+        return tpl;
+    }
+
+    private static JsonNode normalizeTemplate(JsonNode rawTpl) {
+        ObjectNode normalized = (ObjectNode) rawTpl.deepCopy();
+        for (String field : List.of("account_id", "to_account_id", "category_id")) {
+            JsonNode node = normalized.get(field);
+            if (node == null || node.isNull() || !node.isTextual()) {
+                continue;
+            }
+            String raw = node.asText().trim();
+            if (raw.isEmpty()) {
+                continue;
+            }
+            try {
+                normalized.put(field, UUID.fromString(raw).toString());
+            } catch (IllegalArgumentException ignored) {
+                // Keep the original value so field validation reports the UUID error.
+            }
+        }
+        JsonNode noteNode = normalized.get("note");
+        if (noteNode != null && noteNode.isTextual()) {
+            normalized.put("note", noteNode.asText().trim());
+        }
+        return normalized;
+    }
+
+    private static void validateAmountCent(JsonNode tpl) {
+        JsonNode amountNode = tpl.get("amount_cent");
+        if (amountNode == null || amountNode.isNull()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.AMOUNT_OUT_OF_RANGE, "amount_cent out of range");
+        }
+        if (!amountNode.isIntegralNumber()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "amount_cent must be an integer");
+        }
+        if (!amountNode.canConvertToLong()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.AMOUNT_OUT_OF_RANGE, "amount_cent out of range");
+        }
+        long amountCent = amountNode.longValue();
+        if (amountCent < 1L || amountCent > MAX_AMOUNT_CENT) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.AMOUNT_OUT_OF_RANGE, "amount_cent out of range");
         }
     }
 
