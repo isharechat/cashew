@@ -18,9 +18,7 @@ services:
       start_period: 5s
 
   server:
-    build:
-      context: ./server
-      dockerfile: Dockerfile
+    image: ${CASHEW_SERVER_IMAGE:-ghcr.io/isharechat/cashew-server:v1.0.0-beta.1}
     restart: unless-stopped
     depends_on:
       postgres:

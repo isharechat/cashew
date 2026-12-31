@@ -64,6 +64,8 @@
 
 ### 1. Docker Compose 自部署服务端
 
+Compose 默认使用预构建镜像 `ghcr.io/isharechat/cashew-server:v1.0.0-beta.1`，支持 Linux `amd64` 和 `arm64`。私有镜像需先用有仓库访问权限的 GitHub 账号和具备 `read:packages` 权限的个人访问令牌执行 `docker login ghcr.io`。
+
 在项目根目录准备环境变量并启动 `postgres` 与 `cashew-server`：
 
 ```bash
@@ -75,8 +77,13 @@ export CASHEW_BOOTSTRAP_ADMIN_NICKNAME='管理员'
 # 如需允许无邀请码自助注册，设为 true（默认 false）
 export CASHEW_OPEN_REGISTRATION=false
 
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
+
+升级时备份数据库，再通过 `CASHEW_SERVER_IMAGE` 设置目标镜像的版本标签，重新执行 `docker compose pull` 和 `docker compose up -d`。如需从源码构建，执行 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。
+
+[Server Image](.github/workflows/server-image.yml) 会在推送版本标签时构建并发布同标签的镜像。已推送的标签也可以在 Actions 页面手动运行该工作流。
 
 验证服务健康状态：
 

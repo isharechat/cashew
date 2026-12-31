@@ -1,0 +1,7 @@
+services:
+  server:
+    image: cashew-server:local
+    pull_policy: build
+    build:
+      context: ./server
+      dockerfile: Dockerfile
