@@ -276,11 +276,11 @@ public class CsvService {
     public CsvPrecheckResponse precheckLedger(AuthenticatedUser actor, UUID ledgerId, String csvContent) {
         UUID userId = actor.user().id();
         requireLedgerOwner(userId, ledgerId);
-        return analyzeCsv(userId, ledgerId, csvContent, List.of(), false).response();
+        return analyzeCsv(userId, ledgerId, csvContent, List.of(), false, null).response();
     }
 
     public CsvPrecheckResponse precheckPersonalTransfers(AuthenticatedUser actor, String csvContent) {
-        return analyzeCsv(actor.user().id(), null, csvContent, List.of(), false).response();
+        return analyzeCsv(actor.user().id(), null, csvContent, List.of(), false, null).response();
     }
 
     public CsvImportResponse importLedger(
@@ -330,7 +330,7 @@ public class CsvService {
             }
 
             Instant now = clock.instant();
-            AnalysisResult preCheck = analyzeCsv(userId, ledgerId, csvContent, List.of(), false);
+            AnalysisResult preCheck = analyzeCsv(userId, ledgerId, csvContent, List.of(), false, null);
             verifyLockSet(preCheck, locked);
             if (!previewId.equals(preCheck.response().previewId())) {
                 throw new ApiException(HttpStatus.CONFLICT, ErrorCode.VALIDATION_FAILED,
@@ -338,7 +338,10 @@ public class CsvService {
             }
             applyOpeningDateAdjustments(userId, openingAdjustments, preCheck.response(), locked, now);
 
-            AnalysisResult analysis = analyzeCsv(userId, ledgerId, csvContent, openingAdjustments, true);
+            // Existing transactions cannot change between precheck and commit under the write locks;
+            // only account opening metadata was adjusted, which is not part of ExistingTxFingerprint.
+            AnalysisResult analysis = analyzeCsv(
+                    userId, ledgerId, csvContent, openingAdjustments, true, preCheck.existingByEffectiveKey());
             enforcePrecheckCommitGates(analysis.response(), confirmUnkeyed);
 
             return commitAnalyzedRows(
@@ -377,7 +380,7 @@ public class CsvService {
             }
 
             Instant now = clock.instant();
-            AnalysisResult preCheck = analyzeCsv(userId, null, csvContent, List.of(), false);
+            AnalysisResult preCheck = analyzeCsv(userId, null, csvContent, List.of(), false, null);
             verifyLockSet(preCheck, locked);
             if (!previewId.equals(preCheck.response().previewId())) {
                 throw new ApiException(HttpStatus.CONFLICT, ErrorCode.VALIDATION_FAILED,
@@ -385,7 +388,10 @@ public class CsvService {
             }
             applyOpeningDateAdjustments(userId, openingAdjustments, preCheck.response(), locked, now);
 
-            AnalysisResult analysis = analyzeCsv(userId, null, csvContent, openingAdjustments, true);
+            // Existing transactions cannot change between precheck and commit under the write locks;
+            // only account opening metadata was adjusted, which is not part of ExistingTxFingerprint.
+            AnalysisResult analysis = analyzeCsv(
+                    userId, null, csvContent, openingAdjustments, true, preCheck.existingByEffectiveKey());
             enforcePrecheckCommitGates(analysis.response(), confirmUnkeyed);
 
             return commitAnalyzedRows(
@@ -575,7 +581,11 @@ public class CsvService {
             String canonicalFieldSignature
     ) {}
 
-    private record AnalysisResult(CsvPrecheckResponse response, List<PreparedRow> rowsToInsert) {}
+    private record AnalysisResult(
+            CsvPrecheckResponse response,
+            List<PreparedRow> rowsToInsert,
+            Map<String, ExistingTxFingerprint> existingByEffectiveKey
+    ) {}
 
     private record ExistingTxFingerprint(
             UUID id, String type, long amountCent, LocalDate bizDate, String bizTime,
@@ -599,7 +609,8 @@ public class CsvService {
             UUID targetLedgerId,
             String rawCsv,
             List<CsvOpeningDateAdjustment> adjustments,
-            boolean strictCommitMode
+            boolean strictCommitMode,
+            Map<String, ExistingTxFingerprint> preloadedExisting
     ) {
         boolean isLedgerMode = targetLedgerId != null;
         List<CsvLineError> errors = new ArrayList<>();
@@ -608,29 +619,29 @@ public class CsvService {
             parsedRows = parseRfc4180WithLines(rawCsv == null ? "" : rawCsv, MAX_DATA_ROWS);
         } catch (RowLimitExceededException ex) {
             errors.add(new CsvLineError(ex.lineNumber, null, ErrorCode.CSV_ROW_LIMIT_EXCEEDED, ex.getMessage()));
-            return new AnalysisResult(new CsvPrecheckResponse(null, false, MAX_DATA_ROWS, 0, 0, 1, false, 0, List.of(), errors), List.of());
+            return new AnalysisResult(new CsvPrecheckResponse(null, false, MAX_DATA_ROWS, 0, 0, 1, false, 0, List.of(), errors), List.of(), Map.of());
         } catch (IllegalArgumentException ex) {
             errors.add(new CsvLineError(1, null, ErrorCode.CSV_SYNTAX_ERROR, ex.getMessage()));
-            return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of());
+            return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of(), Map.of());
         }
 
         if (parsedRows.isEmpty()) {
             errors.add(new CsvLineError(1, null, ErrorCode.CSV_HEADER_INVALID, "CSV is empty"));
-            return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of());
+            return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of(), Map.of());
         }
 
         List<String> header = parsedRows.getFirst().fields().stream().map(String::trim).toList();
         if (!EXPECTED_HEADER.equals(header)) {
             errors.add(new CsvLineError(parsedRows.getFirst().lineNumber(), null, ErrorCode.CSV_HEADER_INVALID,
                     "CSV header does not match Cashew v1 format"));
-            return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of());
+            return new AnalysisResult(new CsvPrecheckResponse(null, false, 0, 0, 0, 1, false, 0, List.of(), errors), List.of(), Map.of());
         }
 
         int totalDataRows = parsedRows.size() - 1;
         if (totalDataRows > MAX_DATA_ROWS) {
             errors.add(new CsvLineError(MAX_DATA_ROWS + 2, null, ErrorCode.CSV_ROW_LIMIT_EXCEEDED,
                     "CSV exceeds maximum 5000 data rows"));
-            return new AnalysisResult(new CsvPrecheckResponse(null, false, MAX_DATA_ROWS, 0, 0, 1, false, 0, List.of(), errors), List.of());
+            return new AnalysisResult(new CsvPrecheckResponse(null, false, MAX_DATA_ROWS, 0, 0, 1, false, 0, List.of(), errors), List.of(), Map.of());
         }
 
         Set<UUID> targetLedgerBoundAccounts = isLedgerMode
@@ -676,10 +687,6 @@ public class CsvService {
 
         Map<CategoryKey, CategoryInfo> categoryByPath = isLedgerMode ? loadLedgerCategoriesByPath(targetLedgerId) : Map.of();
         Map<UUID, String> categoryPathById = isLedgerMode ? loadLedgerCategoryPaths(targetLedgerId) : Map.of();
-
-        // Load existing scoped transactions (INCLUDING SOFT-DELETED tombstones for effective_key dedup!)
-        Map<String, ExistingTxFingerprint> existingByEffectiveKey = loadExistingScopeFingerprints(
-                userId, targetLedgerId, accountById, planNameById, userLedgerNameById, categoryPathById);
 
         // Pass 1: parse all data rows and build file-level key map
         List<RawParsedRow> rawRows = new ArrayList<>(totalDataRows);
@@ -852,6 +859,15 @@ public class CsvService {
                     note.isEmpty() ? null : note, effectiveKey, canonicalSig);
             rawRows.add(parsed);
         }
+
+        // Load only existing transactions relevant to this CSV (candidate keys + refund original keys).
+        // This still includes soft-deleted rows for effective_key dedup, and active refunds for
+        // candidate originals for refund totals/counts. Unrelated scope history is never loaded.
+        Map<String, ExistingTxFingerprint> existingByEffectiveKey = preloadedExisting != null
+                ? preloadedExisting
+                : loadExistingScopeFingerprints(
+                        userId, targetLedgerId, collectCandidateKeys(rawRows),
+                        accountById, planNameById, userLedgerNameById, categoryPathById);
 
         // Pass 2: Dedup & validate references (building file key index for out-of-order refunds)
         int skipDuplicateCount = 0;
@@ -1132,7 +1148,7 @@ public class CsvService {
                 warnings,
                 errors
         );
-        return new AnalysisResult(resp, toInsert);
+        return new AnalysisResult(resp, toInsert, existingByEffectiveKey);
     }
 
     private void enforcePrecheckCommitGates(CsvPrecheckResponse pre, boolean confirmUnkeyed) {
@@ -1581,51 +1597,127 @@ public class CsvService {
         return result;
     }
 
-    private Map<String, ExistingTxFingerprint> loadExistingScopeFingerprints(
-            UUID userId,
-            UUID targetLedgerId,
-            Map<UUID, AccountRecord> accountById,
-            Map<UUID, String> planNameById,
-            Map<UUID, String> ledgerNameById,
-            Map<UUID, String> categoryPathById
-    ) {
-        String sql = targetLedgerId != null
-                ? """
-                  SELECT id, type, amount_cent, account_id, to_account_id, ledger_id, category_id,
-                         original_transaction_id, saving_plan_id, note, import_source_id, biz_date, biz_time,
-                         deleted_at IS NOT NULL AS deleted
-                  FROM transactions WHERE scope = 'ledger' AND ledger_id = :lid
-                  """
-                : """
-                  SELECT id, type, amount_cent, account_id, to_account_id, ledger_id, category_id,
-                         original_transaction_id, saving_plan_id, note, import_source_id, biz_date, biz_time,
-                         deleted_at IS NOT NULL AS deleted
-                  FROM transactions WHERE scope = 'user' AND owner_user_id = :uid AND type = 'transfer'
-                  """;
+    private static Set<String> collectCandidateKeys(List<RawParsedRow> rawRows) {
+        Set<String> keys = new HashSet<>();
+        for (RawParsedRow r : rawRows) {
+            if (r.effectiveKey() != null && !r.effectiveKey().isBlank()) {
+                keys.add(r.effectiveKey());
+            }
+            if (r.refundOriginalKey() != null && !r.refundOriginalKey().isBlank()) {
+                keys.add(r.refundOriginalKey());
+            }
+        }
+        return keys;
+    }
 
-        var stmt = db.sql(sql);
-        if (targetLedgerId != null) stmt = stmt.param("lid", targetLedgerId);
-        else stmt = stmt.param("uid", userId);
+    private record DbTxRow(
+            UUID id, String type, long amountCent, UUID accountId, UUID toAccountId, UUID ledgerId,
+            UUID categoryId, UUID originalTxId, UUID savingPlanId, String note, String importSourceId,
+            LocalDate bizDate, String bizTime, boolean deleted
+    ) {}
 
-        record DbRow(
-                UUID id, String type, long amountCent, UUID accountId, UUID toAccountId, UUID ledgerId,
-                UUID categoryId, UUID originalTxId, UUID savingPlanId, String note, String importSourceId,
-                LocalDate bizDate, String bizTime, boolean deleted
-        ) {}
-
-        List<DbRow> rows = stmt.query((rs, r) -> new DbRow(
+    private static DbTxRow mapDbTxRow(java.sql.ResultSet rs, int row) throws java.sql.SQLException {
+        return new DbTxRow(
                 rs.getObject("id", UUID.class), rs.getString("type"), rs.getLong("amount_cent"),
                 rs.getObject("account_id", UUID.class), rs.getObject("to_account_id", UUID.class),
                 rs.getObject("ledger_id", UUID.class), rs.getObject("category_id", UUID.class),
                 rs.getObject("original_transaction_id", UUID.class), rs.getObject("saving_plan_id", UUID.class),
                 rs.getString("note"), rs.getString("import_source_id"),
                 rs.getObject("biz_date", LocalDate.class), rs.getString("biz_time"), rs.getBoolean("deleted")
-        )).list();
+        );
+    }
+
+    private static final String TX_COLUMNS = """
+            id, type, amount_cent, account_id, to_account_id, ledger_id, category_id,
+            original_transaction_id, saving_plan_id, note, import_source_id, biz_date, biz_time,
+            deleted_at IS NOT NULL AS deleted
+            """;
+
+    private List<DbTxRow> queryScopedTransactions(
+            UUID userId,
+            UUID targetLedgerId,
+            String extraPredicate,
+            Map<String, Object> params
+    ) {
+        String scopePredicate = targetLedgerId != null
+                ? "scope = 'ledger' AND ledger_id = :lid"
+                : "scope = 'user' AND owner_user_id = :uid AND type = 'transfer'";
+        String sql = "SELECT " + TX_COLUMNS + " FROM transactions WHERE " + scopePredicate
+                + (extraPredicate == null || extraPredicate.isBlank() ? "" : " AND " + extraPredicate);
+        var stmt = db.sql(sql);
+        if (targetLedgerId != null) stmt = stmt.param("lid", targetLedgerId);
+        else stmt = stmt.param("uid", userId);
+        for (var e : params.entrySet()) stmt = stmt.param(e.getKey(), e.getValue());
+        return stmt.query(CsvService::mapDbTxRow).list();
+    }
+
+    private Map<String, ExistingTxFingerprint> loadExistingScopeFingerprints(
+            UUID userId,
+            UUID targetLedgerId,
+            Set<String> candidateKeys,
+            Map<UUID, AccountRecord> accountById,
+            Map<UUID, String> planNameById,
+            Map<UUID, String> ledgerNameById,
+            Map<UUID, String> categoryPathById
+    ) {
+        if (candidateKeys == null || candidateKeys.isEmpty()) {
+            return new HashMap<>();
+        }
+
+        Set<UUID> candidateIds = new HashSet<>();
+        for (String key : candidateKeys) {
+            try {
+                candidateIds.add(UUID.fromString(key));
+            } catch (IllegalArgumentException ignored) {
+                // Not a UUID id string; still matched against import_source_id below.
+            }
+        }
+
+        // 1. Load only rows whose effective key (import_source_id or id string) is referenced by the CSV.
+        //    Soft-deleted tombstones are intentionally included for duplicate detection.
+        Map<UUID, DbTxRow> loaded = new LinkedHashMap<>();
+        String keyPredicate = "(import_source_id IN (:candidateKeys)"
+                + (candidateIds.isEmpty() ? "" : " OR id IN (:candidateIds)") + ")";
+        Map<String, Object> keyParams = new HashMap<>();
+        keyParams.put("candidateKeys", candidateKeys);
+        if (!candidateIds.isEmpty()) keyParams.put("candidateIds", candidateIds);
+        for (DbTxRow r : queryScopedTransactions(userId, targetLedgerId, keyPredicate, keyParams)) {
+            loaded.put(r.id(), r);
+        }
+        if (loaded.isEmpty()) {
+            return new HashMap<>();
+        }
+
+        // 2. Load active refunds attached to candidate rows so refund totals/counts are exact.
+        Set<UUID> candidateRowIds = new LinkedHashSet<>(loaded.keySet());
+        Map<String, Object> origParams = Map.of("originalIds", candidateRowIds);
+        for (DbTxRow r : queryScopedTransactions(userId, targetLedgerId,
+                "deleted_at IS NULL AND type = 'refund' AND original_transaction_id IN (:originalIds)", origParams)) {
+            loaded.putIfAbsent(r.id(), r);
+        }
+
+        // 3. Resolve referenced original transactions so existing refund fingerprints get their origKey.
+        Set<UUID> attemptedOriginalIds = new HashSet<>();
+        while (true) {
+            Set<UUID> missingOriginalIds = new LinkedHashSet<>();
+            for (DbTxRow r : loaded.values()) {
+                UUID origId = r.originalTxId();
+                if (origId != null && !loaded.containsKey(origId) && attemptedOriginalIds.add(origId)) {
+                    missingOriginalIds.add(origId);
+                }
+            }
+            if (missingOriginalIds.isEmpty()) break;
+            Map<String, Object> missingParams = Map.of("originalIds", missingOriginalIds);
+            for (DbTxRow r : queryScopedTransactions(userId, targetLedgerId,
+                    "id IN (:originalIds)", missingParams)) {
+                loaded.putIfAbsent(r.id(), r);
+            }
+        }
 
         Map<UUID, String> keyById = new HashMap<>();
         Map<UUID, Long> refundedByOrig = new HashMap<>();
         Map<UUID, Long> refundCountByOrig = new HashMap<>();
-        for (DbRow r : rows) {
+        for (DbTxRow r : loaded.values()) {
             String ek = (r.importSourceId() != null && !r.importSourceId().isBlank()) ? r.importSourceId() : r.id().toString();
             keyById.put(r.id(), ek);
             if (!r.deleted() && "refund".equals(r.type()) && r.originalTxId() != null) {
@@ -1635,7 +1727,7 @@ public class CsvService {
         }
 
         Map<String, ExistingTxFingerprint> map = new HashMap<>();
-        for (DbRow r : rows) {
+        for (DbTxRow r : loaded.values()) {
             String ek = keyById.get(r.id());
             String accName = r.accountId() == null ? "" : (accountById.get(r.accountId()) == null ? "" : accountById.get(r.accountId()).name());
             String toAccName = r.toAccountId() == null ? "" : (accountById.get(r.toAccountId()) == null ? "" : accountById.get(r.toAccountId()).name());
