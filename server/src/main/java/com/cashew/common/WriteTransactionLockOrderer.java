@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -37,6 +38,8 @@ import java.util.function.Supplier;
 public class WriteTransactionLockOrderer {
 
     public static final int MAX_RETRIES = 3;
+    static final long BASE_RETRY_BACKOFF_MS = 25L;
+    static final long MAX_RETRY_BACKOFF_MS = 200L;
     private static final Comparator<UUID> CANONICAL_UUID_ORDER = Comparator.comparing(UUID::toString);
 
     private final JdbcClient jdbcClient;
@@ -76,9 +79,35 @@ public class WriteTransactionLockOrderer {
                             true
                     );
                 }
+                // The transaction has already rolled back and released all DB locks here.
+                sleepBeforeRetry(attempt);
             }
         }
         throw new IllegalStateException("Unreachable");
+    }
+
+    /**
+     * Bounded randomized backoff (1..exponential cap ms) used between complete transaction attempts.
+     */
+    static long computeRetryDelayMillis(int failedAttempt) {
+        int shift = Math.max(0, Math.min(failedAttempt - 1, 16));
+        long cap = Math.min(MAX_RETRY_BACKOFF_MS, BASE_RETRY_BACKOFF_MS << shift);
+        return ThreadLocalRandom.current().nextLong(1L, cap + 1L);
+    }
+
+    private static void sleepBeforeRetry(int failedAttempt) {
+        long delayMillis = computeRetryDelayMillis(failedAttempt);
+        try {
+            Thread.sleep(delayMillis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                    ErrorCode.LOCK_TIMEOUT,
+                    "Interrupted while retrying after concurrent lock set change",
+                    true
+            );
+        }
     }
 
     private LockedResources acquireAll(LockPlan plan) {

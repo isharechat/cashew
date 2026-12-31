@@ -134,6 +134,37 @@ class FlywayMigrationAndConstraintsTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void v15AddsSelectivePartialIndexesForRetentionCleanup() {
+        String refreshIndex = jdbcClient.sql("""
+                        SELECT indexdef
+                        FROM pg_indexes
+                        WHERE schemaname = 'public'
+                          AND indexname = 'idx_refresh_tokens_revoked_at'
+                        """)
+                .query(String.class)
+                .optional()
+                .orElse(null);
+        assertThat(refreshIndex)
+                .isNotNull()
+                .contains("(revoked_at)")
+                .containsIgnoringCase("WHERE (revoked_at IS NOT NULL)");
+
+        String syncIndex = jdbcClient.sql("""
+                        SELECT indexdef
+                        FROM pg_indexes
+                        WHERE schemaname = 'public'
+                          AND indexname = 'idx_sync_rounds_invalidated_at'
+                        """)
+                .query(String.class)
+                .optional()
+                .orElse(null);
+        assertThat(syncIndex)
+                .isNotNull()
+                .contains("(invalidated_at)")
+                .containsIgnoringCase("WHERE (invalidated_at IS NOT NULL)");
+    }
+
+    @Test
     void usersEmailUniquenessIsNormalizedAndCaseInsensitive() {
         jdbcClient.sql("""
                 INSERT INTO users (id, email, password_hash, nickname, is_admin)
@@ -243,7 +274,7 @@ class FlywayMigrationAndConstraintsTest extends AbstractIntegrationTest {
                     .locations("classpath:db/migration", "classpath:db/test_upgrade_migration")
                     .load();
             MigrateResult upgradeResult = upgradeFlyway.migrate();
-            assertThat(upgradeResult.migrationsExecuted).isEqualTo(6);
+            assertThat(upgradeResult.migrationsExecuted).isEqualTo(7);
             String nullable = jdbcClient.sql("SELECT is_nullable FROM information_schema.columns " +
                             "WHERE table_schema = :schema AND table_name = 'recurring_occurrence_log' " +
                             "AND column_name = 'current_transaction_id'")

@@ -13,7 +13,9 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -26,6 +28,7 @@ public class AuthService {
 
     public static final Pattern SIMPLE_EMAIL_PATTERN =
             Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
+    private static final int MAX_CONCURRENT_PASSWORD_RETRIES = 3;
 
     private final UserRepository userRepository;
     private final RefreshTokenRepository refreshTokenRepository;
@@ -36,6 +39,7 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final CashewProperties properties;
     private final Clock clock;
+    private final TransactionTemplate transactionTemplate;
     private final String dummyPasswordHash;
 
     public AuthService(
@@ -47,7 +51,8 @@ public class AuthService {
             JwtTokenService jwtTokenService,
             PasswordEncoder passwordEncoder,
             CashewProperties properties,
-            Clock clock
+            Clock clock,
+            PlatformTransactionManager transactionManager
     ) {
         this.userRepository = userRepository;
         this.refreshTokenRepository = refreshTokenRepository;
@@ -58,10 +63,10 @@ public class AuthService {
         this.passwordEncoder = passwordEncoder;
         this.properties = properties;
         this.clock = clock;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.dummyPasswordHash = passwordEncoder.encode("cashew-dummy-timing-guard");
     }
 
-    @Transactional
     public AuthDtos.AuthRegisterResponse register(AuthDtos.RegisterRequest request) {
         String normalizedEmail = normalizeAndValidateEmail(request.email());
         String nickname = request.nickname().trim();
@@ -79,99 +84,110 @@ public class AuthService {
                     "Registration requires a valid invite code");
         }
 
-        // Compute slow password hash BEFORE acquiring any database row locks
+        // Compute slow password hash BEFORE opening any database transaction or row locks
         String passwordHash = passwordEncoder.encode(request.password());
+        String inviteCode = rawInviteCode;
 
-        userRepository.applyLockTimeout();
-        Instant now = clock.instant();
-        RegistrationInviteRecord usedInvite = null;
-        if (rawInviteCode != null) {
-            usedInvite = validateAndLockInvite(rawInviteCode, now);
-        }
+        return transactionTemplate.execute(status -> {
+            userRepository.applyLockTimeout();
+            Instant now = clock.instant();
+            RegistrationInviteRecord usedInvite = null;
+            if (inviteCode != null) {
+                usedInvite = validateAndLockInvite(inviteCode, now);
+            }
 
-        if (userRepository.findByNormalizedEmail(normalizedEmail).isPresent()) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.AUTH_EMAIL_ALREADY_EXISTS,
-                    "Email is already registered");
-        }
+            if (userRepository.findByNormalizedEmail(normalizedEmail).isPresent()) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.AUTH_EMAIL_ALREADY_EXISTS,
+                        "Email is already registered");
+            }
 
-        UserRecord createdUser;
-        try {
-            createdUser = userRepository.insertUserWithSeqCounter(
-                    UUID.randomUUID(),
-                    normalizedEmail,
-                    passwordHash,
-                    nickname,
-                    false,
-                    now
+            UserRecord createdUser;
+            try {
+                createdUser = userRepository.insertUserWithSeqCounter(
+                        UUID.randomUUID(),
+                        normalizedEmail,
+                        passwordHash,
+                        nickname,
+                        false,
+                        now
+                );
+            } catch (DataIntegrityViolationException ex) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.AUTH_EMAIL_ALREADY_EXISTS,
+                        "Email is already registered");
+            }
+
+            if (usedInvite != null) {
+                inviteRepository.incrementUsedCount(usedInvite.id());
+            }
+
+            LedgerDtos.LedgerSummaryDto initialLedger = initialLedgerSeeder.seedInitialDailyLedger(createdUser, now);
+            AppMeta meta = appMetaRepository.getMeta();
+            IssuedTokens tokens = issueSessionTokens(createdUser, meta, now);
+
+            return new AuthDtos.AuthRegisterResponse(
+                    tokens.accessToken(),
+                    tokens.refreshToken(),
+                    "Bearer",
+                    properties.auth().accessTokenTtlSeconds(),
+                    meta.instanceId(),
+                    Uint64Strings.format(meta.syncEpoch()),
+                    Uint64Strings.format(meta.authEpoch()),
+                    toUserProfileDto(createdUser),
+                    initialLedger
             );
-        } catch (DataIntegrityViolationException ex) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.AUTH_EMAIL_ALREADY_EXISTS,
-                    "Email is already registered");
-        }
-
-        if (usedInvite != null) {
-            inviteRepository.incrementUsedCount(usedInvite.id());
-        }
-
-        LedgerDtos.LedgerSummaryDto initialLedger = initialLedgerSeeder.seedInitialDailyLedger(createdUser, now);
-        AppMeta meta = appMetaRepository.getMeta();
-        IssuedTokens tokens = issueSessionTokens(createdUser, meta, now);
-
-        return new AuthDtos.AuthRegisterResponse(
-                tokens.accessToken(),
-                tokens.refreshToken(),
-                "Bearer",
-                properties.auth().accessTokenTtlSeconds(),
-                meta.instanceId(),
-                Uint64Strings.format(meta.syncEpoch()),
-                Uint64Strings.format(meta.authEpoch()),
-                toUserProfileDto(createdUser),
-                initialLedger
-        );
+        });
     }
 
-    @Transactional
     public AuthDtos.AuthTokenResponse login(AuthDtos.LoginRequest request) {
         String normalizedEmail = request.email() != null
                 ? request.email().trim().toLowerCase(Locale.ROOT)
                 : "";
-        UserRecord candidate = userRepository.findByNormalizedEmail(normalizedEmail).orElse(null);
-        if (candidate == null) {
-            safeMatches(request.password(), dummyPasswordHash);
-            throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                    "Invalid email or password");
-        }
-        if (!safeMatches(request.password(), candidate.passwordHash())) {
-            throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                    "Invalid email or password");
-        }
+        String rawPassword = request.password();
+        for (int attempt = 1; attempt <= MAX_CONCURRENT_PASSWORD_RETRIES; attempt++) {
+            UserRecord candidate = userRepository.findByNormalizedEmail(normalizedEmail).orElse(null);
+            if (candidate == null) {
+                safeMatches(rawPassword, dummyPasswordHash);
+                throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                        "Invalid email or password");
+            }
+            if (!safeMatches(rawPassword, candidate.passwordHash())) {
+                throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                        "Invalid email or password");
+            }
 
-        // Lock user row AFTER slow password verification and recheck hash/tokenVersion
-        // so concurrent changePassword() cannot race and leave a newly minted token unrevoked.
-        userRepository.applyLockTimeout();
-        UserRecord user = userRepository.findByIdForUpdate(candidate.id())
-                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                        "Invalid email or password"));
-        if (!user.passwordHash().equals(candidate.passwordHash())
-                && !safeMatches(request.password(), user.passwordHash())) {
-            throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                    "Invalid email or password");
+            // Lock user row in a short transaction AFTER slow password verification and recheck
+            // hash/tokenVersion so concurrent changePassword() cannot leave a newly minted token unrevoked.
+            AuthDtos.AuthTokenResponse response = transactionTemplate.execute(status -> {
+                userRepository.applyLockTimeout();
+                UserRecord user = userRepository.findByIdForUpdate(candidate.id())
+                        .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                                "Invalid email or password"));
+                if (!user.passwordHash().equals(candidate.passwordHash())) {
+                    // Hash changed concurrently after verification; retry outside the transaction.
+                    return null;
+                }
+
+                Instant now = clock.instant();
+                AppMeta meta = appMetaRepository.getMeta();
+                IssuedTokens tokens = issueSessionTokens(user, meta, now);
+
+                return new AuthDtos.AuthTokenResponse(
+                        tokens.accessToken(),
+                        tokens.refreshToken(),
+                        "Bearer",
+                        properties.auth().accessTokenTtlSeconds(),
+                        meta.instanceId(),
+                        Uint64Strings.format(meta.syncEpoch()),
+                        Uint64Strings.format(meta.authEpoch()),
+                        toUserProfileDto(user)
+                );
+            });
+            if (response != null) {
+                return response;
+            }
         }
-
-        Instant now = clock.instant();
-        AppMeta meta = appMetaRepository.getMeta();
-        IssuedTokens tokens = issueSessionTokens(user, meta, now);
-
-        return new AuthDtos.AuthTokenResponse(
-                tokens.accessToken(),
-                tokens.refreshToken(),
-                "Bearer",
-                properties.auth().accessTokenTtlSeconds(),
-                meta.instanceId(),
-                Uint64Strings.format(meta.syncEpoch()),
-                Uint64Strings.format(meta.authEpoch()),
-                toUserProfileDto(user)
-        );
+        throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, ErrorCode.LOCK_TIMEOUT,
+                "Credentials changed repeatedly during sign-in, please retry", true);
     }
 
     @Transactional
@@ -238,38 +254,45 @@ public class AuthService {
         );
     }
 
-    @Transactional
     public AuthDtos.ChangePasswordResponse changePassword(
             AuthenticatedUser actor,
             AuthDtos.ChangePasswordRequest request
     ) {
-        UserRecord candidate = userRepository.findById(actor.user().id())
-                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                        "Authenticated user no longer exists"));
+        UUID userId = actor.user().id();
+        for (int attempt = 1; attempt <= MAX_CONCURRENT_PASSWORD_RETRIES; attempt++) {
+            UserRecord candidate = userRepository.findById(userId)
+                    .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                            "Authenticated user no longer exists"));
 
-        if (!safeMatches(request.currentPassword(), candidate.passwordHash())) {
-            throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                    "Current password is incorrect");
+            // Both slow BCrypt operations happen BEFORE opening the short write transaction.
+            if (!safeMatches(request.currentPassword(), candidate.passwordHash())) {
+                throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                        "Current password is incorrect");
+            }
+            String newHash = passwordEncoder.encode(request.newPassword());
+
+            // Lock user row BEFORE updating hash/token_version and revoking refresh tokens
+            Boolean changed = transactionTemplate.execute(status -> {
+                userRepository.applyLockTimeout();
+                UserRecord user = userRepository.findByIdForUpdate(userId)
+                        .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
+                                "Authenticated user no longer exists"));
+                if (!user.passwordHash().equals(candidate.passwordHash())) {
+                    // Password hash changed concurrently after verification; retry outside the transaction.
+                    return Boolean.FALSE;
+                }
+
+                Instant now = clock.instant();
+                userRepository.updatePasswordHashAndBumpTokenVersion(user.id(), newHash, now);
+                refreshTokenRepository.revokeAllActiveByUserId(user.id(), now);
+                return Boolean.TRUE;
+            });
+            if (Boolean.TRUE.equals(changed)) {
+                return new AuthDtos.ChangePasswordResponse(true, true);
+            }
         }
-
-        String newHash = passwordEncoder.encode(request.newPassword());
-
-        // Lock user row BEFORE updating hash/token_version and revoking refresh tokens
-        userRepository.applyLockTimeout();
-        UserRecord user = userRepository.findByIdForUpdate(candidate.id())
-                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                        "Authenticated user no longer exists"));
-        if (!user.passwordHash().equals(candidate.passwordHash())
-                && !safeMatches(request.currentPassword(), user.passwordHash())) {
-            throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS,
-                    "Current password is incorrect");
-        }
-
-        Instant now = clock.instant();
-        userRepository.updatePasswordHashAndBumpTokenVersion(user.id(), newHash, now);
-        refreshTokenRepository.revokeAllActiveByUserId(user.id(), now);
-
-        return new AuthDtos.ChangePasswordResponse(true, true);
+        throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, ErrorCode.LOCK_TIMEOUT,
+                "Password changed repeatedly, please retry", true);
     }
 
     private boolean safeMatches(String rawPassword, String encodedHash) {
