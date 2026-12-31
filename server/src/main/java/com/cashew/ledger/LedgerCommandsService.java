@@ -11,6 +11,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
@@ -20,6 +21,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Online ledger commands for Clear Transactions, Delete Preview, and Migrate Ledger (docs/design.md §6.5 & §7.4).
@@ -28,6 +30,7 @@ import java.util.*;
 public class LedgerCommandsService {
 
     private final JdbcClient db;
+    private final JdbcTemplate jdbcTemplate;
     private final TransactionRepository transactions;
     private final AppMetaRepository meta;
     private final WriteTransactionLockOrderer locks;
@@ -36,6 +39,7 @@ public class LedgerCommandsService {
 
     public LedgerCommandsService(
             JdbcClient db,
+            JdbcTemplate jdbcTemplate,
             TransactionRepository transactions,
             AppMetaRepository meta,
             WriteTransactionLockOrderer locks,
@@ -43,6 +47,7 @@ public class LedgerCommandsService {
             Clock clock
     ) {
         this.db = db;
+        this.jdbcTemplate = jdbcTemplate;
         this.transactions = transactions;
         this.meta = meta;
         this.locks = locks;
@@ -203,23 +208,30 @@ public class LedgerCommandsService {
             Instant now = clock.instant();
             String ledgerName = findLedgerName(ledgerId);
 
-            // Soft-delete all active scope='ledger' transactions
+            // Soft-delete all active scope='ledger' transactions in a single seq block + batch update
             List<UUID> txIds = db.sql("""
                     SELECT id FROM transactions
                     WHERE scope = 'ledger' AND ledger_id = :lid AND deleted_at IS NULL
                     ORDER BY id ASC
                     """).param("lid", ledgerId).query(UUID.class).list();
 
-            for (UUID txId : txIds) {
-                long seq = locked.incrementLedgerSeq(ledgerId, now);
-                db.sql("""
+            if (!txIds.isEmpty()) {
+                long seqStart = locked.reserveLedgerSeqBlock(ledgerId, txIds.size(), now);
+                AtomicLong nextSeq = new AtomicLong(seqStart);
+                Timestamp tsNow = Timestamp.from(now);
+                jdbcTemplate.batchUpdate("""
                         UPDATE transactions
-                        SET deleted_at = :now, updated_at = :now, last_seq = :seq
-                        WHERE id = :id
-                        """).param("now", Timestamp.from(now)).param("seq", seq).param("id", txId).update();
+                        SET deleted_at = ?, updated_at = ?, last_seq = ?
+                        WHERE id = ?
+                        """, txIds, 500, (ps, txId) -> {
+                    ps.setTimestamp(1, tsNow);
+                    ps.setTimestamp(2, tsNow);
+                    ps.setLong(3, nextSeq.getAndIncrement());
+                    ps.setObject(4, txId);
+                });
             }
 
-            // Unlink operator's personal transfers linked to this ledger
+            // Unlink operator's personal transfers linked to this ledger in a single seq block + batch update
             List<UUID> transferIds = db.sql("""
                     SELECT id FROM transactions
                     WHERE scope = 'user' AND type = 'transfer'
@@ -227,14 +239,20 @@ public class LedgerCommandsService {
                     ORDER BY id ASC
                     """).param("uid", actor).param("lid", ledgerId).query(UUID.class).list();
 
-            for (UUID txId : transferIds) {
-                long userSeq = locked.incrementUserSeq(actor, now);
-                db.sql("""
+            if (!transferIds.isEmpty()) {
+                long seqStart = locked.reserveUserSeqBlock(actor, transferIds.size(), now);
+                AtomicLong nextSeq = new AtomicLong(seqStart);
+                Timestamp tsNow = Timestamp.from(now);
+                jdbcTemplate.batchUpdate("""
                         UPDATE transactions
-                        SET ledger_id = NULL, detached_ledger_name = :lname, updated_at = :now, last_seq = :seq
-                        WHERE id = :id
-                        """).param("lname", ledgerName).param("now", Timestamp.from(now))
-                        .param("seq", userSeq).param("id", txId).update();
+                        SET ledger_id = NULL, detached_ledger_name = ?, updated_at = ?, last_seq = ?
+                        WHERE id = ?
+                        """, transferIds, 500, (ps, txId) -> {
+                    ps.setString(1, ledgerName);
+                    ps.setTimestamp(2, tsNow);
+                    ps.setLong(3, nextSeq.getAndIncrement());
+                    ps.setObject(4, txId);
+                });
             }
 
             // Increment account_balance_version for all affected accounts
@@ -308,8 +326,8 @@ public class LedgerCommandsService {
         int transfers = countOperatorLinkedTransfers(sourceLedgerId, actor);
         int tasks = db.sql("""
                 SELECT COUNT(*) FROM recurring_tasks
-                WHERE user_id = :uid AND ledger_id = :lid AND deleted_at IS NULL AND enabled = TRUE
-                """).param("uid", actor).param("lid", sourceLedgerId).query(Integer.class).single();
+                WHERE ledger_id = :lid AND deleted_at IS NULL AND enabled = TRUE
+                """).param("lid", sourceLedgerId).query(Integer.class).single();
 
         CategoryMappingPlan catPlan = computeCategoryMappingPlan(sourceLedgerId, targetLedgerId);
 
@@ -430,38 +448,44 @@ public class LedgerCommandsService {
             Map<UUID, UUID> txIdMap = new HashMap<>();
             int updatedOccurrenceLogs = 0;
 
-            for (MigrateTxRow tx : srcTxns) {
-                UUID newId = UUID.randomUUID();
-                txIdMap.put(tx.id(), newId);
+            if (!srcTxns.isEmpty()) {
+                long srcSeqStart = locked.reserveLedgerSeqBlock(sourceLedgerId, srcTxns.size(), now);
+                long tgtSeqStart = locked.reserveLedgerSeqBlock(targetLedgerId, srcTxns.size(), now);
+                long nextSrcSeq = srcSeqStart;
+                long nextTgtSeq = tgtSeqStart;
 
-                // Check import_source_id uniqueness conflict in target ledger
-                if (tx.importSourceId() != null && !tx.importSourceId().isBlank()) {
-                    Boolean exists = db.sql("""
-                            SELECT EXISTS (
-                                SELECT 1 FROM transactions
-                                WHERE scope = 'ledger' AND ledger_id = :tgt AND import_source_id = :imp
-                            )
-                            """).param("tgt", targetLedgerId).param("imp", tx.importSourceId())
-                            .query(Boolean.class).single();
-                    if (Boolean.TRUE.equals(exists)) {
+                Set<String> targetImportSourceIds = new HashSet<>(db.sql("""
+                        SELECT import_source_id FROM transactions
+                        WHERE scope = 'ledger' AND ledger_id = :tgt AND import_source_id IS NOT NULL
+                        """).param("tgt", targetLedgerId).query(String.class).list());
+
+                record PreparedMigration(MigrateTxRow src, UUID newId, UUID newCatId, UUID newOrigId, long srcSeq, long tgtSeq) {}
+                List<PreparedMigration> prepared = new ArrayList<>(srcTxns.size());
+                for (MigrateTxRow tx : srcTxns) {
+                    if (tx.importSourceId() != null && !tx.importSourceId().isBlank()
+                            && !targetImportSourceIds.add(tx.importSourceId())) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CSV_DUPLICATE_KEY_FIELD_MISMATCH,
                                 "Target ledger already contains import_source_id: " + tx.importSourceId());
                     }
+                    UUID newId = UUID.randomUUID();
+                    txIdMap.put(tx.id(), newId);
+                    UUID newCatId = tx.categoryId() == null ? null : catIdMap.get(tx.categoryId());
+                    UUID newOrigId = tx.originalTransactionId() == null ? null : txIdMap.get(tx.originalTransactionId());
+                    prepared.add(new PreparedMigration(tx, newId, newCatId, newOrigId, nextSrcSeq++, nextTgtSeq++));
                 }
 
-                UUID newCatId = tx.categoryId() == null ? null : catIdMap.get(tx.categoryId());
-                UUID newOrigId = tx.originalTransactionId() == null ? null : txIdMap.get(tx.originalTransactionId());
+                Timestamp tsNow = Timestamp.from(now);
+                jdbcTemplate.batchUpdate("""
+                        UPDATE transactions SET deleted_at = ?, updated_at = ?, last_seq = ?
+                        WHERE id = ?
+                        """, prepared, 500, (ps, item) -> {
+                    ps.setTimestamp(1, tsNow);
+                    ps.setTimestamp(2, tsNow);
+                    ps.setLong(3, item.srcSeq());
+                    ps.setObject(4, item.src().id());
+                });
 
-                // Soft-delete source tx
-                long srcSeq = locked.incrementLedgerSeq(sourceLedgerId, now);
-                db.sql("""
-                        UPDATE transactions SET deleted_at = :now, updated_at = :now, last_seq = :seq
-                        WHERE id = :id
-                        """).param("now", Timestamp.from(now)).param("seq", srcSeq).param("id", tx.id()).update();
-
-                // Insert migrated tx into target ledger
-                long tgtSeq = locked.incrementLedgerSeq(targetLedgerId, now);
-                db.sql("""
+                jdbcTemplate.batchUpdate("""
                         INSERT INTO transactions (
                             id, scope, owner_user_id, ledger_id, author_detached, type, amount_cent,
                             account_id, to_account_id, category_id, original_transaction_id,
@@ -469,42 +493,45 @@ public class LedgerCommandsService {
                             note, source, import_source_id, biz_date, biz_time,
                             created_by, created_at, updated_at, deleted_at, last_seq
                         ) VALUES (
-                            :id, 'ledger', :owner, :tgt, FALSE, :type, :amt,
-                            :acc, NULL, :cat, :orig,
-                            :rtask, :pocc, :splan,
-                            :note, :source, :imp, :bdate, :btime,
-                            :cby, :catTs, :now, NULL, :seq
+                            ?, 'ledger', ?, ?, FALSE, ?, ?,
+                            ?, NULL, ?, ?,
+                            ?, ?, ?,
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?, NULL, ?
                         )
-                        """)
-                        .param("id", newId)
-                        .param("owner", tx.ownerUserId())
-                        .param("tgt", targetLedgerId)
-                        .param("type", tx.type())
-                        .param("amt", tx.amountCent())
-                        .param("acc", tx.accountId())
-                        .param("cat", newCatId)
-                        .param("orig", newOrigId)
-                        .param("rtask", tx.recurringTaskId())
-                        .param("pocc", tx.plannedOccurrence() == null ? null : Date.valueOf(tx.plannedOccurrence()))
-                        .param("splan", tx.savingPlanId())
-                        .param("note", tx.note())
-                        .param("source", tx.source())
-                        .param("imp", tx.importSourceId())
-                        .param("bdate", Date.valueOf(tx.bizDate()))
-                        .param("btime", tx.bizTime())
-                        .param("cby", tx.createdBy())
-                        .param("catTs", Timestamp.from(tx.createdAt()))
-                        .param("now", Timestamp.from(now))
-                        .param("seq", tgtSeq)
-                        .update();
+                        """, prepared, 500, (ps, item) -> {
+                    MigrateTxRow tx = item.src();
+                    ps.setObject(1, item.newId());
+                    ps.setObject(2, tx.ownerUserId());
+                    ps.setObject(3, targetLedgerId);
+                    ps.setString(4, tx.type());
+                    ps.setLong(5, tx.amountCent());
+                    ps.setObject(6, tx.accountId());
+                    ps.setObject(7, item.newCatId());
+                    ps.setObject(8, item.newOrigId());
+                    ps.setObject(9, tx.recurringTaskId());
+                    ps.setDate(10, tx.plannedOccurrence() == null ? null : Date.valueOf(tx.plannedOccurrence()));
+                    ps.setObject(11, tx.savingPlanId());
+                    ps.setString(12, tx.note());
+                    ps.setString(13, tx.source());
+                    ps.setString(14, tx.importSourceId());
+                    ps.setDate(15, Date.valueOf(tx.bizDate()));
+                    ps.setString(16, tx.bizTime());
+                    ps.setObject(17, tx.createdBy());
+                    ps.setTimestamp(18, Timestamp.from(tx.createdAt()));
+                    ps.setTimestamp(19, tsNow);
+                    ps.setLong(20, item.tgtSeq());
+                });
 
-                // Update recurring_occurrence_log pointer if present
-                int occUpdated = db.sql("""
-                        UPDATE recurring_occurrence_log
-                        SET current_transaction_id = :newId
-                        WHERE current_transaction_id = :oldId
-                        """).param("newId", newId).param("oldId", tx.id()).update();
-                updatedOccurrenceLogs += occUpdated;
+                for (PreparedMigration item : prepared) {
+                    if (item.src().recurringTaskId() != null) {
+                        updatedOccurrenceLogs += db.sql("""
+                                UPDATE recurring_occurrence_log
+                                SET current_transaction_id = :newId
+                                WHERE current_transaction_id = :oldId
+                                """).param("newId", item.newId()).param("oldId", item.src().id()).update();
+                    }
+                }
             }
 
             // 3. Repoint ONLY operator's personal transfers linked to source ledger -> target ledger
@@ -514,14 +541,20 @@ public class LedgerCommandsService {
                       AND owner_user_id = :uid AND ledger_id = :src AND deleted_at IS NULL
                     ORDER BY id ASC
                     """).param("uid", actor).param("src", sourceLedgerId).query(UUID.class).list();
-            for (UUID txId : opTransfers) {
-                long uSeq = locked.incrementUserSeq(actor, now);
-                db.sql("""
+            if (!opTransfers.isEmpty()) {
+                long uSeqStart = locked.reserveUserSeqBlock(actor, opTransfers.size(), now);
+                AtomicLong nextUSeq = new AtomicLong(uSeqStart);
+                Timestamp tsNow = Timestamp.from(now);
+                jdbcTemplate.batchUpdate("""
                         UPDATE transactions
-                        SET ledger_id = :tgt, detached_ledger_name = NULL, updated_at = :now, last_seq = :seq
-                        WHERE id = :id
-                        """).param("tgt", targetLedgerId).param("now", Timestamp.from(now))
-                        .param("seq", uSeq).param("id", txId).update();
+                        SET ledger_id = ?, detached_ledger_name = NULL, detached_at = NULL, updated_at = ?, last_seq = ?
+                        WHERE id = ?
+                        """, opTransfers, 500, (ps, txId) -> {
+                    ps.setObject(1, targetLedgerId);
+                    ps.setTimestamp(2, tsNow);
+                    ps.setLong(3, nextUSeq.getAndIncrement());
+                    ps.setObject(4, txId);
+                });
             }
 
             // 4. Pause ALL active recurring tasks targeting source ledger across all members (§7.4)
@@ -545,22 +578,30 @@ public class LedgerCommandsService {
                         """).param("now", Timestamp.from(now)).param("seq", uSeq).param("id", t.id()).update();
             }
 
-            // 4b. Merge bound personal accounts from source ledger into target ledger (Q15)
-            db.sql("""
-                    INSERT INTO ledger_accounts (ledger_id, account_id, bound_by_user_id, created_at)
-                    SELECT :tgt, la.account_id, la.bound_by_user_id, :now
-                    FROM ledger_accounts la
-                    JOIN accounts a ON a.id = la.account_id
-                    WHERE la.ledger_id = :src
-                      AND a.user_id = :actor
-                      AND a.deleted_at IS NULL
-                    ON CONFLICT (ledger_id, account_id) DO NOTHING
-                    """)
-                    .param("tgt", targetLedgerId)
-                    .param("src", sourceLedgerId)
-                    .param("actor", actor)
-                    .param("now", Timestamp.from(now))
-                    .update();
+            // 4b. Auto-merge active bound personal accounts ONLY when target ledger is also solo (1 active member)
+            // so migrating from a private solo ledger into a shared ledger never silently exposes personal accounts.
+            int targetActiveMembers = db.sql("""
+                    SELECT COUNT(*) FROM ledger_members
+                    WHERE ledger_id = :tgt AND status = 'active'
+                    """).param("tgt", targetLedgerId).query(Integer.class).single();
+            if (targetActiveMembers <= 1) {
+                db.sql("""
+                        INSERT INTO ledger_accounts (ledger_id, account_id, bound_by_user_id, created_at)
+                        SELECT :tgt, la.account_id, la.bound_by_user_id, :now
+                        FROM ledger_accounts la
+                        JOIN accounts a ON a.id = la.account_id
+                        WHERE la.ledger_id = :src
+                          AND a.user_id = :actor
+                          AND a.deleted_at IS NULL
+                          AND a.archived_at IS NULL
+                        ON CONFLICT (ledger_id, account_id) DO NOTHING
+                        """)
+                        .param("tgt", targetLedgerId)
+                        .param("src", sourceLedgerId)
+                        .param("actor", actor)
+                        .param("now", Timestamp.from(now))
+                        .update();
+            }
 
             // 5. Increment versions & source content_epoch
             long srcNewVer = srcMember.ledgerVersion() + 1;
@@ -594,6 +635,7 @@ public class LedgerCommandsService {
     }
 
     private record CatRow(UUID id, String kind, UUID parentId, String name, String icon, int sort, Instant archivedAt) {}
+    private record CategoryPathKey(String kind, String parentName, String name) {}
     private record CategoryMappingPlan(int toCreateCount, int toUnarchiveCount) {}
     private record MigrateTxRow(
             UUID id, UUID ownerUserId, String type, long amountCent, UUID accountId, UUID categoryId,
@@ -639,10 +681,10 @@ public class LedgerCommandsService {
         List<CatRow> tgtCats = loadLedgerCategories(targetLedgerId);
         Map<UUID, CatRow> tgtById = new HashMap<>();
         for (CatRow c : tgtCats) tgtById.put(c.id(), c);
-        Map<String, CatRow> tgtByKey = new HashMap<>();
+        Map<CategoryPathKey, CatRow> tgtByKey = new HashMap<>();
         for (CatRow c : tgtCats) {
-            String pName = c.parentId() == null ? "" : (tgtById.get(c.parentId()) == null ? "" : tgtById.get(c.parentId()).name());
-            tgtByKey.put(c.kind() + "|" + pName + "|" + c.name(), c);
+            String pName = c.parentId() == null ? null : (tgtById.get(c.parentId()) == null ? null : tgtById.get(c.parentId()).name());
+            tgtByKey.put(new CategoryPathKey(c.kind(), pName, c.name()), c);
         }
 
         int createCount = 0;
@@ -650,8 +692,8 @@ public class LedgerCommandsService {
         for (UUID id : neededIds) {
             CatRow c = srcById.get(id);
             if (c == null) continue;
-            String pName = c.parentId() == null ? "" : (srcById.get(c.parentId()) == null ? "" : srcById.get(c.parentId()).name());
-            CatRow match = tgtByKey.get(c.kind() + "|" + pName + "|" + c.name());
+            String pName = c.parentId() == null ? null : (srcById.get(c.parentId()) == null ? null : srcById.get(c.parentId()).name());
+            CatRow match = tgtByKey.get(new CategoryPathKey(c.kind(), pName, c.name()));
             if (match == null) {
                 createCount++;
             } else if (match.archivedAt() != null) {
@@ -689,10 +731,10 @@ public class LedgerCommandsService {
         List<CatRow> tgtCats = loadLedgerCategories(targetLedgerId);
         Map<UUID, CatRow> tgtById = new HashMap<>();
         for (CatRow c : tgtCats) tgtById.put(c.id(), c);
-        Map<String, CatRow> tgtByKey = new HashMap<>();
+        Map<CategoryPathKey, CatRow> tgtByKey = new HashMap<>();
         for (CatRow c : tgtCats) {
-            String pName = c.parentId() == null ? "" : (tgtById.get(c.parentId()) == null ? "" : tgtById.get(c.parentId()).name());
-            tgtByKey.put(c.kind() + "|" + pName + "|" + c.name(), c);
+            String pName = c.parentId() == null ? null : (tgtById.get(c.parentId()) == null ? null : tgtById.get(c.parentId()).name());
+            tgtByKey.put(new CategoryPathKey(c.kind(), pName, c.name()), c);
         }
 
         int created = 0;
@@ -704,11 +746,15 @@ public class LedgerCommandsService {
                 .toList();
 
         for (CatRow c : ordered) {
-            String pName = c.parentId() == null ? "" : (srcById.get(c.parentId()) == null ? "" : srcById.get(c.parentId()).name());
-            String key = c.kind() + "|" + pName + "|" + c.name();
+            String pName = c.parentId() == null ? null : (srcById.get(c.parentId()) == null ? null : srcById.get(c.parentId()).name());
+            CategoryPathKey key = new CategoryPathKey(c.kind(), pName, c.name());
             CatRow match = tgtByKey.get(key);
             if (match != null) {
-                if (match.archivedAt() != null && unarchiveMatching) {
+                if (match.archivedAt() != null) {
+                    if (!unarchiveMatching) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CATEGORY_ARCHIVED,
+                                "Matching target category is archived: " + c.name());
+                    }
                     long seq = locked.incrementLedgerSeq(targetLedgerId, now);
                     db.sql("UPDATE categories SET archived_at = NULL, updated_at = :now, last_seq = :seq WHERE id = :id")
                             .param("now", Timestamp.from(now)).param("seq", seq).param("id", match.id()).update();
@@ -787,17 +833,19 @@ public class LedgerCommandsService {
     }
 
     private int countAffectedAccountsInLedger(UUID ledgerId) {
-        return db.sql("""
-                SELECT COUNT(DISTINCT account_id) FROM transactions
-                WHERE scope = 'ledger' AND ledger_id = :lid AND deleted_at IS NULL AND account_id IS NOT NULL
-                """).param("lid", ledgerId).query(Integer.class).single();
+        return findAffectedAccountIds(ledgerId).size();
     }
 
     private List<UUID> findAffectedAccountIds(UUID ledgerId) {
         return db.sql("""
-                SELECT DISTINCT account_id FROM transactions
-                WHERE scope = 'ledger' AND ledger_id = :lid AND deleted_at IS NULL AND account_id IS NOT NULL
-                ORDER BY account_id ASC
+                SELECT DISTINCT aid FROM (
+                    SELECT account_id AS aid FROM transactions
+                    WHERE scope = 'ledger' AND ledger_id = :lid AND deleted_at IS NULL AND account_id IS NOT NULL
+                    UNION
+                    SELECT to_account_id AS aid FROM transactions
+                    WHERE scope = 'ledger' AND ledger_id = :lid AND deleted_at IS NULL AND to_account_id IS NOT NULL
+                ) affected
+                ORDER BY aid ASC
                 """).param("lid", ledgerId).query(UUID.class).list();
     }
 

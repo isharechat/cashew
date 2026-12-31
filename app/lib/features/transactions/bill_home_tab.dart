@@ -9,23 +9,20 @@ import '../auth/cashew_app_controller.dart';
 import 'bill_detail_sheet.dart';
 import 'date_picker_sheet.dart';
 
-/// 1:1 Figma restoration of `01 账单首页` (`3:121`), `01B 按月` (`10:2189`),
-/// and `01C 按年` (`10:2413`).
-class BillHomeTabView extends StatelessWidget {
-  const BillHomeTabView({
+/// Top header bar of the bill home tab, pinned above the pull-to-refresh area.
+class BillHomeTopBar extends StatelessWidget {
+  const BillHomeTopBar({
     super.key,
     required this.controller,
     required this.onOpenSearch,
     required this.onOpenStats,
     required this.onOpenProfile,
-    required this.onOpenLedgers,
   });
 
   final CashewAppController controller;
   final VoidCallback onOpenSearch;
   final VoidCallback onOpenStats;
   final VoidCallback onOpenProfile;
-  final VoidCallback onOpenLedgers;
 
   String _datePillText() {
     switch (controller.billViewMode) {
@@ -35,17 +32,6 @@ class BillHomeTabView extends StatelessWidget {
         return '${controller.billSelectedYear}/${controller.billSelectedMonth.toString().padLeft(2, '0')}';
       case BillViewMode.year:
         return '${controller.billSelectedYear}年';
-    }
-  }
-
-  (String balanceLabel, String incomeLabel, String expenseLabel) _heroLabels() {
-    switch (controller.billViewMode) {
-      case BillViewMode.all:
-        return ('总结余', '总收入', '总支出');
-      case BillViewMode.month:
-        return ('月结余', '月收入', '月支出');
-      case BillViewMode.year:
-        return ('年结余', '年收入', '年支出');
     }
   }
 
@@ -68,16 +54,192 @@ class BillHomeTabView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.cashewColors;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final headerPillBorder = isDark
+        ? Border.all(color: colors.borderHairline, width: 1)
+        : null;
+    // Top Header Bar: [全部 ▾] ... [🔍 | 📊]  [👤]
+    return Row(
+      children: [
+        InkWell(
+          key: const Key('bill_date_pill'),
+          onTap: () => _openDatePicker(context),
+          borderRadius: BorderRadius.circular(CashewRadius.pill),
+          child: Container(
+            height: 42,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            decoration: BoxDecoration(
+              color: colors.surfaceCard,
+              borderRadius: BorderRadius.circular(CashewRadius.pill),
+              border: headerPillBorder,
+              boxShadow: [
+                BoxShadow(
+                  color: colors.shadowAmbient,
+                  offset: const Offset(0, 2),
+                  blurRadius: 10,
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  _datePillText(),
+                  style: CashewTypography.cjk(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: colors.ink,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.arrow_drop_down_rounded,
+                  size: 22,
+                  color: colors.ink,
+                ),
+              ],
+            ),
+          ),
+        ),
+        const Spacer(),
+        // Search + Stats combined glass pill
+        Container(
+          height: 42,
+          padding: const EdgeInsets.symmetric(horizontal: 5),
+          decoration: BoxDecoration(
+            color: colors.surfaceCard,
+            borderRadius: BorderRadius.circular(CashewRadius.pill),
+            border: headerPillBorder,
+            boxShadow: [
+              BoxShadow(
+                color: colors.shadowAmbient,
+                offset: const Offset(0, 2),
+                blurRadius: 10,
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              InkWell(
+                key: const Key('bill_search_button'),
+                onTap: onOpenSearch,
+                borderRadius: BorderRadius.circular(21),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  child: Icon(
+                    Icons.search_rounded,
+                    size: 22,
+                    color: colors.ink,
+                  ),
+                ),
+              ),
+              InkWell(
+                key: const Key('bill_stats_button'),
+                onTap: onOpenStats,
+                borderRadius: BorderRadius.circular(21),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  child: Icon(
+                    Icons.bar_chart_rounded,
+                    size: 22,
+                    color: colors.ink,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 10),
+        // Profile avatar button -> `08 我的`
+        Stack(
+          clipBehavior: Clip.none,
+          children: [
+            CashewHeaderIconButton(
+              key: const Key('bill_profile_button'),
+              icon: Icons.person_outline_rounded,
+              iconSize: 22,
+              tooltip: '我的',
+              onTap: onOpenProfile,
+            ),
+            if (controller.pendingAttentionCount > 0)
+              Positioned(
+                right: -2,
+                top: -2,
+                child: IgnorePointer(
+                  child: Container(
+                    key: const Key('shell_pending_badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.pending,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '${controller.pendingAttentionCount}',
+                      style: CashewTypography.numeric(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: isDark ? const Color(0xFF0F172A) : Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 1:1 Figma restoration of `01 账单首页` (`3:121`), `01B 按月` (`10:2189`),
+/// and `01C 按年` (`10:2413`).
+class BillHomeTabView extends StatelessWidget {
+  const BillHomeTabView({
+    super.key,
+    required this.controller,
+    required this.onOpenSearch,
+    required this.onOpenStats,
+    required this.onOpenProfile,
+    required this.onOpenLedgers,
+    this.showTopHeader = true,
+  });
+
+  final CashewAppController controller;
+  final VoidCallback onOpenSearch;
+  final VoidCallback onOpenStats;
+  final VoidCallback onOpenProfile;
+  final VoidCallback onOpenLedgers;
+  final bool showTopHeader;
+
+  (String balanceLabel, String incomeLabel, String expenseLabel) _heroLabels() {
+    switch (controller.billViewMode) {
+      case BillViewMode.all:
+        return ('总结余', '总收入', '总支出');
+      case BillViewMode.month:
+        return ('月结余', '月收入', '月支出');
+      case BillViewMode.year:
+        return ('年结余', '年收入', '年支出');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
     final ledger = controller.selectedLedger;
     final txns = controller.filteredLedgerTransactions;
     final summary = controller.periodSummary(txns);
     final (balLabel, incLabel, expLabel) = _heroLabels();
     final hasLedgers = controller.visibleLedgers.isNotEmpty;
-
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final headerPillBorder = isDark
-        ? Border.all(color: colors.borderHairline, width: 1)
-        : null;
 
     return BillDaySliver(
       controller: controller,
@@ -86,149 +248,15 @@ class BillHomeTabView extends StatelessWidget {
       header: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Top Header Bar: [全部 ▾] ... [🔍 | 📊]  [👤]
-          Row(
-            children: [
-              InkWell(
-                key: const Key('bill_date_pill'),
-                onTap: () => _openDatePicker(context),
-                borderRadius: BorderRadius.circular(CashewRadius.pill),
-                child: Container(
-                  height: 42,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  decoration: BoxDecoration(
-                    color: colors.surfaceCard,
-                    borderRadius: BorderRadius.circular(CashewRadius.pill),
-                    border: headerPillBorder,
-                    boxShadow: [
-                      BoxShadow(
-                        color: colors.shadowAmbient,
-                        offset: const Offset(0, 2),
-                        blurRadius: 10,
-                      ),
-                    ],
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _datePillText(),
-                        style: CashewTypography.cjk(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w500,
-                          color: colors.ink,
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Icon(
-                        Icons.arrow_drop_down_rounded,
-                        size: 22,
-                        color: colors.ink,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const Spacer(),
-              // Search + Stats combined glass pill
-              Container(
-                height: 42,
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                decoration: BoxDecoration(
-                  color: colors.surfaceCard,
-                  borderRadius: BorderRadius.circular(CashewRadius.pill),
-                  border: headerPillBorder,
-                  boxShadow: [
-                    BoxShadow(
-                      color: colors.shadowAmbient,
-                      offset: const Offset(0, 2),
-                      blurRadius: 10,
-                    ),
-                  ],
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    InkWell(
-                      key: const Key('bill_search_button'),
-                      onTap: onOpenSearch,
-                      borderRadius: BorderRadius.circular(21),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 9,
-                        ),
-                        child: Icon(
-                          Icons.search_rounded,
-                          size: 22,
-                          color: colors.ink,
-                        ),
-                      ),
-                    ),
-                    InkWell(
-                      key: const Key('bill_stats_button'),
-                      onTap: onOpenStats,
-                      borderRadius: BorderRadius.circular(21),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 9,
-                        ),
-                        child: Icon(
-                          Icons.bar_chart_rounded,
-                          size: 22,
-                          color: colors.ink,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 10),
-              // Profile avatar button -> `08 我的`
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  CashewHeaderIconButton(
-                    key: const Key('bill_profile_button'),
-                    icon: Icons.person_outline_rounded,
-                    iconSize: 22,
-                    tooltip: '我的',
-                    onTap: onOpenProfile,
-                  ),
-                  if (controller.pendingAttentionCount > 0)
-                    Positioned(
-                      right: -2,
-                      top: -2,
-                      child: IgnorePointer(
-                        child: Container(
-                          key: const Key('shell_pending_badge'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: colors.pending,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            '${controller.pendingAttentionCount}',
-                            style: CashewTypography.numeric(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: isDark
-                                  ? const Color(0xFF0F172A)
-                                  : Colors.white,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
+          if (showTopHeader) ...[
+            BillHomeTopBar(
+              controller: controller,
+              onOpenSearch: onOpenSearch,
+              onOpenStats: onOpenStats,
+              onOpenProfile: onOpenProfile,
+            ),
+            const SizedBox(height: 16),
+          ],
 
           if (!hasLedgers)
             _ZeroLedgerCard(onOpenLedgers: onOpenLedgers)
@@ -455,9 +483,10 @@ class _BillDaySliverState extends State<BillDaySliver> {
     late final originals = {
       for (final t in controller.allTransactions) t.id: t,
     };
-    final refundedByOriginalId = BillDayGroupCard.computeRefundedTotals(
-      controller.allTransactions,
-    );
+    final refundedByOriginalId = {
+      for (final entry in controller.refundStatsByOriginalId.entries)
+        entry.key: entry.value.refundedCent,
+    };
     return SliverList.builder(
       itemCount: starts.length,
       itemBuilder: (context, index) {
@@ -471,6 +500,7 @@ class _BillDaySliverState extends State<BillDaySliver> {
             transactions: day,
             categoryById: categories,
             accountById: accounts,
+            resolveAccountName: controller.displayAccountName,
             txById: day.any((tx) => tx.originalTransactionId != null)
                 ? originals
                 : const {},
@@ -533,6 +563,7 @@ class BillDayGroupCard extends StatelessWidget {
     required this.transactions,
     required this.categoryById,
     required this.accountById,
+    this.resolveAccountName,
     required this.txById,
     this.refundedByOriginalId = const {},
     required this.todayBizDate,
@@ -547,6 +578,8 @@ class BillDayGroupCard extends StatelessWidget {
   final List<LocalTransaction> transactions;
   final Map<String, LocalCategory> categoryById;
   final Map<String, LocalAccount> accountById;
+  final String? Function(String? accountId, {String? ledgerId})?
+      resolveAccountName;
   final Map<String, LocalTransaction> txById;
   final Map<String, int> refundedByOriginalId;
   final String todayBizDate;
@@ -707,6 +740,7 @@ class BillDayGroupCard extends StatelessWidget {
                     tx: tx,
                     categoryById: categoryById,
                     accountById: accountById,
+                    resolveAccountName: resolveAccountName,
                     txById: txById,
                     refundedCent: accountId == null
                         ? (refundedByOriginalId[tx.id] ?? 0)
@@ -741,6 +775,7 @@ class BillTransactionRow extends StatelessWidget {
     required this.tx,
     required this.categoryById,
     required this.accountById,
+    this.resolveAccountName,
     this.txById = const {},
     this.refundedCent = 0,
     this.searchResult = false,
@@ -754,6 +789,8 @@ class BillTransactionRow extends StatelessWidget {
   final LocalTransaction tx;
   final Map<String, LocalCategory> categoryById;
   final Map<String, LocalAccount> accountById;
+  final String? Function(String? accountId, {String? ledgerId})?
+      resolveAccountName;
   final Map<String, LocalTransaction> txById;
   final int refundedCent;
   final bool isFuture;
@@ -830,8 +867,12 @@ class BillTransactionRow extends StatelessWidget {
     final amountPrefix = hasRefundOffset
         ? (netExpenseCent > 0 ? '-' : (netExpenseCent < 0 ? '+' : ''))
         : baseAmountPrefix;
-    final from = accountById[tx.accountId]?.name;
-    final to = accountById[tx.toAccountId]?.name;
+    final from =
+        resolveAccountName?.call(tx.accountId, ledgerId: tx.ledgerId) ??
+        accountById[tx.accountId]?.name;
+    final to =
+        resolveAccountName?.call(tx.toAccountId, ledgerId: tx.ledgerId) ??
+        accountById[tx.toAccountId]?.name;
     final accountSubtitle = switch (tx.type) {
       _ when tx.accountMasked => '他人账户',
       _ when tx.authorDetached => '已退出',

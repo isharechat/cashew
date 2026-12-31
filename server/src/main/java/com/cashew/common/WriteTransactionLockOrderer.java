@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -37,6 +38,8 @@ import java.util.function.Supplier;
 public class WriteTransactionLockOrderer {
 
     public static final int MAX_RETRIES = 3;
+    static final long BASE_RETRY_BACKOFF_MS = 25L;
+    static final long MAX_RETRY_BACKOFF_MS = 200L;
     private static final Comparator<UUID> CANONICAL_UUID_ORDER = Comparator.comparing(UUID::toString);
 
     private final JdbcClient jdbcClient;
@@ -76,9 +79,35 @@ public class WriteTransactionLockOrderer {
                             true
                     );
                 }
+                // The transaction has already rolled back and released all DB locks here.
+                sleepBeforeRetry(attempt);
             }
         }
         throw new IllegalStateException("Unreachable");
+    }
+
+    /**
+     * Bounded randomized backoff (1..exponential cap ms) used between complete transaction attempts.
+     */
+    static long computeRetryDelayMillis(int failedAttempt) {
+        int shift = Math.max(0, Math.min(failedAttempt - 1, 16));
+        long cap = Math.min(MAX_RETRY_BACKOFF_MS, BASE_RETRY_BACKOFF_MS << shift);
+        return ThreadLocalRandom.current().nextLong(1L, cap + 1L);
+    }
+
+    private static void sleepBeforeRetry(int failedAttempt) {
+        long delayMillis = computeRetryDelayMillis(failedAttempt);
+        try {
+            Thread.sleep(delayMillis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                    ErrorCode.LOCK_TIMEOUT,
+                    "Interrupted while retrying after concurrent lock set change",
+                    true
+            );
+        }
     }
 
     private LockedResources acquireAll(LockPlan plan) {
@@ -130,7 +159,14 @@ public class WriteTransactionLockOrderer {
                     .ifPresent(seq -> lockedLedgerSeqs.put(ledgerId, seq));
         }
 
-        return new LockedResources(jdbcClient, lockedAccounts, lockedUserSeqs, lockedLedgerSeqs);
+        return new LockedResources(
+                jdbcClient,
+                Set.copyOf(sortedAccountIds),
+                Set.copyOf(sortedLedgerIds),
+                lockedAccounts,
+                lockedUserSeqs,
+                lockedLedgerSeqs
+        );
     }
 
     public record LockPlan(Set<UUID> accountIds, Set<UUID> userIds, Set<UUID> ledgerIds) {
@@ -165,6 +201,8 @@ public class WriteTransactionLockOrderer {
 
     public static final class LockedResources {
         private final JdbcClient jdbcClient;
+        private final Set<UUID> plannedAccountIds;
+        private final Set<UUID> plannedLedgerIds;
         private final Map<UUID, AccountRecord> accounts;
         private final Map<UUID, Long> accountBalanceVersions;
         private final Map<UUID, Long> userSeqs;
@@ -172,11 +210,15 @@ public class WriteTransactionLockOrderer {
 
         LockedResources(
                 JdbcClient jdbcClient,
+                Set<UUID> plannedAccountIds,
+                Set<UUID> plannedLedgerIds,
                 Map<UUID, AccountRecord> accounts,
                 Map<UUID, Long> userSeqs,
                 Map<UUID, Long> ledgerSeqs
         ) {
             this.jdbcClient = jdbcClient;
+            this.plannedAccountIds = plannedAccountIds;
+            this.plannedLedgerIds = plannedLedgerIds;
             this.accounts = accounts;
             this.accountBalanceVersions = new LinkedHashMap<>();
             for (var e : accounts.entrySet()) {
@@ -188,6 +230,14 @@ public class WriteTransactionLockOrderer {
 
         public AccountRecord account(UUID accountId) {
             return accounts.get(accountId);
+        }
+
+        public boolean wasAccountPlanned(UUID accountId) {
+            return plannedAccountIds.contains(accountId);
+        }
+
+        public boolean wasLedgerPlanned(UUID ledgerId) {
+            return plannedLedgerIds.contains(ledgerId);
         }
 
         public boolean hasLockedAccount(UUID accountId) {

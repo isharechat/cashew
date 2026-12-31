@@ -1,7 +1,9 @@
 package com.cashew.transaction;
 
 import com.cashew.account.AccountRecord;
+import com.cashew.account.AccountRepository;
 import com.cashew.auth.AuthenticatedUser;
+import com.cashew.command.SyncMutationIdempotencyService;
 import com.cashew.common.ApiException;
 import com.cashew.common.ErrorCode;
 import com.cashew.common.TimeFormatters;
@@ -10,6 +12,9 @@ import com.cashew.common.WriteTransactionLockOrderer;
 import com.cashew.ledger.LedgerAccountService;
 import com.cashew.meta.AppMeta;
 import com.cashew.meta.AppMetaRepository;
+import com.cashew.savingplan.SavingPlanService;
+import com.cashew.sync.SyncDtos;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,21 +39,32 @@ public class TransactionService {
     public static final long MAX_POSITIVE_AMOUNT_CENT = 99_999_999_999L;
     private static final Pattern BIZ_TIME_PATTERN = Pattern.compile("^([01][0-9]|2[0-3]):[0-5][0-9]$");
 
+    public static final int MAX_LIST_LIMIT = 5000;
+
     private final TransactionRepository transactionRepository;
+    private final AccountRepository accountRepository;
     private final LedgerAccountService ledgerAccountService;
+    private final SavingPlanService savingPlanService;
+    private final SyncMutationIdempotencyService mutationIdempotency;
     private final AppMetaRepository appMetaRepository;
     private final WriteTransactionLockOrderer lockOrderer;
     private final Clock clock;
 
     public TransactionService(
             TransactionRepository transactionRepository,
+            AccountRepository accountRepository,
             LedgerAccountService ledgerAccountService,
+            SavingPlanService savingPlanService,
+            SyncMutationIdempotencyService mutationIdempotency,
             AppMetaRepository appMetaRepository,
             WriteTransactionLockOrderer lockOrderer,
             Clock clock
     ) {
         this.transactionRepository = transactionRepository;
+        this.accountRepository = accountRepository;
         this.ledgerAccountService = ledgerAccountService;
+        this.savingPlanService = savingPlanService;
+        this.mutationIdempotency = mutationIdempotency;
         this.appMetaRepository = appMetaRepository;
         this.lockOrderer = lockOrderer;
         this.clock = clock;
@@ -56,14 +72,38 @@ public class TransactionService {
 
     @Transactional(readOnly = true)
     public TransactionDtos.TransactionListResponse listLedgerTransactions(AuthenticatedUser actor, UUID ledgerId) {
+        return listLedgerTransactions(actor, ledgerId, null, null);
+    }
+
+    @Transactional(readOnly = true)
+    public TransactionDtos.TransactionListResponse listLedgerTransactions(
+            AuthenticatedUser actor,
+            UUID ledgerId,
+            Integer limit,
+            Integer offset
+    ) {
+        if (limit != null && (limit < 1 || limit > MAX_LIST_LIMIT)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "limit must be in 1.." + MAX_LIST_LIMIT);
+        }
+        if (offset != null && offset < 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "offset must be >= 0");
+        }
+        if (offset != null && limit == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "limit is required when offset is specified");
+        }
+
         transactionRepository.findActiveLedgerMembership(ledgerId, actor.user().id())
                 .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN,
                         "Insufficient permissions"));
 
         Set<UUID> boundAccountIds = ledgerAccountService.findBoundAccountIds(ledgerId);
-        List<TransactionDtos.TransactionDto> dtos = transactionRepository.findActiveByLedgerId(ledgerId)
+        Set<UUID> viewerOwnedAccountIds = loadUserOwnedAccountIds(actor.user().id());
+        List<TransactionDtos.TransactionDto> dtos = transactionRepository.findActiveByLedgerId(ledgerId, limit, offset)
                 .stream()
-                .map(r -> toDtoForViewer(r, actor.user().id(), boundAccountIds))
+                .map(r -> toDtoForViewer(r, actor.user().id(), boundAccountIds, viewerOwnedAccountIds))
                 .toList();
         return new TransactionDtos.TransactionListResponse(dtos);
     }
@@ -133,11 +173,11 @@ public class TransactionService {
 
                     if ("ledger".equals(existing.scope())) {
                         return updateLedgerTransactionLocked(
-                                actor, existing, req, expectedBaseSeq, normalizedNote, normalizedBizTime, locked
+                                actor, existing, req, expectedSyncEpoch, expectedBaseSeq, normalizedNote, normalizedBizTime, locked
                         );
                     }
                     return updateUserTransactionLocked(
-                            actor, existing, req, expectedBaseSeq, normalizedNote, normalizedBizTime, locked
+                            actor, existing, req, expectedSyncEpoch, expectedBaseSeq, normalizedNote, normalizedBizTime, locked
                     );
                 }
         );
@@ -184,9 +224,9 @@ public class TransactionService {
                                     "Transaction not found"));
 
                     if ("ledger".equals(existing.scope())) {
-                        return deleteLedgerTransactionLocked(actor, existing, req, expectedBaseSeq, locked);
+                        return deleteLedgerTransactionLocked(actor, existing, req, expectedSyncEpoch, expectedBaseSeq, locked);
                     }
-                    return deleteUserTransactionLocked(actor, existing, expectedBaseSeq, locked);
+                    return deleteUserTransactionLocked(actor, existing, req, expectedSyncEpoch, expectedBaseSeq, locked);
                 }
         );
     }
@@ -225,6 +265,7 @@ public class TransactionService {
         long expectedSyncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
         long expectedMembershipEpoch = requireEpoch(req.membershipEpoch(), "membership_epoch");
         long expectedContentEpoch = requireEpoch(req.contentEpoch(), "content_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-create-refund", req));
 
         return lockOrderer.execute(
                 () -> WriteTransactionLockOrderer.LockPlan.of(
@@ -242,6 +283,12 @@ public class TransactionService {
                     if (membership.membershipEpoch() != expectedMembershipEpoch) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
                                 "membership_epoch mismatch");
+                    }
+                    var replay = mutationIdempotency.findLedgerReplay(
+                            actor.user().id(), req.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                            req.mutationId(), payloadHash, TransactionDtos.TransactionMutationResponse.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
                     }
                     if (membership.contentEpoch() != expectedContentEpoch) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
@@ -295,14 +342,25 @@ public class TransactionService {
                             null,
                             newLedgerSeq
                     );
-                    transactionRepository.insert(record);
+                    insertTransactionOrConflict(record);
 
                     Map<UUID, String> versions = new LinkedHashMap<>();
-                    versions.put(account.id(), Uint64Strings.format(newAccountVersion));
-                    return new TransactionDtos.TransactionMutationResponse(
-                            toDtoForViewer(record, actor.user().id()),
+                    if (account.userId().equals(actor.user().id())) {
+                        versions.put(account.id(), Uint64Strings.format(newAccountVersion));
+                    }
+                    Set<UUID> boundIds = ledgerAccountService.findBoundAccountIds(req.ledgerId());
+                    Set<UUID> ownedIds = loadUserOwnedAccountIds(actor.user().id());
+                    var response = new TransactionDtos.TransactionMutationResponse(
+                            toDtoForViewer(record, actor.user().id(), boundIds, ownedIds),
                             versions
                     );
+                    mutationIdempotency.saveLedgerReplay(
+                            actor.user().id(), req.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                            req.mutationId(), payloadHash,
+                            acceptedTransactionReceipt(req.mutationId(), record.id(), newLedgerSeq, versions),
+                            response
+                    );
+                    return response;
                 }
         );
     }
@@ -311,16 +369,23 @@ public class TransactionService {
             AuthenticatedUser actor,
             TransactionRecord existing,
             TransactionDtos.UpdateTransactionRequest req,
+            long expectedSyncEpoch,
             long expectedBaseSeq,
             String normalizedNote,
             String normalizedBizTime,
             WriteTransactionLockOrderer.LockedResources locked
     ) {
-        if (existing.accountId() != null && !locked.hasLockedAccount(existing.accountId())) {
+        if (existing.accountId() != null && !locked.wasAccountPlanned(existing.accountId())) {
             throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for existing account");
         }
-        if (!locked.hasLockedAccount(req.accountId())) {
+        if (existing.toAccountId() != null && !locked.wasAccountPlanned(existing.toAccountId())) {
+            throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for existing to_account");
+        }
+        if (!locked.wasAccountPlanned(req.accountId())) {
             throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for target account");
+        }
+        if (req.toAccountId() != null && !locked.wasAccountPlanned(req.toAccountId())) {
+            throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for target to_account");
         }
         if (!locked.hasLockedLedger(existing.ledgerId())) {
             throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for ledger");
@@ -328,6 +393,7 @@ public class TransactionService {
 
         long expectedMembershipEpoch = requireEpoch(req.membershipEpoch(), "membership_epoch");
         long expectedContentEpoch = requireEpoch(req.contentEpoch(), "content_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-update-ledger", existing.id(), req));
 
         TransactionRepository.LedgerMembershipSnapshot membership = transactionRepository
                 .findActiveLedgerMembership(existing.ledgerId(), actor.user().id())
@@ -336,6 +402,12 @@ public class TransactionService {
         if (membership.membershipEpoch() != expectedMembershipEpoch) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
                     "membership_epoch mismatch");
+        }
+        var replay = mutationIdempotency.findLedgerReplay(
+                actor.user().id(), existing.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                req.mutationId(), payloadHash, TransactionDtos.TransactionMutationResponse.class);
+        if (replay.isPresent()) {
+            return replay.get();
         }
         if (membership.contentEpoch() != expectedContentEpoch) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
@@ -366,17 +438,56 @@ public class TransactionService {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CROSS_LEDGER_REFERENCE_FORBIDDEN,
                     "ledger_id is immutable for ledger transactions");
         }
-        if (req.toAccountId() != null) {
+
+        boolean isTransfer = "transfer".equals(existing.type());
+        boolean allowMemberInflowAccount = "income".equals(existing.type()) || "refund".equals(existing.type());
+        if (!isTransfer && req.toAccountId() != null) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
-                    "to_account_id must be null for ledger transactions");
+                    "to_account_id must be null for non-transfer ledger transactions");
         }
 
         AccountRecord oldAccount = existing.accountId() == null ? null : locked.account(existing.accountId());
         AccountRecord newAccount = locked.account(req.accountId());
-        validateAccountEditBoundary(oldAccount, newAccount, actor.user().id(), existing.amountCent(), req.amountCent(), existing.bizDate(), req.bizDate());
+        validateLedgerAccountEditBoundary(
+                oldAccount, newAccount, existing.ledgerId(), actor.user().id(),
+                existing.amountCent(), req.amountCent(), existing.bizDate(), req.bizDate(),
+                allowMemberInflowAccount
+        );
 
+        AccountRecord oldToAccount = existing.toAccountId() == null ? null : locked.account(existing.toAccountId());
+        AccountRecord newToAccount = null;
         UUID finalCategoryId;
-        if ("refund".equals(existing.type())) {
+        UUID finalSavingPlanId = null;
+
+        if (isTransfer) {
+            if (req.toAccountId() == null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "to_account_id is required for ledger transfer transactions");
+            }
+            if (req.accountId().equals(req.toAccountId())) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAME_ACCOUNT_TRANSFER_FORBIDDEN,
+                        "Transfer source and destination accounts must be different");
+            }
+            if (req.categoryId() != null || req.originalTransactionId() != null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "category_id and original_transaction_id must be null for transfer transactions");
+            }
+            if (req.savingPlanId() != null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                        "saving_plan_id is not allowed for cross-user ledger transfer");
+            }
+            newToAccount = locked.account(req.toAccountId());
+            validateLedgerAccountEditBoundary(
+                    oldToAccount, newToAccount, existing.ledgerId(), actor.user().id(),
+                    existing.amountCent(), req.amountCent(), existing.bizDate(), req.bizDate(),
+                    true
+            );
+            if (newToAccount.userId().equals(actor.user().id())) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "Ledger-scope transfer destination must belong to another member");
+            }
+            finalCategoryId = null;
+        } else if ("refund".equals(existing.type())) {
             if (req.categoryId() != null) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                         "category_id must be null for refund transactions");
@@ -401,6 +512,10 @@ public class TransactionService {
             if (req.originalTransactionId() != null) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                         "original_transaction_id must be null for expense/income transactions");
+            }
+            if ("expense".equals(existing.type()) && req.savingPlanId() != null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                        "Only income or transfer transactions may reference a saving_plan_id");
             }
             if (req.categoryId() == null) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
@@ -429,6 +544,20 @@ public class TransactionService {
             }
             if ("expense".equals(existing.type())) {
                 validateExpenseRefundProtectionOnUpdate(existing.id(), req.amountCent(), req.bizDate());
+            } else if ("income".equals(existing.type())) {
+                finalSavingPlanId = req.savingPlanId();
+                if (finalSavingPlanId != null) {
+                    if (!newAccount.userId().equals(actor.user().id())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                                "Cannot link personal saving plan to another member's account");
+                    }
+                    boolean finChangedForPlan = existing.amountCent() != req.amountCent()
+                            || !Objects.equals(existing.accountId(), newAccount.id())
+                            || !existing.bizDate().equals(req.bizDate());
+                    savingPlanService.validateTransactionSavingPlanLink(
+                            actor.user().id(), finalSavingPlanId, existing.savingPlanId(),
+                            existing.type(), newAccount.id(), null, req.bizDate(), finChangedForPlan);
+                }
             }
             finalCategoryId = req.categoryId();
         }
@@ -440,16 +569,28 @@ public class TransactionService {
         Map<UUID, String> versions = new LinkedHashMap<>();
         boolean financialChanged = existing.amountCent() != req.amountCent()
                 || !Objects.equals(existing.accountId(), newAccount.id())
+                || !Objects.equals(existing.toAccountId(), newToAccount == null ? null : newToAccount.id())
                 || !existing.bizDate().equals(req.bizDate());
         if (financialChanged) {
-            if (existing.accountId() != null && !existing.accountId().equals(newAccount.id())) {
-                versions.put(existing.accountId(), Uint64Strings.format(
-                        locked.incrementAccountBalanceVersion(existing.accountId(), now)));
+            Set<UUID> touched = new LinkedHashSet<>();
+            if (existing.accountId() != null) touched.add(existing.accountId());
+            if (existing.toAccountId() != null) touched.add(existing.toAccountId());
+            touched.add(newAccount.id());
+            if (newToAccount != null) touched.add(newToAccount.id());
+            for (UUID accId : touched) {
+                long newVer = locked.incrementAccountBalanceVersion(accId, now);
+                AccountRecord accRec = locked.account(accId);
+                if (accRec != null && accRec.userId().equals(actor.user().id())) {
+                    versions.put(accId, Uint64Strings.format(newVer));
+                }
             }
-            versions.put(newAccount.id(), Uint64Strings.format(
-                    locked.incrementAccountBalanceVersion(newAccount.id(), now)));
         } else {
-            versions.put(newAccount.id(), Uint64Strings.format(newAccount.accountBalanceVersion()));
+            if (newAccount.userId().equals(actor.user().id())) {
+                versions.put(newAccount.id(), Uint64Strings.format(newAccount.accountBalanceVersion()));
+            }
+            if (newToAccount != null && newToAccount.userId().equals(actor.user().id())) {
+                versions.put(newToAccount.id(), Uint64Strings.format(newToAccount.accountBalanceVersion()));
+            }
         }
 
         TransactionRecord updated = new TransactionRecord(
@@ -461,12 +602,12 @@ public class TransactionService {
                 existing.type(),
                 req.amountCent(),
                 newAccount.id(),
-                null,
+                newToAccount == null ? null : newToAccount.id(),
                 finalCategoryId,
                 existing.originalTransactionId(),
                 existing.recurringTaskId(),
                 existing.plannedOccurrence(),
-                "income".equals(existing.type()) ? req.savingPlanId() : null,
+                finalSavingPlanId,
                 existing.originLedgerId(),
                 existing.originTransactionId(),
                 existing.detachedLedgerName(),
@@ -485,16 +626,26 @@ public class TransactionService {
         );
         transactionRepository.update(updated);
 
-        return new TransactionDtos.TransactionMutationResponse(
-                toDtoForViewer(updated, actor.user().id()),
+        Set<UUID> boundIds = ledgerAccountService.findBoundAccountIds(existing.ledgerId());
+        Set<UUID> ownedIds = loadUserOwnedAccountIds(actor.user().id());
+        var response = new TransactionDtos.TransactionMutationResponse(
+                toDtoForViewer(updated, actor.user().id(), boundIds, ownedIds),
                 versions
         );
+        mutationIdempotency.saveLedgerReplay(
+                actor.user().id(), existing.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                req.mutationId(), payloadHash,
+                acceptedTransactionReceipt(req.mutationId(), updated.id(), newLedgerSeq, versions),
+                response
+        );
+        return response;
     }
 
     private TransactionDtos.TransactionMutationResponse updateUserTransactionLocked(
             AuthenticatedUser actor,
             TransactionRecord existing,
             TransactionDtos.UpdateTransactionRequest req,
+            long expectedSyncEpoch,
             long expectedBaseSeq,
             String normalizedNote,
             String normalizedBizTime,
@@ -503,6 +654,14 @@ public class TransactionService {
         if (!existing.ownerUserId().equals(actor.user().id())) {
             throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Transaction not found");
         }
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-update-user", existing.id(), req));
+        var replay = mutationIdempotency.findUserReplay(
+                actor.user().id(), expectedSyncEpoch, req.mutationId(), payloadHash,
+                TransactionDtos.TransactionMutationResponse.class);
+        if (replay.isPresent()) {
+            return replay.get();
+        }
+
         if (existing.deletedAt() != null) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
                     "Transaction has already been deleted");
@@ -546,10 +705,16 @@ public class TransactionService {
                 versions.put(existing.accountId(), Uint64Strings.format(
                         locked.account(existing.accountId()).accountBalanceVersion()));
             }
-            return new TransactionDtos.TransactionMutationResponse(
+            var response = new TransactionDtos.TransactionMutationResponse(
                     toDtoForViewer(updated, actor.user().id()),
                     versions
             );
+            mutationIdempotency.saveUserReplay(
+                    actor.user().id(), expectedSyncEpoch, req.mutationId(), payloadHash,
+                    acceptedTransactionReceipt(req.mutationId(), updated.id(), newUserSeq, versions),
+                    response
+            );
+            return response;
         }
 
         // Form 3 personal transfer
@@ -565,10 +730,10 @@ public class TransactionService {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                     "category_id and original_transaction_id must be null for personal transfer");
         }
-        if ((existing.accountId() != null && !locked.hasLockedAccount(existing.accountId()))
-                || (existing.toAccountId() != null && !locked.hasLockedAccount(existing.toAccountId()))
-                || !locked.hasLockedAccount(req.accountId())
-                || !locked.hasLockedAccount(req.toAccountId())) {
+        if ((existing.accountId() != null && !locked.wasAccountPlanned(existing.accountId()))
+                || (existing.toAccountId() != null && !locked.wasAccountPlanned(existing.toAccountId()))
+                || !locked.wasAccountPlanned(req.accountId())
+                || !locked.wasAccountPlanned(req.toAccountId())) {
             throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for transfer account");
         }
 
@@ -595,16 +760,30 @@ public class TransactionService {
                 throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
                         "content_epoch mismatch");
             }
+            if (ledgerAccountService.hasAnyBoundAccounts(req.ledgerId())) {
+                if (!ledgerAccountService.isAccountBoundToLedger(req.ledgerId(), newFrom.id())
+                        || !ledgerAccountService.isAccountBoundToLedger(req.ledgerId(), newTo.id())) {
+                    throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NOT_BOUND_TO_LEDGER,
+                            "Transfer accounts are not bound to target ledger");
+                }
+            }
+        }
+
+        boolean financialChanged = existing.amountCent() != req.amountCent()
+                || !Objects.equals(existing.accountId(), newFrom.id())
+                || !Objects.equals(existing.toAccountId(), newTo.id())
+                || !existing.bizDate().equals(req.bizDate());
+
+        if (req.savingPlanId() != null) {
+            savingPlanService.validateTransactionSavingPlanLink(
+                    actor.user().id(), req.savingPlanId(), existing.savingPlanId(),
+                    existing.type(), newFrom.id(), newTo.id(), req.bizDate(), financialChanged);
         }
 
         Instant now = clock.instant();
         long newUserSeq = locked.incrementUserSeq(actor.user().id(), now);
 
         Map<UUID, String> versions = new LinkedHashMap<>();
-        boolean financialChanged = existing.amountCent() != req.amountCent()
-                || !Objects.equals(existing.accountId(), newFrom.id())
-                || !Objects.equals(existing.toAccountId(), newTo.id())
-                || !existing.bizDate().equals(req.bizDate());
         if (financialChanged) {
             Set<UUID> affected = new LinkedHashSet<>();
             affected.add(existing.accountId());
@@ -655,16 +834,23 @@ public class TransactionService {
         );
         transactionRepository.update(updated);
 
-        return new TransactionDtos.TransactionMutationResponse(
+        var response = new TransactionDtos.TransactionMutationResponse(
                 toDtoForViewer(updated, actor.user().id()),
                 versions
         );
+        mutationIdempotency.saveUserReplay(
+                actor.user().id(), expectedSyncEpoch, req.mutationId(), payloadHash,
+                acceptedTransactionReceipt(req.mutationId(), updated.id(), newUserSeq, versions),
+                response
+        );
+        return response;
     }
 
     private TransactionDtos.TransactionMutationResponse deleteLedgerTransactionLocked(
             AuthenticatedUser actor,
             TransactionRecord existing,
             TransactionDtos.DeleteTransactionRequest req,
+            long expectedSyncEpoch,
             long expectedBaseSeq,
             WriteTransactionLockOrderer.LockedResources locked
     ) {
@@ -680,6 +866,8 @@ public class TransactionService {
 
         long expectedMembershipEpoch = requireEpoch(req.membershipEpoch(), "membership_epoch");
         long expectedContentEpoch = requireEpoch(req.contentEpoch(), "content_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-delete-ledger", existing.id(), req));
+
         TransactionRepository.LedgerMembershipSnapshot membership = transactionRepository
                 .findActiveLedgerMembership(existing.ledgerId(), actor.user().id())
                 .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN,
@@ -687,6 +875,12 @@ public class TransactionService {
         if (membership.membershipEpoch() != expectedMembershipEpoch) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
                     "membership_epoch mismatch");
+        }
+        var replay = mutationIdempotency.findLedgerReplay(
+                actor.user().id(), existing.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                req.mutationId(), payloadHash, TransactionDtos.TransactionMutationResponse.class);
+        if (replay.isPresent()) {
+            return replay.get();
         }
         if (membership.contentEpoch() != expectedContentEpoch) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
@@ -719,6 +913,9 @@ public class TransactionService {
         if (existing.lastSeq() != expectedBaseSeq) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT, "base_seq mismatch");
         }
+        assertNotArchivedAccount(existing.accountId(), locked);
+        assertNotArchivedAccount(existing.toAccountId(), locked);
+
         List<TransactionRecord> activeRefunds = "expense".equals(existing.type())
                 ? transactionRepository.findActiveRefundsForOriginal(existing.id())
                 : List.of();
@@ -733,10 +930,12 @@ public class TransactionService {
             if (refund.toAccountId() != null && !locked.hasLockedAccount(refund.toAccountId())) {
                 throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for cascaded refund to_account");
             }
+            assertNotArchivedAccount(refund.accountId(), locked);
+            assertNotArchivedAccount(refund.toAccountId(), locked);
         }
 
         Instant now = clock.instant();
-        long newLedgerSeq = locked.incrementLedgerSeq(existing.ledgerId(), now);
+        long nextSeq = locked.reserveLedgerSeqBlock(existing.ledgerId(), 1 + activeRefunds.size(), now);
         transactionRepository.incrementLedgerVersion(existing.ledgerId(), now);
 
         Set<UUID> affectedAccounts = new LinkedHashSet<>();
@@ -754,17 +953,21 @@ public class TransactionService {
                     refund.detachedLedgerName(), refund.detachedCategoryName(), refund.detachedAt(),
                     refund.note(), refund.source(), refund.importSourceId(),
                     refund.bizDate(), refund.bizTime(), refund.createdBy(),
-                    refund.createdAt(), now, now, newLedgerSeq
+                    refund.createdAt(), now, now, nextSeq++
             );
             transactionRepository.update(deletedRefund);
         }
 
         Map<UUID, String> versions = new LinkedHashMap<>();
         for (UUID accId : affectedAccounts) {
-            versions.put(accId, Uint64Strings.format(
-                    locked.incrementAccountBalanceVersion(accId, now)));
+            long newVer = locked.incrementAccountBalanceVersion(accId, now);
+            AccountRecord accRec = locked.account(accId);
+            if (accRec != null && accRec.userId().equals(actor.user().id())) {
+                versions.put(accId, Uint64Strings.format(newVer));
+            }
         }
 
+        long deletedSeq = nextSeq;
         TransactionRecord deleted = new TransactionRecord(
                 existing.id(), existing.scope(), existing.ownerUserId(), existing.ledgerId(),
                 existing.authorDetached(), existing.type(), existing.amountCent(),
@@ -774,24 +977,42 @@ public class TransactionService {
                 existing.detachedLedgerName(), existing.detachedCategoryName(), existing.detachedAt(),
                 existing.note(), existing.source(), existing.importSourceId(),
                 existing.bizDate(), existing.bizTime(), existing.createdBy(),
-                existing.createdAt(), now, now, newLedgerSeq
+                existing.createdAt(), now, now, deletedSeq
         );
         transactionRepository.update(deleted);
 
-        return new TransactionDtos.TransactionMutationResponse(
-                toDtoForViewer(deleted, actor.user().id()),
+        Set<UUID> boundIds = ledgerAccountService.findBoundAccountIds(existing.ledgerId());
+        Set<UUID> ownedIds = loadUserOwnedAccountIds(actor.user().id());
+        var response = new TransactionDtos.TransactionMutationResponse(
+                toDtoForViewer(deleted, actor.user().id(), boundIds, ownedIds),
                 versions
         );
+        mutationIdempotency.saveLedgerReplay(
+                actor.user().id(), existing.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                req.mutationId(), payloadHash,
+                acceptedTransactionReceipt(req.mutationId(), deleted.id(), deletedSeq, versions),
+                response
+        );
+        return response;
     }
 
     private TransactionDtos.TransactionMutationResponse deleteUserTransactionLocked(
             AuthenticatedUser actor,
             TransactionRecord existing,
+            TransactionDtos.DeleteTransactionRequest req,
+            long expectedSyncEpoch,
             long expectedBaseSeq,
             WriteTransactionLockOrderer.LockedResources locked
     ) {
         if (!existing.ownerUserId().equals(actor.user().id())) {
             throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Transaction not found");
+        }
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-delete-user", existing.id(), req));
+        var replay = mutationIdempotency.findUserReplay(
+                actor.user().id(), expectedSyncEpoch, req.mutationId(), payloadHash,
+                TransactionDtos.TransactionMutationResponse.class);
+        if (replay.isPresent()) {
+            return replay.get();
         }
         if (existing.originTransactionId() != null) {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.TRANSACTION_FROZEN_READ_ONLY,
@@ -807,6 +1028,26 @@ public class TransactionService {
         if ((existing.accountId() != null && !locked.hasLockedAccount(existing.accountId()))
                 || (existing.toAccountId() != null && !locked.hasLockedAccount(existing.toAccountId()))) {
             throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for transfer account");
+        }
+        assertNotArchivedAccount(existing.accountId(), locked);
+        assertNotArchivedAccount(existing.toAccountId(), locked);
+
+        if (existing.ledgerId() != null
+                && ((req.membershipEpoch() != null && !req.membershipEpoch().isBlank())
+                    || (req.contentEpoch() != null && !req.contentEpoch().isBlank()))) {
+            var membership = transactionRepository.findActiveLedgerMembership(existing.ledgerId(), actor.user().id())
+                    .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN,
+                            "Insufficient permissions"));
+            if (req.membershipEpoch() != null && !req.membershipEpoch().isBlank()
+                    && membership.membershipEpoch() != parseUint64(req.membershipEpoch(), "membership_epoch")) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
+                        "membership_epoch mismatch");
+            }
+            if (req.contentEpoch() != null && !req.contentEpoch().isBlank()
+                    && membership.contentEpoch() != parseUint64(req.contentEpoch(), "content_epoch")) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
+                        "content_epoch mismatch");
+            }
         }
 
         Instant now = clock.instant();
@@ -835,10 +1076,16 @@ public class TransactionService {
         );
         transactionRepository.update(deleted);
 
-        return new TransactionDtos.TransactionMutationResponse(
+        var response = new TransactionDtos.TransactionMutationResponse(
                 toDtoForViewer(deleted, actor.user().id()),
                 versions
         );
+        mutationIdempotency.saveUserReplay(
+                actor.user().id(), expectedSyncEpoch, req.mutationId(), payloadHash,
+                acceptedTransactionReceipt(req.mutationId(), deleted.id(), newUserSeq, versions),
+                response
+        );
+        return response;
     }
 
     public void validateRefundOriginalAndHeadroom(
@@ -950,10 +1197,15 @@ public class TransactionService {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                     "original_transaction_id must be null for expense/income transactions");
         }
+        if ("expense".equals(req.type()) && req.savingPlanId() != null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                    "Only income or transfer transactions may reference a saving_plan_id");
+        }
 
         long expectedSyncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
         long expectedMembershipEpoch = requireEpoch(req.membershipEpoch(), "membership_epoch");
         long expectedContentEpoch = requireEpoch(req.contentEpoch(), "content_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-create-ledger", req));
 
         return lockOrderer.execute(
                 () -> WriteTransactionLockOrderer.LockPlan.of(
@@ -973,6 +1225,12 @@ public class TransactionService {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
                                 "membership_epoch mismatch");
                     }
+                    var replay = mutationIdempotency.findLedgerReplay(
+                            actor.user().id(), req.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                            req.mutationId(), payloadHash, TransactionDtos.TransactionMutationResponse.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
                     if (membership.contentEpoch() != expectedContentEpoch) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
                                 "content_epoch mismatch");
@@ -982,9 +1240,14 @@ public class TransactionService {
                     boolean allowMemberInflow = "income".equals(req.type());
                     AccountRecord account = validateLedgerAccountAccess(
                             locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), allowMemberInflow);
-                    if (req.savingPlanId() != null && !account.userId().equals(actor.user().id())) {
-                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
-                                "Cannot link personal saving plan to another member's account");
+                    if (req.savingPlanId() != null) {
+                        if (!account.userId().equals(actor.user().id())) {
+                            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                                    "Cannot link personal saving plan to another member's account");
+                        }
+                        savingPlanService.validateTransactionSavingPlanLink(
+                                actor.user().id(), req.savingPlanId(), null, req.type(),
+                                account.id(), null, req.bizDate(), true);
                     }
 
                     // Lock-time revalidation of category
@@ -1044,14 +1307,25 @@ public class TransactionService {
                             null,
                             newLedgerSeq
                     );
-                    transactionRepository.insert(record);
+                    insertTransactionOrConflict(record);
 
                     Map<UUID, String> versions = new LinkedHashMap<>();
-                    versions.put(account.id(), Uint64Strings.format(newAccountVersion));
-                    return new TransactionDtos.TransactionMutationResponse(
-                            toDtoForViewer(record, actor.user().id()),
+                    if (account.userId().equals(actor.user().id())) {
+                        versions.put(account.id(), Uint64Strings.format(newAccountVersion));
+                    }
+                    Set<UUID> boundIds = ledgerAccountService.findBoundAccountIds(req.ledgerId());
+                    Set<UUID> ownedIds = loadUserOwnedAccountIds(actor.user().id());
+                    var response = new TransactionDtos.TransactionMutationResponse(
+                            toDtoForViewer(record, actor.user().id(), boundIds, ownedIds),
                             versions
                     );
+                    mutationIdempotency.saveLedgerReplay(
+                            actor.user().id(), req.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                            req.mutationId(), payloadHash,
+                            acceptedTransactionReceipt(req.mutationId(), record.id(), newLedgerSeq, versions),
+                            response
+                    );
+                    return response;
                 }
         );
     }
@@ -1086,6 +1360,7 @@ public class TransactionService {
         long expectedSyncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
         Long expectedMembershipEpoch = req.ledgerId() == null ? null : requireEpoch(req.membershipEpoch(), "membership_epoch");
         Long expectedContentEpoch = req.ledgerId() == null ? null : requireEpoch(req.contentEpoch(), "content_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-create-user-transfer", req));
 
         return lockOrderer.execute(
                 () -> WriteTransactionLockOrderer.LockPlan.of(
@@ -1096,18 +1371,21 @@ public class TransactionService {
                 locked -> {
                     validateInstanceAndSyncEpoch(req.instanceId(), expectedSyncEpoch);
 
-                    AccountRecord fromAccount = req.ledgerId() == null
-                            ? validateOwnedActiveAccount(locked.account(req.accountId()), actor.user().id(), req.bizDate())
-                            : validateLedgerAccountAccess(locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
-                    AccountRecord toAccount = req.ledgerId() == null
-                            ? validateOwnedActiveAccount(locked.account(req.toAccountId()), actor.user().id(), req.bizDate())
-                            : validateLedgerAccountAccess(locked.account(req.toAccountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
-
+                    TransactionRepository.LedgerMembershipSnapshot membership = null;
                     if (req.ledgerId() != null) {
-                        TransactionRepository.LedgerMembershipSnapshot membership = transactionRepository
+                        membership = transactionRepository
                                 .findActiveLedgerMembership(req.ledgerId(), actor.user().id())
                                 .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN,
                                         "Insufficient permissions"));
+                    }
+                    var replay = mutationIdempotency.findUserReplay(
+                            actor.user().id(), expectedSyncEpoch, req.mutationId(), payloadHash,
+                            TransactionDtos.TransactionMutationResponse.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
+
+                    if (membership != null) {
                         if (membership.membershipEpoch() != expectedMembershipEpoch) {
                             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
                                     "membership_epoch mismatch");
@@ -1116,6 +1394,19 @@ public class TransactionService {
                             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
                                     "content_epoch mismatch");
                         }
+                    }
+
+                    AccountRecord fromAccount = req.ledgerId() == null
+                            ? validateOwnedActiveAccount(locked.account(req.accountId()), actor.user().id(), req.bizDate())
+                            : validateLedgerAccountAccess(locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
+                    AccountRecord toAccount = req.ledgerId() == null
+                            ? validateOwnedActiveAccount(locked.account(req.toAccountId()), actor.user().id(), req.bizDate())
+                            : validateLedgerAccountAccess(locked.account(req.toAccountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
+
+                    if (req.savingPlanId() != null) {
+                        savingPlanService.validateTransactionSavingPlanLink(
+                                actor.user().id(), req.savingPlanId(), null, "transfer",
+                                fromAccount.id(), toAccount.id(), req.bizDate(), true);
                     }
 
                     Instant now = clock.instant();
@@ -1154,15 +1445,21 @@ public class TransactionService {
                             null,
                             newUserSeq
                     );
-                    transactionRepository.insert(record);
+                    insertTransactionOrConflict(record);
 
                     Map<UUID, String> versions = new LinkedHashMap<>();
                     versions.put(fromAccount.id(), Uint64Strings.format(fromVersion));
                     versions.put(toAccount.id(), Uint64Strings.format(toVersion));
-                    return new TransactionDtos.TransactionMutationResponse(
+                    var response = new TransactionDtos.TransactionMutationResponse(
                             toDtoForViewer(record, actor.user().id()),
                             versions
                     );
+                    mutationIdempotency.saveUserReplay(
+                            actor.user().id(), expectedSyncEpoch, req.mutationId(), payloadHash,
+                            acceptedTransactionReceipt(req.mutationId(), record.id(), newUserSeq, versions),
+                            response
+                    );
+                    return response;
                 }
         );
     }
@@ -1201,6 +1498,7 @@ public class TransactionService {
         long expectedSyncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
         long expectedMembershipEpoch = requireEpoch(req.membershipEpoch(), "membership_epoch");
         long expectedContentEpoch = requireEpoch(req.contentEpoch(), "content_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-txn-create-ledger-transfer", req));
 
         return lockOrderer.execute(
                 () -> WriteTransactionLockOrderer.LockPlan.of(
@@ -1218,6 +1516,12 @@ public class TransactionService {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
                                 "membership_epoch mismatch");
                     }
+                    var replay = mutationIdempotency.findLedgerReplay(
+                            actor.user().id(), req.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                            req.mutationId(), payloadHash, TransactionDtos.TransactionMutationResponse.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
                     if (membership.contentEpoch() != expectedContentEpoch) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.CONTENT_EPOCH_MISMATCH,
                                 "content_epoch mismatch");
@@ -1227,12 +1531,16 @@ public class TransactionService {
                             locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
                     AccountRecord toAccount = validateLedgerAccountAccess(
                             locked.account(req.toAccountId()), req.ledgerId(), actor.user().id(), req.bizDate(), true);
+                    if (toAccount.userId().equals(actor.user().id())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "Ledger-scope transfer requires a destination account belonging to another member");
+                    }
 
                     Instant now = clock.instant();
                     long newLedgerSeq = locked.incrementLedgerSeq(req.ledgerId(), now);
                     transactionRepository.incrementLedgerVersion(req.ledgerId(), now);
                     long fromVer = locked.incrementAccountBalanceVersion(fromAccount.id(), now);
-                    long toVer = locked.incrementAccountBalanceVersion(toAccount.id(), now);
+                    locked.incrementAccountBalanceVersion(toAccount.id(), now);
 
                     TransactionRecord record = new TransactionRecord(
                             req.id(), "ledger", actor.user().id(), req.ledgerId(), false,
@@ -1241,17 +1549,114 @@ public class TransactionService {
                             normalizedNote, "manual", null, req.bizDate(), normalizedBizTime,
                             actor.user().id(), now, now, null, newLedgerSeq
                     );
-                    transactionRepository.insert(record);
+                    insertTransactionOrConflict(record);
 
                     Map<UUID, String> versions = new LinkedHashMap<>();
                     versions.put(fromAccount.id(), Uint64Strings.format(fromVer));
-                    versions.put(toAccount.id(), Uint64Strings.format(toVer));
                     Set<UUID> boundIds = ledgerAccountService.findBoundAccountIds(req.ledgerId());
-                    return new TransactionDtos.TransactionMutationResponse(
-                            toDtoForViewer(record, actor.user().id(), boundIds),
+                    Set<UUID> ownedIds = loadUserOwnedAccountIds(actor.user().id());
+                    var response = new TransactionDtos.TransactionMutationResponse(
+                            toDtoForViewer(record, actor.user().id(), boundIds, ownedIds),
                             versions
                     );
+                    mutationIdempotency.saveLedgerReplay(
+                            actor.user().id(), req.ledgerId(), expectedMembershipEpoch, expectedSyncEpoch,
+                            req.mutationId(), payloadHash,
+                            acceptedTransactionReceipt(req.mutationId(), record.id(), newLedgerSeq, versions),
+                            response
+                    );
+                    return response;
                 }
+        );
+    }
+
+    public void validateLedgerAccountEditBoundary(
+            AccountRecord oldAccount,
+            AccountRecord newAccount,
+            UUID ledgerId,
+            UUID actorUserId,
+            long oldAmountCent,
+            long newAmountCent,
+            LocalDate oldBizDate,
+            LocalDate newBizDate,
+            boolean allowMemberInflow
+    ) {
+        if (newAccount == null || newAccount.deletedAt() != null) {
+            throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+        }
+        boolean isOwn = newAccount.userId().equals(actorUserId);
+        boolean switchedAccount = oldAccount == null || !oldAccount.id().equals(newAccount.id());
+        boolean ledgerHasBindings = ledgerAccountService.hasAnyBoundAccounts(ledgerId);
+        boolean isBound = ledgerHasBindings && ledgerAccountService.isAccountBoundToLedger(ledgerId, newAccount.id());
+
+        if (!isOwn) {
+            if (!allowMemberInflow) {
+                throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FOREIGN_ACCOUNT_FORBIDDEN,
+                        "Account does not belong to current user");
+            }
+            if (!isBound && (switchedAccount || oldAmountCent != newAmountCent || !oldBizDate.equals(newBizDate))) {
+                throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FOREIGN_ACCOUNT_FORBIDDEN,
+                        "Target account is not bound to this ledger");
+            }
+        } else if (ledgerHasBindings && !isBound && switchedAccount) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NOT_BOUND_TO_LEDGER,
+                    "Account is not bound to target ledger");
+        }
+
+        if (switchedAccount) {
+            if (newAccount.archivedAt() != null) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                        "Cannot switch transaction into an archived account");
+            }
+            if (oldAccount != null && oldAccount.archivedAt() != null) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                        "Cannot modify financial account on a historical transaction belonging to an archived account");
+            }
+        } else if (newAccount.archivedAt() != null) {
+            if (oldAmountCent != newAmountCent || !oldBizDate.equals(newBizDate)) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                        "Archived account only allows non-financial note edits on historical transactions");
+            }
+        }
+        if (newAccount.openingEffectiveDate() != null && newBizDate.isBefore(newAccount.openingEffectiveDate())) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.OPENING_EFFECTIVE_DATE_VIOLATION,
+                    "Transaction biz_date cannot be earlier than account opening_effective_date");
+        }
+    }
+
+    private void insertTransactionOrConflict(TransactionRecord record) {
+        try {
+            transactionRepository.insert(record);
+        } catch (DuplicateKeyException ex) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                    "Transaction id already exists: " + record.id());
+        }
+    }
+
+    private static void assertNotArchivedAccount(UUID accountId, WriteTransactionLockOrderer.LockedResources locked) {
+        if (accountId == null) return;
+        AccountRecord acc = locked.account(accountId);
+        if (acc != null && acc.archivedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                    "Cannot delete transaction belonging to an archived account");
+        }
+    }
+
+    private Set<UUID> loadUserOwnedAccountIds(UUID userId) {
+        Set<UUID> ids = new LinkedHashSet<>();
+        for (AccountRecord acc : accountRepository.findAllByUserId(userId)) {
+            ids.add(acc.id());
+        }
+        return ids;
+    }
+
+    private static SyncDtos.SyncPushReceiptItem acceptedTransactionReceipt(
+            UUID mutationId, UUID txId, long assignedSeq, Map<UUID, String> versions
+    ) {
+        return new SyncDtos.SyncPushReceiptItem(
+                mutationId, "transaction", txId, "accepted",
+                Uint64Strings.format(assignedSeq), versions,
+                null, null, null, null, null
         );
     }
 
@@ -1382,7 +1787,7 @@ public class TransactionService {
     }
 
     public static TransactionDtos.TransactionDto toDtoForViewer(TransactionRecord r, UUID viewerUserId) {
-        return toDtoForViewer(r, viewerUserId, Set.of());
+        return toDtoForViewer(r, viewerUserId, Set.of(), Set.of());
     }
 
     public static TransactionDtos.TransactionDto toDtoForViewer(
@@ -1390,20 +1795,31 @@ public class TransactionService {
             UUID viewerUserId,
             Set<UUID> boundAccountIds
     ) {
-        boolean accountVisible = r.accountId() != null && boundAccountIds != null && boundAccountIds.contains(r.accountId());
-        boolean toAccountVisible = r.toAccountId() != null && boundAccountIds != null && boundAccountIds.contains(r.toAccountId());
+        return toDtoForViewer(r, viewerUserId, boundAccountIds, Set.of());
+    }
+
+    public static TransactionDtos.TransactionDto toDtoForViewer(
+            TransactionRecord r,
+            UUID viewerUserId,
+            Set<UUID> boundAccountIds,
+            Set<UUID> viewerOwnedAccountIds
+    ) {
         boolean isCreator = r.createdBy().equals(viewerUserId);
-        boolean isMasked = "ledger".equals(r.scope())
-                && !r.authorDetached()
-                && !isCreator
-                && !accountVisible
-                && !toAccountVisible;
-        UUID visibleAccountId = (isCreator || accountVisible || r.authorDetached() || !"ledger".equals(r.scope()))
-                ? r.accountId()
-                : null;
-        UUID visibleToAccountId = (isCreator || toAccountVisible || r.authorDetached() || !"ledger".equals(r.scope()))
-                ? r.toAccountId()
-                : null;
+        boolean ownsAccount = r.accountId() != null && viewerOwnedAccountIds != null
+                && viewerOwnedAccountIds.contains(r.accountId());
+        boolean ownsToAccount = r.toAccountId() != null && viewerOwnedAccountIds != null
+                && viewerOwnedAccountIds.contains(r.toAccountId());
+        boolean accountVisible = r.accountId() != null
+                && (isCreator || ownsAccount || (boundAccountIds != null && boundAccountIds.contains(r.accountId())));
+        boolean toAccountVisible = r.toAccountId() != null
+                && (isCreator || ownsToAccount || (boundAccountIds != null && boundAccountIds.contains(r.toAccountId())));
+        boolean isActiveLedgerScope = "ledger".equals(r.scope()) && !r.authorDetached();
+
+        UUID visibleAccountId = (!isActiveLedgerScope || accountVisible) ? r.accountId() : null;
+        UUID visibleToAccountId = (!isActiveLedgerScope || toAccountVisible) ? r.toAccountId() : null;
+        boolean isMasked = isActiveLedgerScope
+                && ((r.accountId() != null && visibleAccountId == null)
+                    || (r.toAccountId() != null && visibleToAccountId == null));
         UUID visibleSavingPlanId = isCreator ? r.savingPlanId() : null;
         return new TransactionDtos.TransactionDto(
                 r.id(),

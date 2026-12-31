@@ -26,9 +26,13 @@ public class UserRepository {
                 .single();
     }
 
+    public void applyLockTimeout() {
+        jdbcClient.sql("SET LOCAL lock_timeout = '5s'").update();
+    }
+
     public Optional<UserRecord> findByNormalizedEmail(String normalizedEmail) {
         return jdbcClient.sql("""
-                        SELECT id, email, password_hash, nickname, is_admin, created_at, updated_at
+                        SELECT id, email, password_hash, nickname, is_admin, token_version, created_at, updated_at
                         FROM users
                         WHERE lower(email) = :email
                         """)
@@ -39,9 +43,21 @@ public class UserRepository {
 
     public Optional<UserRecord> findById(UUID id) {
         return jdbcClient.sql("""
-                        SELECT id, email, password_hash, nickname, is_admin, created_at, updated_at
+                        SELECT id, email, password_hash, nickname, is_admin, token_version, created_at, updated_at
                         FROM users
                         WHERE id = :id
+                        """)
+                .param("id", id)
+                .query(UserRepository::mapRow)
+                .optional();
+    }
+
+    public Optional<UserRecord> findByIdForUpdate(UUID id) {
+        return jdbcClient.sql("""
+                        SELECT id, email, password_hash, nickname, is_admin, token_version, created_at, updated_at
+                        FROM users
+                        WHERE id = :id
+                        FOR UPDATE
                         """)
                 .param("id", id)
                 .query(UserRepository::mapRow)
@@ -78,20 +94,24 @@ public class UserRepository {
                 .param("updatedAt", ts)
                 .update();
 
-        return new UserRecord(id, normalizedEmail, passwordHash, trimmedNickname, admin, now, now);
+        return new UserRecord(id, normalizedEmail, passwordHash, trimmedNickname, admin, 1L, now, now);
     }
 
-    public void updatePasswordHash(UUID userId, String newPasswordHash, Instant now) {
+    public long updatePasswordHashAndBumpTokenVersion(UUID userId, String newPasswordHash, Instant now) {
         OffsetDateTime ts = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
-        jdbcClient.sql("""
+        return jdbcClient.sql("""
                         UPDATE users
-                        SET password_hash = :passwordHash, updated_at = :updatedAt
+                        SET password_hash = :passwordHash,
+                            token_version = token_version + 1,
+                            updated_at = :updatedAt
                         WHERE id = :userId
+                        RETURNING token_version
                         """)
                 .param("passwordHash", newPasswordHash)
                 .param("updatedAt", ts)
                 .param("userId", userId)
-                .update();
+                .query(Long.class)
+                .single();
     }
 
     private static UserRecord mapRow(ResultSet rs, int rowNum) throws SQLException {
@@ -101,6 +121,7 @@ public class UserRepository {
                 rs.getString("password_hash"),
                 rs.getString("nickname"),
                 rs.getBoolean("is_admin"),
+                rs.getLong("token_version"),
                 rs.getObject("created_at", OffsetDateTime.class).toInstant(),
                 rs.getObject("updated_at", OffsetDateTime.class).toInstant()
         );

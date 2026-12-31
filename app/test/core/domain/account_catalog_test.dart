@@ -1,4 +1,5 @@
 import 'package:cashew_app/core/domain/account_catalog.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -85,6 +86,69 @@ void main() {
 
       final matches = AccountCatalog.searchBanks('招商');
       expect(matches.map((b) => b.iconKey), contains('bank_cmb'));
+    });
+
+    test('covers mainstream domestic banks grouped by category and pinyin', () {
+      expect(AccountCatalog.bankIcons.length, greaterThanOrEqualTo(40));
+      expect(
+        AccountCatalog.bankCategories,
+        containsAll([
+          '国有大型商业银行',
+          '全国性股份制银行',
+          '城市商业银行',
+          '农村金融机构',
+          '民营银行',
+          '其他',
+        ]),
+      );
+      for (final category in AccountCatalog.bankCategories) {
+        expect(
+          AccountCatalog.banksInCategory(category),
+          isNotEmpty,
+          reason: category,
+        );
+      }
+      expect(
+        AccountCatalog.bankIcons.map((b) => b.label),
+        containsAll([
+          '光大银行',
+          '华夏银行',
+          '民生银行',
+          '平安银行',
+          '兴业银行',
+          '浙商银行',
+          '恒丰银行',
+          '渤海银行',
+          '北京银行',
+          '上海银行',
+          '江苏银行',
+          '宁波银行',
+          '农村商业银行',
+          '微众银行',
+          '网商银行',
+          '新网银行',
+        ]),
+      );
+      expect(
+        AccountCatalog.searchBanks('zs').map((b) => b.iconKey),
+        containsAll(['bank_cmb', 'bank_czb']),
+      );
+      expect(AccountCatalog.searchBanks('民生').single.iconKey, 'bank_cmbc');
+      expect(AccountCatalog.searchBanks('不存在').isEmpty, isTrue);
+    });
+
+    test('every catalog icon has a bundled asset', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      for (final bank in AccountCatalog.bankIcons) {
+        final data = await rootBundle.load(
+          'assets/accounts/${bank.iconKey}.png',
+        );
+        expect(data.lengthInBytes, greaterThan(0), reason: bank.iconKey);
+      }
+      for (final type in AccountCatalog.allSubTypes) {
+        final data = await rootBundle.load('assets/accounts/${type.key}.png');
+        expect(data.lengthInBytes, greaterThan(0), reason: type.key);
+      }
     });
   });
 }

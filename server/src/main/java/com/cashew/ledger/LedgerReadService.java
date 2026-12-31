@@ -8,6 +8,8 @@ import com.cashew.common.Uint64Strings;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -24,6 +26,7 @@ public class LedgerReadService {
         this.jdbcClient = jdbcClient;
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public LedgerDtos.LedgerListResponse listUserLedgers(AuthenticatedUser actor) {
         return new LedgerDtos.LedgerListResponse(summaries(actor.user().id(), null));
     }
@@ -64,6 +67,7 @@ public class LedgerReadService {
                 .list();
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public LedgerDtos.CategoryListResponse listLedgerCategories(AuthenticatedUser actor, UUID ledgerId) {
         boolean isMember = jdbcClient.sql("""
                         SELECT EXISTS (
@@ -102,6 +106,7 @@ public class LedgerReadService {
         return new LedgerDtos.CategoryListResponse(categories);
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public LedgerDtos.LedgerMemberListResponse listLedgerMembers(AuthenticatedUser actor, UUID ledgerId) {
         Long ledgerVersion = jdbcClient.sql("""
                         SELECT l.ledger_version

@@ -305,10 +305,16 @@ public class LedgerInviteService {
                             );
                     if (replay.isPresent()) {
                         LedgerDtos.LedgerCommandResponse stored = replay.get();
-                        // Real-time re-auth before returning ledger details on replay (zero object leakage)
-                        transactionRepository.findActiveLedgerMembership(stored.ledger().id(), actor.user().id())
+                        // Real-time re-auth & membership_epoch verification before returning ledger details on replay
+                        var activeMember = transactionRepository
+                                .findActiveLedgerMembership(stored.ledger().id(), actor.user().id())
                                 .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN,
                                         "Insufficient permissions"));
+                        if (stored.membership() == null
+                                || !Long.toString(activeMember.membershipEpoch()).equals(stored.membership().membershipEpoch())) {
+                            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
+                                    "membership_epoch mismatch on idempotent replay");
+                        }
                         return new LedgerDtos.LedgerCommandResponse(
                                 stored.commandId(),
                                 true,

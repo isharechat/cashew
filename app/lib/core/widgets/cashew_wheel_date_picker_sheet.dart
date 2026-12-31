@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../domain/cashew_clock.dart';
 import '../theme/theme.dart';
 import 'cashew_bottom_sheet.dart';
 
@@ -66,7 +67,8 @@ class _CashewWheelDatePickerSheetState
   @override
   void initState() {
     super.initState();
-    final dt = DateTime.tryParse(widget.initialIso) ?? DateTime.now();
+    final dt =
+        DateTime.tryParse(widget.initialIso) ?? CashewClock.nowShanghai();
     // Never silently clamp existing out-of-range business dates (e.g. historical CSV imports)
     final minYear = dt.year < _defaultMinYear ? dt.year : _defaultMinYear;
     final maxYear = dt.year > _defaultMaxYear ? dt.year : _defaultMaxYear;

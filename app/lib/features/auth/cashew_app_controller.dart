@@ -125,27 +125,43 @@ class CashewAppController extends ChangeNotifier {
     required this.database,
     required this.apiClient,
     this.appUpdates,
+    TokenSecureStore? tokenStore,
     LocalPreferencesRepository? preferencesRepository,
     SessionStorageRepository? sessionRepository,
     AccountRepository? accountRepository,
     TransactionRepository? transactionRepository,
     CategoryRepository? categoryRepository,
+    AuthTokenCoordinator? tokenCoordinator,
     SyncEngine? syncEngine,
     ConflictResolutionService? conflictResolutionService,
     Uuid? uuid,
   }) : preferencesRepository =
            preferencesRepository ?? LocalPreferencesRepository(database),
        sessionRepository =
-           sessionRepository ?? SessionStorageRepository(database),
+           sessionRepository ??
+           SessionStorageRepository(database, tokenStore: tokenStore),
        accountRepository = accountRepository ?? AccountRepository(database),
        transactionRepository =
            transactionRepository ?? TransactionRepository(database),
        categoryRepository = categoryRepository ?? CategoryRepository(database),
-       syncEngine =
-           syncEngine ?? SyncEngine(database: database, apiClient: apiClient),
        conflictResolutionService =
            conflictResolutionService ?? ConflictResolutionService(database),
-       _uuid = uuid ?? const Uuid();
+       _uuid = uuid ?? const Uuid() {
+    this.tokenCoordinator =
+        tokenCoordinator ??
+        AuthTokenCoordinator(
+          apiClient: apiClient,
+          sessionRepository: this.sessionRepository,
+        );
+    this.syncEngine =
+        syncEngine ??
+        SyncEngine(
+          database: database,
+          apiClient: apiClient,
+          sessionRepository: this.sessionRepository,
+          tokenCoordinator: this.tokenCoordinator,
+        );
+  }
 
   final CashewDatabase database;
   final CashewApiClient apiClient;
@@ -155,9 +171,36 @@ class CashewAppController extends ChangeNotifier {
   final AccountRepository accountRepository;
   final TransactionRepository transactionRepository;
   final CategoryRepository categoryRepository;
-  final SyncEngine syncEngine;
+  late final AuthTokenCoordinator tokenCoordinator;
+  late final SyncEngine syncEngine;
   final ConflictResolutionService conflictResolutionService;
   final Uuid _uuid;
+
+  int _dataRevision = 0;
+  int get dataRevision => _dataRevision;
+
+  int _connectionTestGen = 0;
+  int _selectLedgerGen = 0;
+
+  // Lazy caches keyed by (_dataRevision, todayBizDate / period args).
+  (int, String)? _netWorthCacheKey;
+  NetWorthOverview? _netWorthCache;
+
+  (int, String)? _creditMetricsCacheKey;
+  Map<String, CreditCardDerivedMetrics>? _creditMetricsCache;
+
+  (int, String)? _savingPlansCacheKey;
+  SavingPlansOverview? _savingPlansCache;
+
+  (int, BillViewMode, int, int, String?)? _filteredTxCacheKey;
+  List<LocalTransaction>? _filteredTxCache;
+
+  int _refundStatsCacheRev = -1;
+  Map<String, ({int count, int refundedCent})>? _refundStatsCache;
+
+  void _bumpDataRevision() {
+    _dataRevision++;
+  }
 
   Future<SyncResult>? _runningSync;
   bool get isSyncing => _runningSync != null;
@@ -169,6 +212,13 @@ class CashewAppController extends ChangeNotifier {
 
   String? _lastSyncError;
   String? get lastSyncError => _lastSyncError;
+
+  ServerConnectionResult? _activeServerConnectionStatus;
+  ServerConnectionResult? get activeServerConnectionStatus =>
+      _activeServerConnectionStatus;
+
+  bool _isTestingActiveServerConnection = false;
+  bool get isTestingActiveServerConnection => _isTestingActiveServerConnection;
 
   int _pendingOutboxCount = 0;
   int get pendingOutboxCount => _pendingOutboxCount;
@@ -391,7 +441,49 @@ class CashewAppController extends ChangeNotifier {
     return (label: '已同步', tone: 'synced');
   }
 
-  NetWorthOverview get netWorthOverview => netWorthOverviewAsOf(todayBizDate);
+  NetWorthOverview get netWorthOverview {
+    final today = todayBizDate;
+    final key = (_dataRevision, today);
+    if (_netWorthCacheKey == key && _netWorthCache != null) {
+      return _netWorthCache!;
+    }
+    final computed = netWorthOverviewAsOf(today);
+    _netWorthCacheKey = key;
+    _netWorthCache = computed;
+    return computed;
+  }
+
+  /// Pre-aggregated active refund count & total cents keyed by original expense ID.
+  /// Cached per [_dataRevision] for O(1) lookup in bill rows & detail sheets.
+  Map<String, ({int count, int refundedCent})> get refundStatsByOriginalId {
+    if (_refundStatsCacheRev == _dataRevision && _refundStatsCache != null) {
+      return _refundStatsCache!;
+    }
+    final counts = <String, int>{};
+    final totals = <String, BigInt>{};
+    for (final tx in _allTransactions) {
+      if (tx.deletedAt != null ||
+          tx.scope != 'ledger' ||
+          tx.type != 'refund' ||
+          tx.originalTransactionId == null) {
+        continue;
+      }
+      final origId = tx.originalTransactionId!;
+      counts[origId] = (counts[origId] ?? 0) + 1;
+      totals[origId] =
+          (totals[origId] ?? BigInt.zero) + BigInt.from(tx.amountCent);
+    }
+    final map = <String, ({int count, int refundedCent})>{
+      for (final entry in counts.entries)
+        entry.key: (
+          count: entry.value,
+          refundedCent: AccountBalanceOverflow.checkedCents(totals[entry.key]!),
+        ),
+    };
+    _refundStatsCacheRev = _dataRevision;
+    _refundStatsCache = map;
+    return map;
+  }
 
   NetWorthOverview netWorthOverviewAsOf(String asOfDate) {
     return AccountBalanceEngine.computeNetWorthOverview(
@@ -489,50 +581,80 @@ class CashewAppController extends ChangeNotifier {
 
   /// Filtered transactions for the currently selected ledger and [billViewMode] period.
   List<LocalTransaction> get filteredLedgerTransactions {
+    final key = (
+      _dataRevision,
+      _billViewMode,
+      _billSelectedYear,
+      _billSelectedMonth,
+      _selectedLedgerId,
+    );
+    if (_filteredTxCacheKey == key && _filteredTxCache != null) {
+      return _filteredTxCache!;
+    }
+    final List<LocalTransaction> computed;
     switch (_billViewMode) {
       case BillViewMode.all:
-        return _ledgerTransactions;
+        computed = _ledgerTransactions;
       case BillViewMode.month:
         final prefix =
             '${_billSelectedYear.toString().padLeft(4, '0')}-${_billSelectedMonth.toString().padLeft(2, '0')}-';
-        return _ledgerTransactions
+        computed = _ledgerTransactions
             .where((t) => t.bizDate.startsWith(prefix))
             .toList(growable: false);
       case BillViewMode.year:
         final prefix = '${_billSelectedYear.toString().padLeft(4, '0')}-';
-        return _ledgerTransactions
+        computed = _ledgerTransactions
             .where((t) => t.bizDate.startsWith(prefix))
             .toList(growable: false);
     }
+    _filteredTxCacheKey = key;
+    _filteredTxCache = computed;
+    return computed;
   }
 
-  /// Period summary (`all` / `month` / `year`) matching the current [billViewMode].
+  /// Period summary (`all` / `month` / `year`) using Qianji semantics (§5.4 / §8.3):
+  /// - Linked active refunds offset their original expense on the original expense's
+  ///   period (even for cross-month refunds).
+  /// - Over-refunded surplus (`refunded > original`) counts as income on the original
+  ///   expense's period.
   ({int incomeCent, int expenseCent, int balanceCent}) periodSummary(
     Iterable<LocalTransaction> transactions,
   ) {
-    var income = 0;
-    var expense = 0;
+    final statsByOrig = refundStatsByOriginalId;
+    var income = BigInt.zero;
+    var expense = BigInt.zero;
     for (final tx in transactions) {
       if (tx.deletedAt != null || tx.scope != 'ledger') continue;
       switch (tx.type) {
         case 'income':
-          income += tx.amountCent;
+          income += BigInt.from(tx.amountCent);
         case 'expense':
-          expense += tx.amountCent;
+          final refunded = statsByOrig[tx.id]?.refundedCent ?? 0;
+          final net = BigInt.from(tx.amountCent) - BigInt.from(refunded);
+          if (net > BigInt.zero) {
+            expense += net;
+          } else if (net < BigInt.zero) {
+            income += -net;
+          }
         case 'refund':
-          expense -= tx.amountCent;
+        case 'transfer':
         default:
           break;
       }
     }
     return (
-      incomeCent: income,
-      expenseCent: expense,
-      balanceCent: income - expense,
+      incomeCent: AccountBalanceOverflow.checkedCents(income),
+      expenseCent: AccountBalanceOverflow.checkedCents(expense),
+      balanceCent: AccountBalanceOverflow.checkedCents(income - expense),
     );
   }
 
   Map<String, CreditCardDerivedMetrics> get creditCardMetricsById {
+    final today = todayBizDate;
+    final key = (_dataRevision, today);
+    if (_creditMetricsCacheKey == key && _creditMetricsCache != null) {
+      return _creditMetricsCache!;
+    }
     final txEvents = _allTransactions
         .map(
           (t) => CreditCardTxEvent(
@@ -570,9 +692,11 @@ class CashewAppController extends ChangeNotifier {
         account: _toCreditInput(acc),
         transactions: txEvents,
         adjustments: adjEvents,
-        asOfDate: todayBizDate,
+        asOfDate: today,
       );
     }
+    _creditMetricsCacheKey = key;
+    _creditMetricsCache = map;
     return map;
   }
 
@@ -608,7 +732,12 @@ class CashewAppController extends ChangeNotifier {
   }
 
   SavingPlansOverview get savingPlansOverview {
-    return SavingPlanEngine.compute(
+    final today = todayBizDate;
+    final key = (_dataRevision, today);
+    if (_savingPlansCacheKey == key && _savingPlansCache != null) {
+      return _savingPlansCache!;
+    }
+    final computed = SavingPlanEngine.compute(
       plans: _savingPlans
           .map(
             (p) => SavingPlanInput(
@@ -625,16 +754,27 @@ class CashewAppController extends ChangeNotifier {
           )
           .toList(growable: false),
       allTransactions: _allTransactions,
-      todayBizDate: todayBizDate,
+      todayBizDate: today,
     );
+    _savingPlansCacheKey = key;
+    _savingPlansCache = computed;
+    return computed;
   }
 
-  /// Days since account creation (`docs/design.md` §5.0).
+  /// Calendar days since account creation in `Asia/Shanghai` (`docs/design.md` §5.0).
   int get usedDaysCount {
     final created = DateTime.tryParse(_activeSession?.userCreatedAt ?? '');
     if (created == null) return 1;
-    final diff = DateTime.now().difference(created).inDays;
-    return diff < 1 ? 1 : diff + 1;
+    final createdSh = CashewClock.nowShanghai(created);
+    final todaySh = CashewClock.nowShanghai();
+    final createdDay = DateTime.utc(
+      createdSh.year,
+      createdSh.month,
+      createdSh.day,
+    );
+    final todayDay = DateTime.utc(todaySh.year, todaySh.month, todaySh.day);
+    final diff = todayDay.difference(createdDay).inDays;
+    return diff < 0 ? 1 : diff + 1;
   }
 
   /// Oldest sync timestamp & warning across selected scopes (`docs/design.md` §12).
@@ -760,6 +900,7 @@ class CashewAppController extends ChangeNotifier {
   /// Calls `GET /api/v1/meta`, verifies protocol & client compatibility, and
   /// unlocks login/registration only when the check passes.
   Future<bool> testServerConnection(String rawUrl) async {
+    final gen = ++_connectionTestGen;
     _isTestingConnection = true;
     _connectionError = null;
     _connectionCompatibilityIssue = null;
@@ -771,26 +912,35 @@ class CashewAppController extends ChangeNotifier {
     try {
       final normalized = CashewApiClient.normalizeBaseUrl(rawUrl);
       final meta = await apiClient.testConnection(normalized);
+      if (gen != _connectionTestGen) return false;
       _verifiedServerUrl = normalized;
       _verifiedMeta = meta;
       _lastServerUrl = normalized;
       await preferencesRepository.setLastServerUrl(normalized);
       return true;
     } on CashewApiException catch (e) {
+      if (gen != _connectionTestGen) return false;
       _connectionError = e.message;
       _connectionCompatibilityIssue = e.compatibilityIssue;
       return false;
     } catch (e) {
+      if (gen != _connectionTestGen) return false;
       _connectionError = '连接测试失败：$e';
       return false;
     } finally {
-      _isTestingConnection = false;
-      notifyListeners();
+      if (gen == _connectionTestGen) {
+        _isTestingConnection = false;
+        notifyListeners();
+      }
     }
   }
 
   void clearConnectionVerification() {
-    if (_verifiedMeta != null || _connectionError != null) {
+    _connectionTestGen++;
+    if (_verifiedMeta != null ||
+        _connectionError != null ||
+        _isTestingConnection) {
+      _isTestingConnection = false;
       _verifiedMeta = null;
       _verifiedServerUrl = null;
       _connectionError = null;
@@ -1003,6 +1153,8 @@ class CashewAppController extends ChangeNotifier {
     await _reloadLocalLedgerState();
     _lastSyncResult = null;
     _lastSyncError = null;
+    _activeServerConnectionStatus = null;
+    _isTestingActiveServerConnection = false;
   }
 
   Future<LocalAccount> createAccountOffline({
@@ -1115,6 +1267,25 @@ class CashewAppController extends ChangeNotifier {
     await _reloadLocalAccounts();
     notifyListeners();
     return archived;
+  }
+
+  Future<LocalAccount> restoreAccountOffline(String accountId) async {
+    final session = _activeSession;
+    if (session == null) {
+      throw const AccountStorageException(
+        errorCode: 'AUTH_FORBIDDEN',
+        message: '未登录无法恢复账户',
+      );
+    }
+    final restored = await accountRepository.restoreAccountOffline(
+      instanceId: session.instanceId,
+      userId: session.userId,
+      accountId: accountId,
+      mutationId: _uuid.v4(),
+    );
+    await _reloadLocalAccounts();
+    notifyListeners();
+    return restored;
   }
 
   Future<LocalAccount> deleteAccountOffline(
@@ -1265,13 +1436,15 @@ class CashewAppController extends ChangeNotifier {
   ) async {
     final session = _activeSession;
     if (session == null) return const [];
-    final resp = await apiClient.listLedgerBoundAccounts(
-      session.serverUrl,
-      session.accessToken,
-      ledgerId,
+    final resp = await _runAuthenticatedCall(
+      (token) => apiClient.listLedgerBoundAccounts(
+        session.serverUrl,
+        token,
+        ledgerId,
+      ),
     );
     await _persistLedgerBoundAccounts(
-      session: session,
+      session: _activeSession ?? session,
       ledgerId: ledgerId,
       ledgerVersion: resp.ledgerVersion,
       accounts: resp.accounts,
@@ -1314,32 +1487,36 @@ class CashewAppController extends ChangeNotifier {
       }
       try {
         final resp = bind
-            ? await apiClient.bindLedgerAccount(
-                session.serverUrl,
-                session.accessToken,
-                ledgerId,
-                BindLedgerAccountCommandRequest(
-                  commandId: commandId,
-                  syncEpoch: session.syncEpoch,
-                  membershipEpoch: ledger.membershipEpoch,
-                  expectedLedgerVersion: ledger.ledgerVersion,
-                  accountId: accountId,
+            ? await _runAuthenticatedCall(
+                (token) => apiClient.bindLedgerAccount(
+                  session.serverUrl,
+                  token,
+                  ledgerId,
+                  BindLedgerAccountCommandRequest(
+                    commandId: commandId,
+                    syncEpoch: session.syncEpoch,
+                    membershipEpoch: ledger.membershipEpoch,
+                    expectedLedgerVersion: ledger.ledgerVersion,
+                    accountId: accountId,
+                  ),
                 ),
               )
-            : await apiClient.unbindLedgerAccount(
-                session.serverUrl,
-                session.accessToken,
-                ledgerId,
-                accountId,
-                UnbindLedgerAccountCommandRequest(
-                  commandId: commandId,
-                  syncEpoch: session.syncEpoch,
-                  membershipEpoch: ledger.membershipEpoch,
-                  expectedLedgerVersion: ledger.ledgerVersion,
+            : await _runAuthenticatedCall(
+                (token) => apiClient.unbindLedgerAccount(
+                  session.serverUrl,
+                  token,
+                  ledgerId,
+                  accountId,
+                  UnbindLedgerAccountCommandRequest(
+                    commandId: commandId,
+                    syncEpoch: session.syncEpoch,
+                    membershipEpoch: ledger.membershipEpoch,
+                    expectedLedgerVersion: ledger.ledgerVersion,
+                  ),
                 ),
               );
         await _persistLedgerBoundAccounts(
-          session: session,
+          session: _activeSession ?? session,
           ledgerId: ledgerId,
           ledgerVersion: resp.ledger.ledgerVersion,
           updatedAt: resp.ledger.updatedAt,
@@ -1591,16 +1768,146 @@ class CashewAppController extends ChangeNotifier {
   }
 
   Future<void> selectLedger(String ledgerId) async {
-    if (_activeSession == null) return;
+    final session = _activeSession;
+    if (session == null) return;
+    final gen = ++_selectLedgerGen;
     _selectedLedgerId = ledgerId;
     await preferencesRepository.setSelectedLedgerId(ledgerId);
-    _categories = await sessionRepository.listCategoriesForLedger(
-      _activeSession!.instanceId,
-      _activeSession!.userId,
+    if (gen != _selectLedgerGen) return;
+    final cats = await sessionRepository.listCategoriesForLedger(
+      session.instanceId,
+      session.userId,
       ledgerId,
     );
+    if (gen != _selectLedgerGen) return;
+    _categories = cats;
     await _reloadLocalTransactions();
+    if (gen != _selectLedgerGen) return;
     notifyListeners();
+  }
+
+  /// Updates persisted `ledger_version` locally after an online invite/member command.
+  Future<void> persistLedgerVersion(
+    String ledgerId,
+    String ledgerVersion,
+  ) async {
+    final session = _activeSession;
+    if (session == null) return;
+    await (database.update(database.localLedgers)..where(
+          (t) =>
+              t.instanceId.equals(session.instanceId) &
+              t.userId.equals(session.userId) &
+              t.id.equals(ledgerId),
+        ))
+        .write(LocalLedgersCompanion(ledgerVersion: Value(ledgerVersion)));
+    await _reloadLocalLedgerState();
+    notifyListeners();
+  }
+
+  /// `POST /api/v1/ledgers/{id}/leave` — member leaves shared ledger cleanly.
+  Future<LedgerExitSummary> leaveLedgerCommand({
+    required String ledgerId,
+    String? commandId,
+  }) async {
+    final session = _requireSession();
+    final ledger = _ledgers.firstWhere((l) => l.id == ledgerId);
+    final summary = await _runAuthenticatedCall(
+      (token) => apiClient.leaveLedger(
+        session.serverUrl,
+        token,
+        ledgerId,
+        StandardLedgerCommandBase(
+          commandId: commandId ?? _uuid.v4(),
+          syncEpoch: session.syncEpoch,
+          membershipEpoch: ledger.membershipEpoch,
+          expectedLedgerVersion: ledger.ledgerVersion,
+        ),
+      ),
+    );
+    await syncNow();
+    return summary;
+  }
+
+  /// `POST /api/v1/ledgers/{id}/members/{uid}/remove` — owner removes a member.
+  Future<LedgerExitSummary> removeLedgerMemberCommand({
+    required String ledgerId,
+    required String targetUserId,
+    String? commandId,
+  }) async {
+    final session = _requireSession();
+    final ledger = _ledgers.firstWhere((l) => l.id == ledgerId);
+    final summary = await _runAuthenticatedCall(
+      (token) => apiClient.removeLedgerMember(
+        session.serverUrl,
+        token,
+        ledgerId,
+        targetUserId,
+        StandardLedgerCommandBase(
+          commandId: commandId ?? _uuid.v4(),
+          syncEpoch: session.syncEpoch,
+          membershipEpoch: ledger.membershipEpoch,
+          expectedLedgerVersion: ledger.ledgerVersion,
+        ),
+      ),
+    );
+    if (summary.ledgerVersion != null) {
+      await persistLedgerVersion(ledgerId, summary.ledgerVersion!);
+    }
+    await syncNow();
+    return summary;
+  }
+
+  /// `POST /api/v1/ledgers/{id}/transfer-ownership` — owner transfers ownership.
+  Future<LedgerCommandResponse> transferLedgerOwnershipCommand({
+    required String ledgerId,
+    required String newOwnerUserId,
+    String? commandId,
+  }) async {
+    final session = _requireSession();
+    final ledger = _ledgers.firstWhere((l) => l.id == ledgerId);
+    final resp = await _runAuthenticatedCall(
+      (token) => apiClient.transferLedgerOwnership(
+        session.serverUrl,
+        token,
+        ledgerId,
+        newOwnerUserId,
+        StandardLedgerCommandBase(
+          commandId: commandId ?? _uuid.v4(),
+          syncEpoch: session.syncEpoch,
+          membershipEpoch: ledger.membershipEpoch,
+          expectedLedgerVersion: ledger.ledgerVersion,
+        ),
+      ),
+    );
+    await _persistLedgerCommand(resp);
+    await _reloadLocalLedgerState();
+    notifyListeners();
+    return resp;
+  }
+
+  /// `POST /api/v1/ledgers/{id}/delete` — owner deletes a non-initial ledger.
+  Future<LedgerExitSummary> deleteLedgerCommand({
+    required String ledgerId,
+    String? commandId,
+  }) async {
+    final session = _requireSession();
+    final ledger = _ledgers.firstWhere((l) => l.id == ledgerId);
+    final summary = await _runAuthenticatedCall(
+      (token) => apiClient.deleteLedger(
+        session.serverUrl,
+        token,
+        ledgerId,
+        DestructiveLedgerCommandRequest(
+          commandId: commandId ?? _uuid.v4(),
+          syncEpoch: session.syncEpoch,
+          membershipEpoch: ledger.membershipEpoch,
+          expectedLedgerVersion: ledger.ledgerVersion,
+          contentEpoch: ledger.contentEpoch,
+        ),
+      ),
+    );
+    await syncNow();
+    return summary;
   }
 
   /// `POST /api/v1/ledgers` — creates a ledger online with server-seeded preset
@@ -1617,16 +1924,18 @@ class CashewAppController extends ChangeNotifier {
     CashewApiException? lastError;
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        final response = await apiClient.createLedger(
-          session.serverUrl,
-          session.accessToken,
-          CreateLedgerCommandRequest(
-            instanceId: session.instanceId,
-            syncEpoch: session.syncEpoch,
-            commandId: effectiveCommandId,
-            name: name,
-            ledgerType: ledgerType,
-            coverKey: coverKey,
+        final response = await _runAuthenticatedCall(
+          (token) => apiClient.createLedger(
+            session.serverUrl,
+            token,
+            CreateLedgerCommandRequest(
+              instanceId: session.instanceId,
+              syncEpoch: session.syncEpoch,
+              commandId: effectiveCommandId,
+              name: name,
+              ledgerType: ledgerType,
+              coverKey: coverKey,
+            ),
           ),
         );
         await _persistLedgerCommand(response);
@@ -1662,18 +1971,20 @@ class CashewAppController extends ChangeNotifier {
     for (var attempt = 0; attempt < 2; attempt++) {
       final ledger = _ledgers.firstWhere((l) => l.id == ledgerId);
       try {
-        final response = await apiClient.updateLedger(
-          session.serverUrl,
-          session.accessToken,
-          ledgerId,
-          UpdateLedgerCommandRequest(
-            commandId: effectiveCommandId,
-            syncEpoch: session.syncEpoch,
-            membershipEpoch: ledger.membershipEpoch,
-            expectedLedgerVersion: ledger.ledgerVersion,
-            name: name,
-            coverKey: coverKey,
-            ledgerType: ledgerType,
+        final response = await _runAuthenticatedCall(
+          (token) => apiClient.updateLedger(
+            session.serverUrl,
+            token,
+            ledgerId,
+            UpdateLedgerCommandRequest(
+              commandId: effectiveCommandId,
+              syncEpoch: session.syncEpoch,
+              membershipEpoch: ledger.membershipEpoch,
+              expectedLedgerVersion: ledger.ledgerVersion,
+              name: name,
+              coverKey: coverKey,
+              ledgerType: ledgerType,
+            ),
           ),
         );
         await _persistLedgerCommand(response);
@@ -1705,16 +2016,18 @@ class CashewAppController extends ChangeNotifier {
     for (var attempt = 0; attempt < 2; attempt++) {
       final ledger = _ledgers.firstWhere((l) => l.id == ledgerId);
       try {
-        final response = await apiClient.setLedgerHidden(
-          session.serverUrl,
-          session.accessToken,
-          ledgerId,
-          HideLedgerCommandRequest(
-            commandId: effectiveCommandId,
-            syncEpoch: session.syncEpoch,
-            membershipEpoch: ledger.membershipEpoch,
-            expectedLedgerVersion: ledger.ledgerVersion,
-            hidden: hidden,
+        final response = await _runAuthenticatedCall(
+          (token) => apiClient.setLedgerHidden(
+            session.serverUrl,
+            token,
+            ledgerId,
+            HideLedgerCommandRequest(
+              commandId: effectiveCommandId,
+              syncEpoch: session.syncEpoch,
+              membershipEpoch: ledger.membershipEpoch,
+              expectedLedgerVersion: ledger.ledgerVersion,
+              hidden: hidden,
+            ),
           ),
         );
         await _persistLedgerCommand(response);
@@ -1741,21 +2054,25 @@ class CashewAppController extends ChangeNotifier {
     String? commandId,
   }) async {
     final session = _requireSession();
-    final response = await apiClient.joinLedger(
-      session.serverUrl,
-      session.accessToken,
-      JoinLedgerCommandRequest(
-        syncEpoch: session.syncEpoch,
-        commandId: commandId ?? _uuid.v4(),
-        inviteCode: inviteCode.trim(),
+    final response = await _runAuthenticatedCall(
+      (token) => apiClient.joinLedger(
+        session.serverUrl,
+        token,
+        JoinLedgerCommandRequest(
+          syncEpoch: session.syncEpoch,
+          commandId: commandId ?? _uuid.v4(),
+          inviteCode: inviteCode.trim(),
+        ),
       ),
     );
     await _persistLedgerCommand(response);
     try {
-      final cats = await apiClient.fetchCategories(
-        session.serverUrl,
-        session.accessToken,
-        response.ledger.id,
+      final cats = await _runAuthenticatedCall(
+        (token) => apiClient.fetchCategories(
+          session.serverUrl,
+          token,
+          response.ledger.id,
+        ),
       );
       await categoryRepository.upsertSyncedCategories(
         instanceId: session.instanceId,
@@ -1963,16 +2280,38 @@ class CashewAppController extends ChangeNotifier {
 
   Future<void> _reloadCategoriesForSelected() async {
     final session = _activeSession;
-    final ledgerId = _selectedLedgerId;
-    if (session == null || ledgerId == null) {
+    if (session == null) {
       _categories = const [];
+      _allCategories = const [];
       return;
     }
-    _categories = await sessionRepository.listCategoriesForLedger(
-      session.instanceId,
-      session.userId,
-      ledgerId,
-    );
+    _allCategories =
+        await (database.select(database.localCategories)
+              ..where(
+                (t) =>
+                    t.instanceId.equals(session.instanceId) &
+                    t.userId.equals(session.userId) &
+                    t.deletedAt.isNull(),
+              )
+              ..orderBy([(t) => OrderingTerm.asc(t.sort)]))
+            .get();
+    final ledgerId = _selectedLedgerId;
+    if (ledgerId == null) {
+      _categories = const [];
+    } else {
+      _categories = await sessionRepository.listCategoriesForLedger(
+        session.instanceId,
+        session.userId,
+        ledgerId,
+      );
+    }
+    await _reloadSavingPlansAndExtras();
+    _pendingOutboxCount =
+        (await transactionRepository.outbox.listActiveMutations(
+          session.instanceId,
+          session.userId,
+        )).length;
+    _bumpDataRevision();
   }
 
   Future<void> logout() async {
@@ -1984,6 +2323,8 @@ class CashewAppController extends ChangeNotifier {
       await _clearSession();
       _lastSyncResult = null;
       _lastSyncError = null;
+      _activeServerConnectionStatus = null;
+      _isTestingActiveServerConnection = false;
     } finally {
       _loggingOut = false;
       notifyListeners();
@@ -2004,6 +2345,8 @@ class CashewAppController extends ChangeNotifier {
     }
     await sessionRepository.clearSession(session.instanceId, session.userId);
     _activeSession = null;
+    _activeServerConnectionStatus = null;
+    _isTestingActiveServerConnection = false;
     _savingPlans = const [];
     _recurringTasks = const [];
     _syncCursors = const [];
@@ -2012,12 +2355,27 @@ class CashewAppController extends ChangeNotifier {
     _ledgers = const [];
     _categories = const [];
     _accounts = const [];
+    _boundAccountsByLedger = const {};
     _allTransactions = const [];
     _ledgerTransactions = const [];
     _openConflictDrafts = const [];
     _networkFailedOutbox = const [];
     _pendingOutboxCount = 0;
+    _pendingLedgerCommands.clear();
+    _authError = null;
     _selectedLedgerId = null;
+    _bumpDataRevision();
+    notifyListeners();
+  }
+
+  /// Marks current session as requiring re-authentication (e.g. after password change).
+  void requireReauthentication({String message = '登录已失效，请重新登录。'}) {
+    _authError = message;
+    _lastSyncResult = SyncResult(
+      succeeded: false,
+      phase: SyncPhase.authRequired,
+      errorMessage: message,
+    );
     notifyListeners();
   }
 
@@ -2028,86 +2386,77 @@ class CashewAppController extends ChangeNotifier {
     if (session == null) {
       return (ok: false, message: '未登录', issue: null);
     }
+    _isTestingActiveServerConnection = true;
+    _activeServerConnectionStatus = null;
+    notifyListeners();
+    ServerConnectionResult result;
     try {
       final meta = await apiClient.testConnection(
         session.serverUrl,
         expectedInstanceId: session.instanceId,
       );
-      return (
+      result = (
         ok: true,
         message: '连接正常（协议 v${meta.protocolVersion} · ${meta.health}）',
         issue: null,
       );
     } on CashewApiException catch (e) {
-      return (ok: false, message: e.message, issue: e.compatibilityIssue);
+      result = (ok: false, message: e.message, issue: e.compatibilityIssue);
     } catch (e) {
-      return (ok: false, message: '连接测试失败：$e', issue: null);
+      result = (ok: false, message: '连接测试失败：$e', issue: null);
     }
+    _activeServerConnectionStatus = result;
+    _isTestingActiveServerConnection = false;
+    notifyListeners();
+    return result;
   }
 
   Future<ChangePasswordResponse> changePassword({
     required String currentPassword,
     required String newPassword,
   }) async {
-    final session = _activeSession;
-    if (session == null) {
-      throw const CashewApiException(
-        kind: CashewApiErrorKind.httpError,
-        statusCode: 401,
-        message: '未登录',
-      );
-    }
-    final res = await apiClient.changePassword(
-      session.serverUrl,
-      session.accessToken,
-      ChangePasswordRequest(
-        currentPassword: currentPassword,
-        newPassword: newPassword,
+    final session = _requireSession();
+    return _runAuthenticatedCall(
+      (token) => apiClient.changePassword(
+        session.serverUrl,
+        token,
+        ChangePasswordRequest(
+          currentPassword: currentPassword,
+          newPassword: newPassword,
+        ),
       ),
     );
-    return res;
   }
 
   Future<List<RegistrationInviteDto>> listRegistrationInvites() async {
     final session = _activeSession;
     if (session == null) return const [];
-    return apiClient.listRegistrationInvites(
-      session.serverUrl,
-      session.accessToken,
+    return _runAuthenticatedCall(
+      (token) => apiClient.listRegistrationInvites(session.serverUrl, token),
     );
   }
 
   Future<RegistrationInviteDto> createRegistrationInvite({String? note}) async {
-    final session = _activeSession;
-    if (session == null) {
-      throw const CashewApiException(
-        kind: CashewApiErrorKind.httpError,
-        statusCode: 401,
-        message: '未登录',
-      );
-    }
-    return apiClient.createRegistrationInvite(
-      session.serverUrl,
-      session.accessToken,
-      request: CreateRegistrationInviteRequest(note: note),
+    final session = _requireSession();
+    return _runAuthenticatedCall(
+      (token) => apiClient.createRegistrationInvite(
+        session.serverUrl,
+        token,
+        request: CreateRegistrationInviteRequest(note: note),
+      ),
     );
   }
 
   Future<RegistrationInviteDto> revokeRegistrationInvite(
     String inviteId,
   ) async {
-    final session = _activeSession;
-    if (session == null) {
-      throw const CashewApiException(
-        kind: CashewApiErrorKind.httpError,
-        statusCode: 401,
-        message: '未登录',
-      );
-    }
-    return apiClient.revokeRegistrationInvite(
-      session.serverUrl,
-      session.accessToken,
-      inviteId,
+    final session = _requireSession();
+    return _runAuthenticatedCall(
+      (token) => apiClient.revokeRegistrationInvite(
+        session.serverUrl,
+        token,
+        inviteId,
+      ),
     );
   }
 
@@ -2203,6 +2552,7 @@ class CashewAppController extends ChangeNotifier {
           session.instanceId,
           session.userId,
         )).length;
+    _bumpDataRevision();
   }
 
   Future<void> _reloadLocalTransactions() async {
@@ -2210,6 +2560,7 @@ class CashewAppController extends ChangeNotifier {
     if (session == null) {
       _allTransactions = const [];
       _ledgerTransactions = const [];
+      _bumpDataRevision();
       return;
     }
     _allTransactions = await transactionRepository.listAllActiveTransactions(
@@ -2223,6 +2574,7 @@ class CashewAppController extends ChangeNotifier {
         : _allTransactions
               .where((tx) => tx.ledgerId == ledgerId)
               .toList(growable: false);
+    _bumpDataRevision();
   }
 
   Future<void> _reloadLocalLedgerState() async {
@@ -2232,13 +2584,18 @@ class CashewAppController extends ChangeNotifier {
       _categories = const [];
       _allCategories = const [];
       _accounts = const [];
+      _boundAccountsByLedger = const {};
       _allTransactions = const [];
       _ledgerTransactions = const [];
       _savingPlans = const [];
       _accountAdjustments = const [];
       _recurringTasks = const [];
       _syncCursors = const [];
+      _openConflictDrafts = const [];
+      _networkFailedOutbox = const [];
+      _pendingOutboxCount = 0;
       _selectedLedgerId = null;
+      _bumpDataRevision();
       return;
     }
     _ledgers = await sessionRepository.listLedgersForSession(
@@ -2337,6 +2694,7 @@ class CashewAppController extends ChangeNotifier {
                   t.userId.equals(session.userId),
             ))
             .get();
+    _bumpDataRevision();
   }
 
   // ---- Saving Plans (Personal Domain, §10) ----
@@ -2397,7 +2755,7 @@ class CashewAppController extends ChangeNotifier {
         message: '已存在同名存钱计划「$trimmed」',
       );
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final id = _uuid.v4();
     final normEnd = (endDate != null && endDate.isNotEmpty) ? endDate : null;
     final outbox = OutboxDependencyEngine(database);
@@ -2507,7 +2865,7 @@ class CashewAppController extends ChangeNotifier {
         );
       }
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final normEnd = (endDate != null && endDate.isNotEmpty) ? endDate : null;
     final outbox = OutboxDependencyEngine(database);
     await database.transaction(() async {
@@ -2564,7 +2922,7 @@ class CashewAppController extends ChangeNotifier {
   Future<void> setSavingPlanArchived(String planId, bool archived) async {
     final session = _requireSession();
     final existing = _savingPlans.firstWhere((p) => p.id == planId);
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final nextStatus = archived ? 'archived' : 'active';
     final outbox = OutboxDependencyEngine(database);
     await database.transaction(() async {
@@ -2625,7 +2983,7 @@ class CashewAppController extends ChangeNotifier {
         message: '该存钱计划已有存入记录，仅支持归档',
       );
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final outbox = OutboxDependencyEngine(database);
     await database.transaction(() async {
       final deps = await outbox.findActiveMutationIdsForEntities(
@@ -2757,20 +3115,44 @@ class CashewAppController extends ChangeNotifier {
           note: note,
         );
       } else if (type == 'transfer') {
-        await transactionRepository.createPersonalTransferOffline(
-          instanceId: session.instanceId,
-          userId: session.userId,
-          transactionId: _uuid.v4(),
-          mutationId: _uuid.v4(),
-          amountCent: amountCent,
-          fromAccountId: accountId,
-          toAccountId: toAccountId!,
-          ledgerId: ledgerId,
-          savingPlanId: savingPlanId,
-          bizDate: bizDate,
-          bizTime: bizTime,
-          note: note,
-        );
+        final targetToId = toAccountId!;
+        if (!isOwnAccount(targetToId)) {
+          final targetLedgerId = ledgerId ?? selectedLedger?.id;
+          if (targetLedgerId == null) {
+            throw const TransactionStorageException(
+              errorCode: 'LEDGER_NOT_FOUND',
+              message: '跨成员转账必须指定归属账本',
+            );
+          }
+          await transactionRepository.createLedgerTransferOffline(
+            instanceId: session.instanceId,
+            userId: session.userId,
+            ledgerId: targetLedgerId,
+            transactionId: _uuid.v4(),
+            mutationId: _uuid.v4(),
+            amountCent: amountCent,
+            fromAccountId: accountId,
+            toAccountId: targetToId,
+            bizDate: bizDate,
+            bizTime: bizTime,
+            note: note,
+          );
+        } else {
+          await transactionRepository.createPersonalTransferOffline(
+            instanceId: session.instanceId,
+            userId: session.userId,
+            transactionId: _uuid.v4(),
+            mutationId: _uuid.v4(),
+            amountCent: amountCent,
+            fromAccountId: accountId,
+            toAccountId: targetToId,
+            ledgerId: ledgerId,
+            savingPlanId: savingPlanId,
+            bizDate: bizDate,
+            bizTime: bizTime,
+            note: note,
+          );
+        }
       } else {
         final targetLedgerId = ledgerId ?? selectedLedger?.id;
         if (targetLedgerId == null) {
@@ -2834,7 +3216,31 @@ class CashewAppController extends ChangeNotifier {
     Future<T> Function(String accessToken) fn,
   ) async {
     final session = _requireSession();
-    return fn(session.accessToken);
+    try {
+      final result = await tokenCoordinator.runAuthenticated(
+        session,
+        (currentSession) => fn(currentSession.accessToken),
+      );
+      final latest = await sessionRepository.getActiveSession();
+      if (latest != null &&
+          latest.instanceId == session.instanceId &&
+          latest.userId == session.userId &&
+          (latest.accessToken != session.accessToken ||
+              latest.refreshToken != session.refreshToken ||
+              latest.authEpoch != session.authEpoch ||
+              latest.syncEpoch != session.syncEpoch)) {
+        _activeSession = latest;
+      }
+      return result;
+    } on CashewApiException catch (e) {
+      final code = e.errorResponse?.errorCode;
+      if (e.statusCode == 401 ||
+          code == CashewErrorCode.authEpochMismatch ||
+          code == CashewErrorCode.authRefreshRevoked) {
+        requireReauthentication(message: e.message);
+      }
+      rethrow;
+    }
   }
 
   // ---- Credit Card Split & Target-Balance Reconciliation (§8.1 / §8.2) ----
@@ -2942,16 +3348,29 @@ class CashewAppController extends ChangeNotifier {
         message: '对账生效日不能早于账户期初生效日',
       );
     }
-    // §8.2 Precondition 1: check BOTH payload AND existing local transaction endpoints
-    // so delete payloads ({deleted_at}) and account-swap edits cannot slip past!
-    final txById = {for (final t in _allTransactions) t.id: t};
+    // §8.2 Precondition 1: check BOTH payload, conflict server_record_json AND
+    // all SQLite transaction rows (including soft-deleted rows) so pending deletes
+    // and account-swap edits cannot slip past!
+    final allSqliteTxRows =
+        await (database.select(database.localTransactions)..where(
+              (t) =>
+                  t.instanceId.equals(session.instanceId) &
+                  t.userId.equals(session.userId),
+            ))
+            .get();
+    final txById = {for (final t in allSqliteTxRows) t.id: t};
     bool touchesAccount(
       String entityType,
       String entityId,
-      String payloadJson,
-    ) {
+      String payloadJson, {
+      String? serverRecordJson,
+    }) {
       if (entityId == accountId) return true;
       if (_payloadReferencesAccount(payloadJson, accountId)) return true;
+      if (serverRecordJson != null &&
+          _payloadReferencesAccount(serverRecordJson, accountId)) {
+        return true;
+      }
       if (entityType == 'transaction') {
         final tx = txById[entityId];
         if (tx != null &&
@@ -2963,7 +3382,12 @@ class CashewAppController extends ChangeNotifier {
     }
 
     final hasConflict = _openConflictDrafts.any(
-      (d) => touchesAccount(d.entityType, d.entityId, d.localPayloadJson),
+      (d) => touchesAccount(
+        d.entityType,
+        d.entityId,
+        d.localPayloadJson,
+        serverRecordJson: d.serverRecordJson,
+      ),
     );
     if (hasConflict) {
       throw const AccountStorageException(
@@ -3001,7 +3425,7 @@ class CashewAppController extends ChangeNotifier {
     }
     final id = _uuid.v4();
     final commandId = _uuid.v4();
-    await _runAuthenticatedCall(
+    final resp = await _runAuthenticatedCall(
       (token) => apiClient.createAccountAdjustment(
         session.serverUrl,
         token,
@@ -3017,8 +3441,45 @@ class CashewAppController extends ChangeNotifier {
         baselineAccountVersion: freshAcc.accountBalanceVersion,
       ),
     );
-    await syncNow();
-    return _accountAdjustments.firstWhere((a) => a.id == id);
+    try {
+      await syncNow();
+    } catch (_) {
+      // Server already committed adjustment; fall back to response DTO below.
+    }
+    final synced = _accountAdjustments.where((a) => a.id == id).firstOrNull;
+    if (synced != null) return synced;
+    final adjMap = resp['adjustment'];
+    if (adjMap is Map) {
+      final dto = AccountAdjustmentDto.fromJson(
+        Map<String, dynamic>.from(adjMap),
+      );
+      await database
+          .into(database.localAccountAdjustments)
+          .insertOnConflictUpdate(
+            LocalAccountAdjustmentsCompanion.insert(
+              id: dto.id,
+              instanceId: session.instanceId,
+              userId: session.userId,
+              accountId: dto.accountId,
+              deltaCent: int.parse(dto.deltaCent),
+              targetBalanceCent: int.parse(dto.targetBalanceCent),
+              effectiveDate: dto.effectiveDate,
+              reason: Value(dto.reason),
+              baselineAccountVersion: Value(dto.baselineAccountVersion),
+              createdAt: dto.createdAt,
+              updatedAt: dto.updatedAt,
+              deletedAt: Value(dto.deletedAt),
+              lastSeq: Value(dto.lastSeq),
+            ),
+          );
+      await _reloadSavingPlansAndExtras();
+      notifyListeners();
+      return _accountAdjustments.firstWhere((a) => a.id == dto.id);
+    }
+    throw const AccountStorageException(
+      errorCode: 'SYNC_REQUIRED',
+      message: '对账已提交，但本地同步刷新失败，请稍后手动同步',
+    );
   }
 
   // ---- Recurring Tasks (Personal Domain, §9) ----
@@ -3064,7 +3525,7 @@ class CashewAppController extends ChangeNotifier {
         message: '执行日期最多为 28 号',
       );
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final existing = existingId == null
         ? null
         : _recurringTasks.cast<RecurringTaskDto?>().firstWhere(
@@ -3170,22 +3631,48 @@ class CashewAppController extends ChangeNotifier {
     final existing = _recurringTasks.firstWhere((t) => t.id == taskId);
     if (enabled) {
       final template = existing.txnTemplate;
-      final activeIds = _accounts
+      final activeOwnIds = _accounts
           .where((a) => a.deletedAt == null && a.archivedAt == null)
           .map((a) => a.id)
           .toSet();
+      final ledgerId = existing.ledgerId;
       final validLedger =
-          existing.ledgerId != null &&
-          _ledgers.any((l) => l.id == existing.ledgerId && l.deletedAt == null);
+          ledgerId != null &&
+          _ledgers.any((l) => l.id == ledgerId && l.deletedAt == null);
+      final ledgerBound = ledgerId == null
+          ? const <LocalLedgerBoundAccount>[]
+          : boundAccountsForLedger(ledgerId);
+      final ledgerHasBindings = ledgerBound.isNotEmpty;
+      final activeBoundIds = ledgerBound
+          .where((b) => b.archivedAt == null)
+          .map((b) => b.accountId)
+          .toSet();
+      final activeMemberBoundIds = ledgerBound
+          .where((b) => b.archivedAt == null && b.ownerUserId != session.userId)
+          .map((b) => b.accountId)
+          .toSet();
+
+      bool isValidAccount(String? accId, {required bool allowMemberInflow}) {
+        if (accId == null || accId.isEmpty) return false;
+        if (activeOwnIds.contains(accId)) {
+          return !ledgerHasBindings || activeBoundIds.contains(accId);
+        }
+        return allowMemberInflow && activeMemberBoundIds.contains(accId);
+      }
+
+      final validPrimary = isValidAccount(
+        template.accountId,
+        allowMemberInflow: template.type == 'income',
+      );
       final validTarget = template.type == 'transfer'
           ? validLedger &&
-                activeIds.contains(template.toAccountId) &&
+                isValidAccount(template.toAccountId, allowMemberInflow: true) &&
                 template.accountId != template.toAccountId
           : validLedger &&
                 _allCategories.any(
                   (c) =>
                       c.id == template.categoryId &&
-                      c.ledgerId == existing.ledgerId &&
+                      c.ledgerId == ledgerId &&
                       c.kind == template.type &&
                       c.archivedAt == null &&
                       c.deletedAt == null,
@@ -3199,16 +3686,14 @@ class CashewAppController extends ChangeNotifier {
               (existing.rule.dayOfYearMonth ?? 0) > 28,
         _ => false,
       };
-      if (!activeIds.contains(template.accountId) ||
-          !validTarget ||
-          invalidDay) {
+      if (!validPrimary || !validTarget || invalidDay) {
         throw const AccountStorageException(
           errorCode: 'VALIDATION_FAILED',
-          message: '请先编辑任务，重新选择有效的账户、账本、分类及不超过 28 号的执行日期',
+          message: '请先编辑任务，重新选择有效的已绑定账户、账本、分类及不超过 28 号的执行日期',
         );
       }
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final linkedLedger = existing.ledgerId == null
         ? null
         : _ledgers.cast<LocalLedger?>().firstWhere(
@@ -3281,7 +3766,7 @@ class CashewAppController extends ChangeNotifier {
   Future<void> deleteRecurringTask(String taskId) async {
     final session = _requireSession();
     final existing = _recurringTasks.firstWhere((t) => t.id == taskId);
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final outbox = OutboxDependencyEngine(database);
     await database.transaction(() async {
       final deps = await outbox.findActiveMutationIdsForEntities(

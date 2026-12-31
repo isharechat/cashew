@@ -2,9 +2,15 @@
 abstract final class CashewClock {
   static const Duration _shanghaiOffset = Duration(hours: 8);
 
+  /// Optional test-only clock override so date-sensitive tests are deterministic
+  /// regardless of wall-clock date/month rollovers.
+  static DateTime Function()? debugNowOverride;
+
   /// Current wall-clock time in `Asia/Shanghai` (represented as UTC fields for timezone safety).
   static DateTime nowShanghai([DateTime? instant]) {
-    return (instant ?? DateTime.now()).toUtc().add(_shanghaiOffset);
+    return (instant ?? debugNowOverride?.call() ?? DateTime.now())
+        .toUtc()
+        .add(_shanghaiOffset);
   }
 
   /// Current business date `YYYY-MM-DD` in `Asia/Shanghai`.

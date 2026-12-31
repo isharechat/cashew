@@ -23,6 +23,7 @@ import '../helpers/golden_fonts.dart';
 
 Future<({CashewDatabase db, CashewAppController ctrl})> _seedController({
   http.Client? httpClient,
+  int extraAccounts = 0,
 }) async {
   final db = CashewDatabase.inMemory();
   const now = '2026-12-27T10:00:00+08:00';
@@ -142,6 +143,27 @@ Future<({CashewDatabase db, CashewAppController ctrl})> _seedController({
           lastSeq: const Value('2'),
         ),
       );
+
+  for (var i = 0; i < extraAccounts; i++) {
+    await db
+        .into(db.localAccounts)
+        .insert(
+          LocalAccountsCompanion.insert(
+            id: 'acc_extra_$i',
+            instanceId: instanceId,
+            userId: userId,
+            accountGroup: 'fund',
+            subType: 'bank_card',
+            iconKey: 'bank_cmb',
+            name: '额外账户 ${i + 1}',
+            openingBalanceCent: Value(1000 + i),
+            openingEffectiveDate: const Value('2026-12-10'),
+            createdAt: now,
+            updatedAt: now,
+            lastSeq: Value('${10 + i}'),
+          ),
+        );
+  }
 
   await db.customStatement(
     "INSERT OR IGNORE INTO local_ledger_bound_accounts "
@@ -691,6 +713,50 @@ void main() {
       }
     });
   }
+
+  testWidgets(
+    'recurring account picker keeps confirm reachable on short screen with keyboard and many accounts',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 600);
+      tester.view.devicePixelRatio = 1;
+      tester.view.padding = const FakeViewPadding(top: 40, bottom: 24);
+      tester.view.viewPadding = const FakeViewPadding(top: 40, bottom: 24);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+      addTearDown(tester.view.reset);
+
+      final (:db, :ctrl) = await _seedController(extraAccounts: 12);
+      addTearDown(() async {
+        ctrl.dispose();
+        await db.close();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: CashewTheme.light(),
+          home: RecurringTasksScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('recurring_create_btn')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('recurring_account')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('recurring_account')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('record_account_sheet')), findsOneWidget);
+
+      final confirm = find.byKey(const Key('record_account_confirm_btn'));
+      expect(confirm, findsOneWidget);
+      final confirmRect = tester.getRect(confirm);
+      expect(confirmRect.top, greaterThanOrEqualTo(40));
+      expect(confirmRect.bottom, lessThanOrEqualTo(600 - 260));
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('record_account_sheet')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'editing a month-end plan clamps leap day and preserves linked deposits',

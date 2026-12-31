@@ -15,6 +15,10 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -45,7 +49,12 @@ public class CategoryMutationService {
 
     private List<Task> affectedTasks(SyncMutationItem item) {
         return db.sql("""
-                SELECT t.id,t.user_id,(t.txn_template->>'account_id')::uuid,(t.txn_template->>'to_account_id')::uuid
+                SELECT t.id,
+                       t.user_id,
+                       CASE WHEN COALESCE(t.txn_template->>'account_id', '') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                            THEN (t.txn_template->>'account_id')::uuid END,
+                       CASE WHEN COALESCE(t.txn_template->>'to_account_id', '') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                            THEN (t.txn_template->>'to_account_id')::uuid END
                 FROM recurring_tasks t JOIN categories c ON c.ledger_id=t.ledger_id
                     AND c.id::text=t.txn_template->>'category_id'
                 WHERE t.ledger_id=:ledger AND t.enabled AND t.deleted_at IS NULL
@@ -155,6 +164,15 @@ public class CategoryMutationService {
         if (p.has("parent_id")) parent = p.get("parent_id").isNull() ? null : UUID.fromString(text(p, "parent_id"));
         UUID id = item.entityId();
         UUID ledger = item.ledgerId();
+        if (create) {
+            Integer activeCount = db.sql("""
+                    SELECT COUNT(*) FROM categories WHERE ledger_id = :ledger AND deleted_at IS NULL
+                    """).param("ledger", ledger).query(Integer.class).single();
+            if (activeCount != null && activeCount >= MAX_CATEGORIES_PER_LEDGER) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "Category count limit reached for ledger (" + MAX_CATEGORIES_PER_LEDGER + ")");
+            }
+        }
         if (parent != null) {
             if (parent.equals(id)) throw conflict(ErrorCode.CATEGORY_CYCLE_FORBIDDEN);
             if (!create && hasChildren(id)) throw conflict(ErrorCode.CATEGORY_HAS_ACTIVE_CHILDREN);
@@ -192,6 +210,8 @@ public class CategoryMutationService {
     }
 
     private static final int MAX_CUSTOM_ICON_LEN = 65536;
+    private static final int MAX_CUSTOM_ICON_DIMENSION = 512;
+    private static final int MAX_CATEGORIES_PER_LEDGER = 500;
     private static final Pattern CUSTOM_ICON_DATA_URI = Pattern.compile(
             "^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$");
 
@@ -210,17 +230,97 @@ public class CategoryMutationService {
             if (value.length() > MAX_CUSTOM_ICON_LEN || !CUSTOM_ICON_DATA_URI.matcher(value).matches()) {
                 throw invalid();
             }
-            String b64 = value.substring(value.indexOf(',') + 1);
+            int comma = value.indexOf(',');
+            String mime = value.substring("data:image/".length(), value.indexOf(';'));
+            String b64 = value.substring(comma + 1);
+            byte[] decoded;
             try {
-                byte[] decoded = Base64.getDecoder().decode(b64);
-                if (decoded.length == 0) throw invalid();
+                decoded = Base64.getDecoder().decode(b64);
             } catch (IllegalArgumentException ex) {
                 throw invalid();
             }
+            if (decoded.length < 12) throw invalid();
+            validateDecodedImage(mime, decoded);
             return value;
         }
         if (value.length() > 64) throw invalid();
         return value;
+    }
+
+    private static void validateDecodedImage(String mime, byte[] bytes) {
+        switch (mime) {
+            case "png" -> {
+                if (bytes.length < 24
+                        || (bytes[0] & 0xFF) != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G'
+                        || bytes[4] != 0x0D || bytes[5] != 0x0A || bytes[6] != 0x1A || bytes[7] != 0x0A) {
+                    throw invalid();
+                }
+                int width = ((bytes[16] & 0xFF) << 24) | ((bytes[17] & 0xFF) << 16)
+                        | ((bytes[18] & 0xFF) << 8) | (bytes[19] & 0xFF);
+                int height = ((bytes[20] & 0xFF) << 24) | ((bytes[21] & 0xFF) << 16)
+                        | ((bytes[22] & 0xFF) << 8) | (bytes[23] & 0xFF);
+                checkDimensions(width, height);
+                verifyWithImageIo(bytes);
+            }
+            case "jpeg" -> {
+                if (bytes.length < 4
+                        || (bytes[0] & 0xFF) != 0xFF || (bytes[1] & 0xFF) != 0xD8 || (bytes[2] & 0xFF) != 0xFF) {
+                    throw invalid();
+                }
+                BufferedImage img = verifyWithImageIo(bytes);
+                checkDimensions(img.getWidth(), img.getHeight());
+            }
+            case "webp" -> {
+                if (bytes.length < 30
+                        || bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F'
+                        || bytes[8] != 'W' || bytes[9] != 'E' || bytes[10] != 'B' || bytes[11] != 'P') {
+                    throw invalid();
+                }
+                int[] dims = parseWebpDimensions(bytes);
+                if (dims == null) throw invalid();
+                checkDimensions(dims[0], dims[1]);
+            }
+            default -> throw invalid();
+        }
+    }
+
+    private static BufferedImage verifyWithImageIo(byte[] bytes) {
+        try {
+            BufferedImage img = ImageIO.read(new ByteArrayInputStream(bytes));
+            if (img == null) throw invalid();
+            return img;
+        } catch (IOException ex) {
+            throw invalid();
+        }
+    }
+
+    private static void checkDimensions(int width, int height) {
+        if (width < 1 || height < 1 || width > MAX_CUSTOM_ICON_DIMENSION || height > MAX_CUSTOM_ICON_DIMENSION) {
+            throw invalid();
+        }
+    }
+
+    private static int[] parseWebpDimensions(byte[] b) {
+        String chunk = new String(b, 12, 4, java.nio.charset.StandardCharsets.US_ASCII);
+        if ("VP8 ".equals(chunk) && b.length >= 30) {
+            if ((b[23] & 0xFF) != 0x9D || (b[24] & 0xFF) != 0x01 || (b[25] & 0xFF) != 0x2A) return null;
+            int w = ((b[26] & 0xFF) | ((b[27] & 0xFF) << 8)) & 0x3FFF;
+            int h = ((b[28] & 0xFF) | ((b[29] & 0xFF) << 8)) & 0x3FFF;
+            return new int[]{w, h};
+        }
+        if ("VP8L".equals(chunk) && b.length >= 25) {
+            if ((b[20] & 0xFF) != 0x2F) return null;
+            int bits = (b[21] & 0xFF) | ((b[22] & 0xFF) << 8) | ((b[23] & 0xFF) << 16) | ((b[24] & 0xFF) << 24);
+            int w = (bits & 0x3FFF) + 1;
+            int h = ((bits >>> 14) & 0x3FFF) + 1;
+            return new int[]{w, h};
+        }
+        if ("VP8X".equals(chunk) && b.length >= 30) {
+            int w = 1 + ((b[24] & 0xFF) | ((b[25] & 0xFF) << 8) | ((b[26] & 0xFF) << 16));
+            int h = 1 + ((b[27] & 0xFF) | ((b[28] & 0xFF) << 8) | ((b[29] & 0xFF) << 16));
+            return new int[]{w, h};
+        }
+        return null;
     }
 
     private static ApiException invalid() {

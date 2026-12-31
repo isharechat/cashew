@@ -13,10 +13,44 @@ import 'asset_detail_screen.dart';
 import 'balance_sheet_screen.dart';
 
 /// 1:1 Figma restoration of `03 资产总览` (`3:467`) per `docs/design.md` §3.2, §4.2, §8.1.
-class AssetOverviewTabView extends StatefulWidget {
-  const AssetOverviewTabView({super.key, required this.controller});
+/// Top header bar of the asset overview tab, pinned above the pull-to-refresh area.
+class AssetOverviewTopBar extends StatelessWidget {
+  const AssetOverviewTopBar({super.key, required this.controller});
 
   final CashewAppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            '资产',
+            style: CashewTypography.pageTitle(color: colors.ink),
+          ),
+        ),
+        CashewHeaderIconButton(
+          key: const Key('asset_add_account_button'),
+          icon: Icons.add_rounded,
+          iconSize: 24,
+          tooltip: '添加账户',
+          onTap: () => launchAddAssetFlow(context, controller: controller),
+        ),
+      ],
+    );
+  }
+}
+
+class AssetOverviewTabView extends StatefulWidget {
+  const AssetOverviewTabView({
+    super.key,
+    required this.controller,
+    this.showTopHeader = true,
+  });
+
+  final CashewAppController controller;
+  final bool showTopHeader;
 
   @override
   State<AssetOverviewTabView> createState() => _AssetOverviewTabViewState();
@@ -141,26 +175,74 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
           .showSnackBar(const SnackBar(content: Text('该账户已被引用，无法删除')));
       return;
     }
+    final activeBoundPlans = controller.savingPlans
+        .where(
+          (p) =>
+              p.accountId == acc.id &&
+              p.status == 'active' &&
+              p.deletedAt == null,
+        )
+        .toList(growable: false);
+    final hasPlans = activeBoundPlans.isNotEmpty;
+    final message = hasPlans
+        ? '「${acc.name}」已被引用，且关联了 ${activeBoundPlans.length} 个进行中的存钱计划。'
+              '归档账户将同时归档这些关联存钱计划以保留历史数据，是否继续？'
+        : '「${acc.name}」已被流水、对账调整、存钱计划或周期任务引用，仅可归档以保留历史数据。是否立即归档？';
     final confirmArchive = await showCashewConfirmDialog(
       context: context,
       title: '无法删除账户',
-      message: '「${acc.name}」已被流水、对账调整、存钱计划或周期任务引用，仅可归档以保留历史数据。是否立即归档？',
-      confirmLabel: '归档',
+      message: message,
+      confirmLabel: hasPlans ? '同时归档' : '归档',
       tone: CashewConfirmTone.warning,
       icon: Icons.archive_outlined,
     );
     if (!confirmArchive || !context.mounted) return;
     try {
-      await controller.archiveAccountOffline(acc.id);
+      if (hasPlans) {
+        await controller.archiveAccountWithBoundPlans(
+          accountId: acc.id,
+          archiveBoundPlans: true,
+        );
+      } else {
+        await controller.archiveAccountOffline(acc.id);
+      }
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('已归档「${acc.name}」')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              hasPlans
+                  ? '已归档「${acc.name}」及 ${activeBoundPlans.length} 个关联存钱计划'
+                  : '已归档「${acc.name}」',
+            ),
+          ),
+        );
       }
     } on AccountStorageException catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(e.message)));
+      if (!context.mounted) return;
+      if (e.errorCode == 'ACCOUNT_HAS_ACTIVE_SAVING_PLAN' && !hasPlans) {
+        final cascade = await showCashewConfirmDialog(
+          context: context,
+          title: '存在关联存钱计划',
+          message: '「${acc.name}」仍关联进行中的存钱计划，是否同时归档该账户与关联存钱计划？',
+          confirmLabel: '同时归档',
+          tone: CashewConfirmTone.warning,
+          icon: Icons.archive_outlined,
+        );
+        if (cascade && context.mounted) {
+          await controller.archiveAccountWithBoundPlans(
+            accountId: acc.id,
+            archiveBoundPlans: true,
+          );
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('已归档「${acc.name}」及关联存钱计划')),
+            );
+          }
+        }
+        return;
       }
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
     }
   }
 
@@ -194,6 +276,21 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
     }
   }
 
+  Future<void> _restoreArchived(BuildContext context, LocalAccount acc) async {
+    try {
+      await controller.restoreAccountOffline(acc.id);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('已恢复「${acc.name}」')));
+      }
+    } on AccountStorageException catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
+      }
+    }
+  }
+
   List<CashewSwipeAction> _buildAccountActions(
     BuildContext context,
     LocalAccount acc,
@@ -201,6 +298,14 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
     final colors = context.cashewColors;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return [
+      if (acc.archivedAt != null)
+        CashewSwipeAction(
+          key: Key('asset_swipe_restore_${acc.id}'),
+          icon: Icons.restore_rounded,
+          label: '恢复',
+          backgroundColor: isDark ? const Color(0xFF059669) : colors.income,
+          onTap: () => _restoreArchived(context, acc),
+        ),
       CashewSwipeAction(
         key: Key('asset_swipe_edit_${acc.id}'),
         icon: Icons.edit_outlined,
@@ -286,8 +391,10 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('资产', style: CashewTypography.pageTitle(color: colors.ink)),
-          const SizedBox(height: 16),
+          if (widget.showTopHeader) ...[
+            Text('资产', style: CashewTypography.pageTitle(color: colors.ink)),
+            const SizedBox(height: 16),
+          ],
           const CashewGlassCard(child: Text('金额超出可汇总范围')),
           const SizedBox(height: 12),
           _balanceSheetEntry(context),
@@ -316,25 +423,10 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Top Header: 资产  ...  [ + ]
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                '资产',
-                style: CashewTypography.pageTitle(color: colors.ink),
-              ),
-            ),
-            CashewHeaderIconButton(
-              key: const Key('asset_add_account_button'),
-              icon: Icons.add_rounded,
-              iconSize: 24,
-              tooltip: '添加账户',
-              onTap: () => launchAddAssetFlow(context, controller: controller),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
+        if (widget.showTopHeader) ...[
+          AssetOverviewTopBar(controller: controller),
+          const SizedBox(height: 16),
+        ],
 
         // Net Worth Glass Card (`净资产 👁` + total assets / liabilities)
         Container(

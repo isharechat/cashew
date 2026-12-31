@@ -160,6 +160,65 @@ class OutboxDependencyEngine {
     return result;
   }
 
+  /// Finds all active `recurring_task` mutation IDs whose `txn_template` references [accountId].
+  Future<List<String>> findActiveRecurringTaskMutationsReferencingAccount({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+  }) async {
+    final taskMutations =
+        await (_db.select(_db.outboxMutations)
+              ..where(
+                (t) =>
+                    t.instanceId.equals(instanceId) &
+                    t.userId.equals(userId) &
+                    t.entityType.equals('recurring_task') &
+                    t.status.isIn(activeStatuses),
+              )
+              ..orderBy([(t) => OrderingTerm.asc(t.createdAt)]))
+            .get();
+
+    final result = <String>[];
+    for (final m in taskMutations) {
+      final payload = jsonDecode(m.payloadJson);
+      if (payload is Map<String, dynamic>) {
+        final tpl = payload['txn_template'];
+        if (tpl is Map) {
+          if (tpl['account_id'] == accountId ||
+              tpl['to_account_id'] == accountId) {
+            result.add(m.mutationId);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  Future<bool> _wouldCreateCycle({
+    required String instanceId,
+    required String userId,
+    required String targetMutationId,
+    required Set<String> candidateDeps,
+  }) async {
+    if (candidateDeps.isEmpty) return false;
+    final active = await listActiveMutations(instanceId, userId);
+    final depsById = <String, List<String>>{
+      for (final m in active) m.mutationId: parseDependsOn(m),
+    };
+    final visited = <String>{};
+    final queue = <String>[...candidateDeps];
+    while (queue.isNotEmpty) {
+      final cur = queue.removeLast();
+      if (cur == targetMutationId) return true;
+      if (!visited.add(cur)) continue;
+      final next = depsById[cur];
+      if (next != null) {
+        queue.addAll(next);
+      }
+    }
+    return false;
+  }
+
   /// Enqueues an outbox mutation inside the caller's active drift transaction,
   /// applying pre-push same-record edit coalescing when [allowCoalesce] is true
   /// and an eligible `pending` mutation for `(entityType, entityId)` already exists.
@@ -204,42 +263,64 @@ class OutboxDependencyEngine {
               .getSingleOrNull();
 
       if (existingPending != null) {
-        final mergedPayload = <String, Object?>{};
-        final prevMap = jsonDecode(existingPending.payloadJson);
-        if (prevMap is Map) {
-          for (final entry in prevMap.entries) {
-            mergedPayload[entry.key.toString()] = entry.value;
-          }
-        }
-        mergedPayload.addAll(payload);
-        // Preserve `create` semantics (no base_seq needed for a coalesced create).
-        if (existingPending.operation == 'create') {
-          mergedPayload.remove('base_seq');
-        }
-
-        final mergedDeps = <String>{
-          ...parseDependsOn(existingPending),
-          ...dedupDeps,
-        }..remove(existingPending.mutationId);
-
-        final canonicalJson = CanonicalJsonHasher.canonicalize(mergedPayload);
-        final hash = CanonicalJsonHasher.sha256Hex(mergedPayload);
-
-        await (_db.update(
-          _db.outboxMutations,
-        )..where((t) => t.mutationId.equals(existingPending.mutationId))).write(
-          OutboxMutationsCompanion(
-            dependsOnJson: Value(jsonEncode(mergedDeps.toList())),
-            payloadJson: Value(canonicalJson),
-            payloadHash: Value(hash),
-            membershipEpoch: Value(
-              membershipEpoch ?? existingPending.membershipEpoch,
-            ),
-            contentEpoch: Value(contentEpoch ?? existingPending.contentEpoch),
-            updatedAt: Value(timestamp),
-          ),
+        final candidateNewDeps = <String>{...dedupDeps}
+          ..remove(existingPending.mutationId);
+        final createsCycle = await _wouldCreateCycle(
+          instanceId: instanceId,
+          userId: userId,
+          targetMutationId: existingPending.mutationId,
+          candidateDeps: candidateNewDeps,
         );
-        return existingPending.mutationId;
+        if (!createsCycle) {
+          final mergedPayload = <String, Object?>{};
+          final prevMap = jsonDecode(existingPending.payloadJson);
+          if (prevMap is Map) {
+            for (final entry in prevMap.entries) {
+              mergedPayload[entry.key.toString()] = entry.value;
+            }
+          }
+          mergedPayload.addAll(payload);
+          // Preserve `create` semantics (no base_seq needed for a coalesced create).
+          if (existingPending.operation == 'create') {
+            mergedPayload.remove('base_seq');
+          }
+
+          final mergedDeps = <String>{
+            ...parseDependsOn(existingPending),
+            ...candidateNewDeps,
+          }..remove(existingPending.mutationId);
+
+          final canonicalJson = CanonicalJsonHasher.canonicalize(mergedPayload);
+          final hash = CanonicalJsonHasher.sha256Hex(mergedPayload);
+          final updateLedgerFields =
+              ledgerId != null || payload.containsKey('ledger_id');
+
+          await (_db.update(_db.outboxMutations)
+                ..where((t) => t.mutationId.equals(existingPending.mutationId)))
+              .write(
+                OutboxMutationsCompanion(
+                  ledgerId: updateLedgerFields
+                      ? Value(ledgerId)
+                      : const Value.absent(),
+                  dependsOnJson: Value(jsonEncode(mergedDeps.toList())),
+                  payloadJson: Value(canonicalJson),
+                  payloadHash: Value(hash),
+                  membershipEpoch: updateLedgerFields
+                      ? Value(membershipEpoch)
+                      : Value(
+                          membershipEpoch ?? existingPending.membershipEpoch,
+                        ),
+                  contentEpoch: updateLedgerFields
+                      ? Value(contentEpoch)
+                      : Value(contentEpoch ?? existingPending.contentEpoch),
+                  updatedAt: Value(timestamp),
+                ),
+              );
+          return existingPending.mutationId;
+        }
+        // Coalescing would introduce a DAG cycle: fall through and enqueue as
+        // a sequential update strictly depending on existingPending.
+        dedupDeps.add(existingPending.mutationId);
       }
     }
 

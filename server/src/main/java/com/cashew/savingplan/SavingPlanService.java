@@ -2,6 +2,7 @@ package com.cashew.savingplan;
 
 import com.cashew.account.AccountRecord;
 import com.cashew.auth.AuthenticatedUser;
+import com.cashew.command.SyncMutationIdempotencyService;
 import com.cashew.common.ApiException;
 import com.cashew.common.ErrorCode;
 import com.cashew.common.TimeFormatters;
@@ -9,9 +10,11 @@ import com.cashew.common.Uint64Strings;
 import com.cashew.common.WriteTransactionLockOrderer;
 import com.cashew.meta.AppMeta;
 import com.cashew.meta.AppMetaRepository;
+import com.cashew.sync.SyncDtos;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -23,8 +26,11 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -38,17 +44,20 @@ public class SavingPlanService {
     private final JdbcClient db;
     private final AppMetaRepository appMetaRepository;
     private final WriteTransactionLockOrderer locks;
+    private final SyncMutationIdempotencyService mutationIdempotency;
     private final Clock clock;
 
     public SavingPlanService(
             JdbcClient db,
             AppMetaRepository appMetaRepository,
             WriteTransactionLockOrderer locks,
+            SyncMutationIdempotencyService mutationIdempotency,
             Clock clock
     ) {
         this.db = db;
         this.appMetaRepository = appMetaRepository;
         this.locks = locks;
+        this.mutationIdempotency = mutationIdempotency;
         this.clock = clock;
     }
 
@@ -118,46 +127,109 @@ public class SavingPlanService {
 
     public SavingPlanDto create(AuthenticatedUser actor, CreateSavingPlanRequest req) {
         UUID userId = actor.user().id();
-        validateMeta(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-saving-plan-create", req));
         return locks.execute(
                 () -> WriteTransactionLockOrderer.LockPlan.of(
                         req.accountId() == null ? List.of() : List.of(req.accountId()),
                         List.of(userId), List.of()),
-                locked -> createInLockedTx(
-                        userId, req.id(), req.name(), req.icon(), req.targetAmountCent(),
-                        req.accountId(), req.startDate(), req.endDate(), locked)
+                locked -> {
+                    validateMeta(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, SavingPlanDto.class);
+                    if (replay.isPresent()) return replay.get();
+                    SavingPlanDto dto = createInLockedTx(
+                            userId, req.id(), req.name(), req.icon(), req.targetAmountCent(),
+                            req.accountId(), req.startDate(), req.endDate(), locked);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedPlanReceipt(req.mutationId(), dto.id(), dto.lastSeq()), dto);
+                    return dto;
+                }
         );
     }
 
     public SavingPlanDto update(AuthenticatedUser actor, UUID planId, UpdateSavingPlanRequest req) {
         UUID userId = actor.user().id();
-        validateMeta(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-saving-plan-update", planId, req));
         return locks.execute(
-                () -> WriteTransactionLockOrderer.LockPlan.of(
-                        req.accountId() == null ? List.of() : List.of(req.accountId()),
-                        List.of(userId), List.of()),
-                locked -> updateInLockedTx(
-                        userId, planId, req.baseSeq(), req.name(), req.icon(), req.targetAmountCent(),
-                        req.accountId(), req.startDate(), req.endDate(), null, locked)
+                () -> {
+                    Set<UUID> accs = new LinkedHashSet<>();
+                    if (req.accountId() != null) accs.add(req.accountId());
+                    findById(planId).filter(p -> p.userId().equals(userId))
+                            .ifPresent(existing -> { if (existing.accountId() != null) accs.add(existing.accountId()); });
+                    return WriteTransactionLockOrderer.LockPlan.of(accs, List.of(userId), List.of());
+                },
+                locked -> {
+                    validateMeta(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, SavingPlanDto.class);
+                    if (replay.isPresent()) return replay.get();
+                    SavingPlanDto dto = updateInLockedTx(
+                            userId, planId, req.baseSeq(), req.name(), req.icon(), req.targetAmountCent(),
+                            req.accountId(), req.startDate(), req.endDate(), null, locked);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedPlanReceipt(req.mutationId(), dto.id(), dto.lastSeq()), dto);
+                    return dto;
+                }
         );
     }
 
     public SavingPlanDto archive(AuthenticatedUser actor, UUID planId, ArchiveOrDeleteRequest req) {
         UUID userId = actor.user().id();
-        validateMeta(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-saving-plan-archive", planId, req));
         return locks.execute(
-                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(userId), List.of()),
-                locked -> archiveInLockedTx(userId, planId, req.baseSeq(), locked)
+                () -> {
+                    Set<UUID> accs = new LinkedHashSet<>();
+                    findById(planId).filter(p -> p.userId().equals(userId))
+                            .ifPresent(existing -> { if (existing.accountId() != null) accs.add(existing.accountId()); });
+                    return WriteTransactionLockOrderer.LockPlan.of(accs, List.of(userId), List.of());
+                },
+                locked -> {
+                    validateMeta(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, SavingPlanDto.class);
+                    if (replay.isPresent()) return replay.get();
+                    SavingPlanDto dto = archiveInLockedTx(userId, planId, req.baseSeq(), locked);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedPlanReceipt(req.mutationId(), dto.id(), dto.lastSeq()), dto);
+                    return dto;
+                }
         );
     }
 
     public SavingPlanDto delete(AuthenticatedUser actor, UUID planId, ArchiveOrDeleteRequest req) {
         UUID userId = actor.user().id();
-        validateMeta(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-saving-plan-delete", planId, req));
         return locks.execute(
-                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(userId), List.of()),
-                locked -> deleteInLockedTx(userId, planId, req.baseSeq(), locked)
+                () -> {
+                    Set<UUID> accs = new LinkedHashSet<>();
+                    findById(planId).filter(p -> p.userId().equals(userId))
+                            .ifPresent(existing -> { if (existing.accountId() != null) accs.add(existing.accountId()); });
+                    return WriteTransactionLockOrderer.LockPlan.of(accs, List.of(userId), List.of());
+                },
+                locked -> {
+                    validateMeta(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, SavingPlanDto.class);
+                    if (replay.isPresent()) return replay.get();
+                    SavingPlanDto dto = deleteInLockedTx(userId, planId, req.baseSeq(), locked);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedPlanReceipt(req.mutationId(), dto.id(), dto.lastSeq()), dto);
+                    return dto;
+                }
         );
+    }
+
+    private static SyncDtos.SyncPushReceiptItem acceptedPlanReceipt(UUID mutationId, UUID planId, String lastSeq) {
+        return new SyncDtos.SyncPushReceiptItem(
+                mutationId, "saving_plan", planId, "accepted", lastSeq, Map.of(), null, null, null, null, null);
     }
 
     public SavingPlanDto createInLockedTx(
@@ -184,26 +256,36 @@ public class SavingPlanService {
 
         Instant now = clock.instant();
         long seq = locked.incrementUserSeq(userId, now);
-        db.sql("""
-                INSERT INTO saving_plans (
-                    id, user_id, name, icon, target_amount_cent, account_id,
-                    start_date, end_date, status, created_at, updated_at, deleted_at, last_seq
-                ) VALUES (
-                    :id, :uid, :name, :icon, :target, :aid,
-                    :sdate, :edate, 'active', :now, :now, NULL, :seq
-                )
-                """)
-                .param("id", id)
-                .param("uid", userId)
-                .param("name", name)
-                .param("icon", icon)
-                .param("target", targetAmountCent)
-                .param("aid", accountId)
-                .param("sdate", Date.valueOf(startDate))
-                .param("edate", endDate == null ? null : Date.valueOf(endDate))
-                .param("now", Timestamp.from(now))
-                .param("seq", seq)
-                .update();
+        try {
+            db.sql("""
+                    INSERT INTO saving_plans (
+                        id, user_id, name, icon, target_amount_cent, account_id,
+                        start_date, end_date, status, created_at, updated_at, deleted_at, last_seq
+                    ) VALUES (
+                        :id, :uid, :name, :icon, :target, :aid,
+                        :sdate, :edate, 'active', :now, :now, NULL, :seq
+                    )
+                    """)
+                    .param("id", id)
+                    .param("uid", userId)
+                    .param("name", name)
+                    .param("icon", icon)
+                    .param("target", targetAmountCent)
+                    .param("aid", accountId)
+                    .param("sdate", Date.valueOf(startDate))
+                    .param("edate", endDate == null ? null : Date.valueOf(endDate))
+                    .param("now", Timestamp.from(now))
+                    .param("seq", seq)
+                    .update();
+        } catch (DuplicateKeyException ex) {
+            String msg = ex.getMostSpecificCause() == null ? "" : ex.getMostSpecificCause().getMessage();
+            if (msg.contains("uq_saving_plans_active_name")) {
+                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.SAVING_PLAN_NAME_CONFLICT,
+                        "A saving plan with this name already exists");
+            }
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                    "Saving plan id already exists: " + id);
+        }
 
         return findById(id).orElseThrow();
     }
@@ -224,12 +306,20 @@ public class SavingPlanService {
         SavingPlanDto existing = findById(planId)
                 .filter(p -> p.userId().equals(userId))
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Saving plan not found"));
+        if (existing.accountId() != null && !locked.wasAccountPlanned(existing.accountId())) {
+            throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for existing saving plan account");
+        }
         if (existing.deletedAt() != null) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Saving plan is deleted");
         }
         if (baseSeq != null && !existing.lastSeq().equals(baseSeq)) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT, "base_seq mismatch");
         }
+        if (requestedStatus != null && !"active".equals(requestedStatus) && !"archived".equals(requestedStatus)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "Invalid saving plan status: " + requestedStatus);
+        }
+        String nextStatus = requestedStatus != null ? requestedStatus : existing.status();
 
         String name = normalizeNonBlank(rawName, "name", 64);
         String icon = normalizeNonBlank(rawIcon == null ? existing.icon() : rawIcon, "icon", 64);
@@ -241,7 +331,7 @@ public class SavingPlanService {
         }
         ensureUniqueName(userId, name, planId);
         if (accountId == null || !accountId.equals(existing.accountId())
-                || !"archived".equals(requestedStatus)) {
+                || !"archived".equals(nextStatus)) {
             validateBindableAccount(userId, accountId, locked);
         }
 
@@ -250,6 +340,7 @@ public class SavingPlanService {
                 SELECT EXISTS (
                     SELECT 1 FROM transactions
                     WHERE deleted_at IS NULL
+                      AND owner_user_id = :uid
                       AND saving_plan_id = :pid
                       AND (
                           biz_date < :sdate
@@ -261,6 +352,7 @@ public class SavingPlanService {
                       )
                 )
                 """)
+                .param("uid", userId)
                 .param("pid", planId)
                 .param("sdate", Date.valueOf(startDate))
                 .param("edate", endDate == null ? null : Date.valueOf(endDate))
@@ -271,29 +363,31 @@ public class SavingPlanService {
                     "Existing linked deposits fall outside the updated date range or target account");
         }
 
-        String nextStatus = (requestedStatus != null && ("active".equals(requestedStatus) || "archived".equals(requestedStatus)))
-                ? requestedStatus : existing.status();
-
         Instant now = clock.instant();
         long seq = locked.incrementUserSeq(userId, now);
-        db.sql("""
-                UPDATE saving_plans
-                SET name = :name, icon = :icon, target_amount_cent = :target, account_id = :aid,
-                    start_date = :sdate, end_date = :edate, status = :status,
-                    updated_at = :now, last_seq = :seq
-                WHERE id = :id
-                """)
-                .param("name", name)
-                .param("icon", icon)
-                .param("target", targetAmountCent)
-                .param("aid", accountId)
-                .param("sdate", Date.valueOf(startDate))
-                .param("edate", endDate == null ? null : Date.valueOf(endDate))
-                .param("status", nextStatus)
-                .param("now", Timestamp.from(now))
-                .param("seq", seq)
-                .param("id", planId)
-                .update();
+        try {
+            db.sql("""
+                    UPDATE saving_plans
+                    SET name = :name, icon = :icon, target_amount_cent = :target, account_id = :aid,
+                        start_date = :sdate, end_date = :edate, status = :status,
+                        updated_at = :now, last_seq = :seq
+                    WHERE id = :id
+                    """)
+                    .param("name", name)
+                    .param("icon", icon)
+                    .param("target", targetAmountCent)
+                    .param("aid", accountId)
+                    .param("sdate", Date.valueOf(startDate))
+                    .param("edate", endDate == null ? null : Date.valueOf(endDate))
+                    .param("status", nextStatus)
+                    .param("now", Timestamp.from(now))
+                    .param("seq", seq)
+                    .param("id", planId)
+                    .update();
+        } catch (DuplicateKeyException ex) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.SAVING_PLAN_NAME_CONFLICT,
+                    "A saving plan with this name already exists");
+        }
 
         return findById(planId).orElseThrow();
     }
@@ -307,6 +401,9 @@ public class SavingPlanService {
         SavingPlanDto existing = findById(planId)
                 .filter(p -> p.userId().equals(userId))
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Saving plan not found"));
+        if (existing.accountId() != null && !locked.wasAccountPlanned(existing.accountId())) {
+            throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for existing saving plan account");
+        }
         if (existing.deletedAt() != null) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Saving plan is deleted");
         }
@@ -330,6 +427,9 @@ public class SavingPlanService {
         SavingPlanDto existing = findById(planId)
                 .filter(p -> p.userId().equals(userId))
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Saving plan not found"));
+        if (existing.accountId() != null && !locked.wasAccountPlanned(existing.accountId())) {
+            throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for existing saving plan account");
+        }
         if (existing.deletedAt() != null) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Saving plan already deleted");
         }
@@ -338,9 +438,10 @@ public class SavingPlanService {
         }
         Boolean referenced = db.sql("""
                 SELECT EXISTS (
-                    SELECT 1 FROM transactions WHERE saving_plan_id = :pid AND deleted_at IS NULL
+                    SELECT 1 FROM transactions
+                    WHERE owner_user_id = :uid AND saving_plan_id = :pid AND deleted_at IS NULL
                 )
-                """).param("pid", planId).query(Boolean.class).single();
+                """).param("uid", userId).param("pid", planId).query(Boolean.class).single();
         if (Boolean.TRUE.equals(referenced)) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ENTITY_REFERENCED_ARCHIVE_ONLY,
                     "Saving plan has active deposits and can only be archived");
@@ -459,6 +560,9 @@ public class SavingPlanService {
         if (accountId == null) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "account_id is required");
         }
+        if (!locked.wasAccountPlanned(accountId)) {
+            throw new WriteTransactionLockOrderer.LockSetChangedException("Account was not in lock plan: " + accountId);
+        }
         AccountRecord acc = locked.account(accountId);
         if (acc == null) {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FOREIGN_ACCOUNT_FORBIDDEN, "Account not found");
@@ -500,6 +604,16 @@ public class SavingPlanService {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, field + " exceeds max length");
         }
         return trimmed;
+    }
+
+    private static long parseUint64(String raw, String field) {
+        try {
+            long value = Long.parseLong(raw.trim());
+            if (value < 0) throw new NumberFormatException();
+            return value;
+        } catch (NumberFormatException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid uint64 for " + field);
+        }
     }
 
     private static LocalDate parseDate(String raw, String field) {

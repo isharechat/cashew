@@ -63,6 +63,15 @@ public class AccountController {
         return accountService.archiveAccount(actor, accountId, request);
     }
 
+    @PostMapping("/{account_id}/unarchive")
+    public AccountDtos.AccountDto unarchiveAccount(
+            @AuthenticationPrincipal AuthenticatedUser actor,
+            @PathVariable("account_id") UUID accountId,
+            @Valid @RequestBody AccountDtos.ArchiveEntityRequest request
+    ) {
+        return accountService.unarchiveAccount(actor, accountId, request);
+    }
+
     @DeleteMapping("/{account_id}")
     public AccountDtos.AccountDto deleteAccount(
             @AuthenticationPrincipal AuthenticatedUser actor,

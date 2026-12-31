@@ -12,6 +12,7 @@ import com.cashew.meta.AppMetaRepository;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -202,8 +203,17 @@ public class AccountAdjustmentAndSplitService {
         UUID userId = actor.user().id();
         LocalDate effectiveDate = parseDate(req.effectiveDate(), "effective_date");
         long targetBalanceCent = parseSignedInt64(req.targetBalanceCent(), "target_balance_cent");
+        if (targetBalanceCent < -AccountService.MAX_SINGLE_AMOUNT_CENT
+                || targetBalanceCent > AccountService.MAX_SINGLE_AMOUNT_CENT) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.AMOUNT_OUT_OF_RANGE,
+                    "target_balance_cent must be within [-99999999999, 99999999999]");
+        }
         long baselineVer = parseUint64(req.baselineAccountVersion(), "baseline_account_version");
         String reason = req.reason() == null || req.reason().trim().isEmpty() ? null : req.reason().trim();
+        if (reason != null && reason.length() > 200) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "reason must be at most 200 characters");
+        }
 
         String hash = commands.computePayloadHash(List.of(
                 "create-adjustment", accountId, req.id(), req.instanceId(), req.syncEpoch(),
@@ -216,20 +226,29 @@ public class AccountAdjustmentAndSplitService {
                     var replay = commands.findReplayOrThrowMismatch(userId, req.commandId(), hash, AccountAdjustmentResponse.class);
                     if (replay.isPresent()) return replay.get();
 
-                    // §8.2: verify sync_round_id belongs to actor & matches sync_epoch
+                    Instant now = clock.instant();
+                    // §8.2: verify sync_round_id belongs to actor, is active & unexpired, and matches account_balance_version
                     Boolean roundValid = db.sql("""
                             SELECT EXISTS (
                                 SELECT 1 FROM sync_rounds
-                                WHERE id = :rid AND user_id = :uid AND sync_epoch = :se
+                                WHERE id = :rid
+                                  AND user_id = :uid
+                                  AND sync_epoch = :se
+                                  AND invalidated_at IS NULL
+                                  AND expires_at >= :now
+                                  AND (account_balance_versions_json ->> :aidStr) = :bverStr
                             )
                             """)
                             .param("rid", req.syncRoundId())
                             .param("uid", userId)
                             .param("se", Long.parseLong(req.syncEpoch()))
+                            .param("now", Timestamp.from(now))
+                            .param("aidStr", accountId.toString())
+                            .param("bverStr", Uint64Strings.format(baselineVer))
                             .query(Boolean.class).single();
                     if (!Boolean.TRUE.equals(roundValid)) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.SYNC_ROUND_INCONSISTENT,
-                                "sync_round_id is invalid or does not match current user/sync_epoch");
+                                "sync_round_id is invalid, expired, or does not match account balance version");
                     }
 
                     AccountRecord acc = locked.account(accountId);
@@ -252,36 +271,48 @@ public class AccountAdjustmentAndSplitService {
                     }
 
                     long currentBalance = computeAccountBalanceAsOf(acc, effectiveDate);
-                    long deltaCent = targetBalanceCent - currentBalance;
+                    long deltaCent;
+                    try {
+                        deltaCent = BigDecimal.valueOf(targetBalanceCent)
+                                .subtract(BigDecimal.valueOf(currentBalance))
+                                .longValueExact();
+                    } catch (ArithmeticException ex) {
+                        throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.SUMMARY_OVERFLOW,
+                                "Adjustment delta exceeds signed 64-bit range");
+                    }
                     if (deltaCent == 0L) {
                         throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.ADJUSTMENT_ZERO_DELTA,
                                 "Target balance already equals current balance as of " + effectiveDate);
                     }
 
-                    Instant now = clock.instant();
                     long userSeq = locked.incrementUserSeq(userId, now);
                     long newAccVer = locked.incrementAccountBalanceVersion(accountId, now);
 
-                    db.sql("""
-                            INSERT INTO account_adjustments (
-                                id, user_id, account_id, delta_cent, target_balance_cent, effective_date,
-                                reason, baseline_account_version, created_at, updated_at, deleted_at, last_seq
-                            ) VALUES (
-                                :id, :uid, :aid, :delta, :target, :edate,
-                                :reason, :bver, :now, :now, NULL, :seq
-                            )
-                            """)
-                            .param("id", req.id())
-                            .param("uid", userId)
-                            .param("aid", accountId)
-                            .param("delta", deltaCent)
-                            .param("target", targetBalanceCent)
-                            .param("edate", Date.valueOf(effectiveDate))
-                            .param("reason", reason)
-                            .param("bver", baselineVer)
-                            .param("now", Timestamp.from(now))
-                            .param("seq", userSeq)
-                            .update();
+                    try {
+                        db.sql("""
+                                INSERT INTO account_adjustments (
+                                    id, user_id, account_id, delta_cent, target_balance_cent, effective_date,
+                                    reason, baseline_account_version, created_at, updated_at, deleted_at, last_seq
+                                ) VALUES (
+                                    :id, :uid, :aid, :delta, :target, :edate,
+                                    :reason, :bver, :now, :now, NULL, :seq
+                                )
+                                """)
+                                .param("id", req.id())
+                                .param("uid", userId)
+                                .param("aid", accountId)
+                                .param("delta", deltaCent)
+                                .param("target", targetBalanceCent)
+                                .param("edate", Date.valueOf(effectiveDate))
+                                .param("reason", reason)
+                                .param("bver", baselineVer)
+                                .param("now", Timestamp.from(now))
+                                .param("seq", userSeq)
+                                .update();
+                    } catch (DuplicateKeyException ex) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                                "Adjustment id already exists: " + req.id());
+                    }
 
                     AccountAdjustmentDto dto = db.sql("""
                             SELECT id, user_id, account_id, delta_cent, target_balance_cent, effective_date,
@@ -316,6 +347,12 @@ public class AccountAdjustmentAndSplitService {
                     AccountRecord acc = locked.account(accountId);
                     if (acc == null || !acc.userId().equals(userId)) {
                         throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN, "Account not accessible");
+                    }
+                    if (acc.deletedAt() != null) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Account is deleted");
+                    }
+                    if (acc.archivedAt() != null) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED, "Archived account adjustments cannot be deleted");
                     }
 
                     AccountAdjustmentDto existing = db.sql("""

@@ -70,12 +70,16 @@ public class BootstrapAdminRunner implements ApplicationRunner {
         }
 
         String normalizedEmail = bootstrap.adminEmail().trim().toLowerCase(Locale.ROOT);
-        if (!normalizedEmail.contains("@") || normalizedEmail.length() > 254) {
+        if (normalizedEmail.isEmpty() || normalizedEmail.length() > 254
+                || !AuthService.SIMPLE_EMAIL_PATTERN.matcher(normalizedEmail).matches()) {
             throw new IllegalStateException("CASHEW_BOOTSTRAP_ADMIN_EMAIL must be a valid email address");
         }
         String rawPassword = bootstrap.adminPassword();
-        if (rawPassword.length() < 8 || rawPassword.length() > 128) {
+        if (rawPassword.isBlank() || rawPassword.length() < 8 || rawPassword.length() > 128) {
             throw new IllegalStateException("CASHEW_BOOTSTRAP_ADMIN_PASSWORD length must be between 8 and 128");
+        }
+        if (rawPassword.trim().toUpperCase(Locale.ROOT).startsWith("CHANGE_ME")) {
+            throw new IllegalStateException("CASHEW_BOOTSTRAP_ADMIN_PASSWORD must not use the CHANGE_ME placeholder");
         }
         String nickname = (bootstrap.adminNickname() == null || bootstrap.adminNickname().isBlank())
                 ? "管理员"

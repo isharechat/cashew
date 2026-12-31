@@ -9,6 +9,7 @@ import '../../core/domain/statistics_engine.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import 'category_donut_chart.dart';
 import 'statistics_filter_screen.dart';
 import 'subcategory_stats_sheet.dart';
@@ -40,6 +41,17 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
   Set<String> _selectedLedgerIds = {};
   Set<String> _selectedAccountIds = {};
   Set<String> _selectedCategoryIds = {};
+
+  Object? _cachedReportKey;
+  StatisticsReport? _cachedReport;
+  Object? _cachedBalanceKey;
+  PeriodBalanceSummary? _cachedPeriodBalance;
+
+  static String _sortedSetKey(Set<String> values) {
+    if (values.isEmpty) return '';
+    final list = values.toList()..sort();
+    return list.join(',');
+  }
 
   @override
   void initState() {
@@ -405,490 +417,574 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                     ? ctrl.ledgers.map((l) => l.id).toSet()
                     : _selectedLedgerIds,
               );
-              final report = StatisticsEngine.compute(
-                allTransactions: ctrl.allTransactions,
-                allCategories: ctrl.allCategories,
-                periodMode: _periodMode,
-                year: _year,
-                month: _month,
-                kind: _kind,
-                ledgerIds: _selectedLedgerIds,
-                accountIds: _selectedAccountIds,
-                categoryIds: _selectedCategoryIds,
-                isAllRange: isAllRange,
-                startDate: startDate,
-                endDate: endDate,
+              final ledgerKey = _sortedSetKey(_selectedLedgerIds);
+              final accountKey = _sortedSetKey(_selectedAccountIds);
+              final categoryKey = _sortedSetKey(_selectedCategoryIds);
+              final reportKey = (
+                ctrl.dataRevision,
+                _periodMode,
+                _year,
+                _month,
+                _kind,
+                ledgerKey,
+                accountKey,
+                categoryKey,
+                isAllRange,
+                startDate,
+                endDate,
               );
+              final StatisticsReport report;
+              if (_cachedReportKey == reportKey && _cachedReport != null) {
+                report = _cachedReport!;
+              } else {
+                report = StatisticsEngine.compute(
+                  allTransactions: ctrl.allTransactions,
+                  allCategories: ctrl.allCategories,
+                  periodMode: _periodMode,
+                  year: _year,
+                  month: _month,
+                  kind: _kind,
+                  ledgerIds: _selectedLedgerIds,
+                  accountIds: _selectedAccountIds,
+                  categoryIds: _selectedCategoryIds,
+                  isAllRange: isAllRange,
+                  startDate: startDate,
+                  endDate: endDate,
+                );
+                _cachedReportKey = reportKey;
+                _cachedReport = report;
+              }
               final (balStart, balEnd) = _resolveBalanceBounds(todayY);
-              final periodBalance = _selectedCategoryIds.isNotEmpty
-                  ? null
-                  : ctrl.periodBalanceSummary(
-                      ledgerIds: _selectedLedgerIds,
-                      accountIds: _selectedAccountIds,
-                      startDate: balStart,
-                      endDate: balEnd,
-                    );
-
-              return ListView(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+              final balanceKey = (
+                ctrl.dataRevision,
+                ctrl.todayBizDate,
+                ledgerKey,
+                accountKey,
+                _selectedCategoryIds.isNotEmpty,
+                balStart,
+                balEnd,
+              );
+              final PeriodBalanceSummary? periodBalance;
+              if (_cachedBalanceKey == balanceKey) {
+                periodBalance = _cachedPeriodBalance;
+              } else {
+                periodBalance = _selectedCategoryIds.isNotEmpty
+                    ? null
+                    : ctrl.periodBalanceSummary(
+                        ledgerIds: _selectedLedgerIds,
+                        accountIds: _selectedAccountIds,
+                        startDate: balStart,
+                        endDate: balEnd,
+                      );
+                _cachedBalanceKey = balanceKey;
+                _cachedPeriodBalance = periodBalance;
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Header: < 统计  |  [月 | 年] (strictly centered)  |  Filter icon
-                  SizedBox(
-                    height: 44,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                    child:
+                        // Header: < 统计  |  [月 | 年] (strictly centered)  |  Filter icon
+                        SizedBox(
+                          height: 44,
+                          child: Stack(
+                            alignment: Alignment.center,
                             children: [
-                              CashewHeaderIconButton.back(
-                                key: const Key('stats_back_btn'),
-                                onTap: () => Navigator.of(context).maybePop(),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    CashewHeaderIconButton.back(
+                                      key: const Key('stats_back_btn'),
+                                      onTap: () =>
+                                          Navigator.of(context).maybePop(),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '统计',
+                                      style: CashewTypography.navTitle(
+                                        color: colors.ink,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                              const SizedBox(width: 8),
-                              Text(
-                                '统计',
-                                style: CashewTypography.navTitle(
-                                  color: colors.ink,
+                              Container(
+                                height: 40,
+                                padding: const EdgeInsets.all(3),
+                                decoration: BoxDecoration(
+                                  color: colors.segmentedTrack,
+                                  borderRadius: BorderRadius.circular(
+                                    CashewRadius.pill,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    for (final mode
+                                        in StatisticsPeriodMode.values)
+                                      GestureDetector(
+                                        key: Key('stats_period_${mode.key}'),
+                                        onTap: () => setState(() {
+                                          _periodMode = mode;
+                                          _datePreset = null;
+                                          _customStartDate = null;
+                                          _customEndDate = null;
+                                        }),
+                                        child: Container(
+                                          width: 54,
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color:
+                                                _datePreset == null &&
+                                                    _periodMode == mode
+                                                ? colors.surfaceCard
+                                                : Colors.transparent,
+                                            borderRadius: BorderRadius.circular(
+                                              CashewRadius.pill,
+                                            ),
+                                            boxShadow:
+                                                _datePreset == null &&
+                                                    _periodMode == mode
+                                                ? [
+                                                    BoxShadow(
+                                                      color:
+                                                          colors.shadowAmbient,
+                                                      blurRadius: 4,
+                                                      offset: const Offset(
+                                                        0,
+                                                        1,
+                                                      ),
+                                                    ),
+                                                  ]
+                                                : null,
+                                          ),
+                                          child: Text(
+                                            mode.label,
+                                            style: CashewTypography.labelMedium(
+                                              color:
+                                                  _datePreset == null &&
+                                                      _periodMode == mode
+                                                  ? colors.ink
+                                                  : colors.ink2,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: CashewHeaderIconButton.custom(
+                                  key: const Key('stats_filter_btn'),
+                                  tooltip: '自定义筛选',
+                                  onTap: _openScopeFilterScreen,
+                                  child: CustomPaint(
+                                    size: const Size(22, 22),
+                                    painter: _FilterFunnelPainter(
+                                      color: _hasActiveFilter
+                                          ? colors.brandText
+                                          : colors.ink,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        Container(
-                          height: 40,
-                          padding: const EdgeInsets.all(3),
-                          decoration: BoxDecoration(
-                            color: colors.segmentedTrack,
-                            borderRadius: BorderRadius.circular(
-                              CashewRadius.pill,
+                  ),
+                  Expanded(
+                    child: CashewPullToRefresh(
+                      controller: ctrl,
+                      child: ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+                        children: [
+                          // Period Switcher Row: centered `<  [calendar] 2026-12  >`
+                          if (_datePreset == null)
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                CashewHeaderIconButton(
+                                  key: const Key('stats_prev_period'),
+                                  icon: Icons.chevron_left_rounded,
+                                  iconSize: 27,
+                                  tooltip:
+                                      _periodMode == StatisticsPeriodMode.month
+                                      ? '上个月'
+                                      : '上一年',
+                                  onTap: () => _stepPeriod(-1),
+                                ),
+                                const SizedBox(width: 14),
+                                InkWell(
+                                  key: const Key('stats_period_picker_btn'),
+                                  onTap: _openPeriodPickerSheet,
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 6,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        CustomPaint(
+                                          size: const Size(20, 20),
+                                          painter: _CalendarCheckPainter(
+                                            color: colors.ink,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 7),
+                                        Text(
+                                          _periodLabel(),
+                                          key: const Key('stats_period_label'),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: CashewTypography.numeric(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w500,
+                                            color: colors.ink,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 14),
+                                CashewHeaderIconButton(
+                                  key: const Key('stats_next_period'),
+                                  icon: Icons.chevron_right_rounded,
+                                  iconSize: 27,
+                                  tooltip:
+                                      _periodMode == StatisticsPeriodMode.month
+                                      ? '下个月'
+                                      : '下一年',
+                                  onTap: () => _stepPeriod(1),
+                                ),
+                              ],
+                            )
+                          else
+                            Center(
+                              child: InkWell(
+                                key: const Key('stats_period_picker_btn'),
+                                onTap: _openScopeFilterScreen,
+                                borderRadius: BorderRadius.circular(10),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      CustomPaint(
+                                        size: const Size(20, 20),
+                                        painter: _CalendarCheckPainter(
+                                          color: colors.ink,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 7),
+                                      Flexible(
+                                        child: Text(
+                                          _periodLabel(),
+                                          key: const Key('stats_period_label'),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: CashewTypography.numeric(
+                                            fontSize: 14.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: colors.ink,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              for (final mode in StatisticsPeriodMode.values)
-                                GestureDetector(
-                                  key: Key('stats_period_${mode.key}'),
-                                  onTap: () => setState(() {
-                                    _periodMode = mode;
-                                    _datePreset = null;
-                                    _customStartDate = null;
-                                    _customEndDate = null;
-                                  }),
+                          if (freshness.hasWarning) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              '⚠ 同步未完成',
+                              key: const Key('stats_sync_freshness'),
+                              textAlign: TextAlign.center,
+                              style: CashewTypography.meta(
+                                color: colors.pending,
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+
+                          if (periodBalance != null) ...[
+                            _PeriodBalanceCard(
+                              summary: periodBalance,
+                              onHelpTap: _openPeriodBalanceHelpSheet,
+                            ),
+                            const SizedBox(height: 14),
+                          ],
+
+                          // Card 1: 分类统计 (Donut Chart + 支出/收入 + Ranked Progress Bars)
+                          Container(
+                            padding: const EdgeInsets.all(18),
+                            decoration: BoxDecoration(
+                              color: colors.surfaceCard,
+                              borderRadius: BorderRadius.circular(
+                                CashewRadius.card,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: colors.shadowAmbient,
+                                  offset: const Offset(0, 4),
+                                  blurRadius: 14,
+                                ),
+                              ],
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  '分类统计',
+                                  style: CashewTypography.drawerTitle(
+                                    color: colors.ink,
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+
+                                // Donut Chart with outer category percentage callout labels matching Figma `04_statistics.png`
+                                CategoryDonutChart(
+                                  key: const Key('stats_category_donut'),
+                                  slices: [
+                                    for (
+                                      var i = 0;
+                                      i < report.positiveCategories.length;
+                                      i++
+                                    )
+                                      CategoryDonutSlice(
+                                        name: report.positiveCategories[i].name,
+                                        ratio:
+                                            report.positiveCategories[i].ratio,
+                                        color: CategoryIconCatalog.chartColorAt(
+                                          i,
+                                        ),
+                                      ),
+                                  ],
+                                  centerLabel: _kind == 'expense'
+                                      ? '总支出'
+                                      : '总收入',
+                                  centerValue: CashewMoneyFormat.formatCents(
+                                    _kind == 'expense'
+                                        ? report.totalExpenseCent
+                                        : report.totalIncomeCent,
+                                  ),
+                                  centerValueKey: const Key(
+                                    'stats_center_total',
+                                  ),
+                                  onSliceTap: (index) => _openCategoryDrillDown(
+                                    report.positiveCategories[index],
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+
+                                // 支出 / 收入 Toggle Pill
+                                Center(
                                   child: Container(
-                                    width: 54,
-                                    alignment: Alignment.center,
+                                    padding: const EdgeInsets.all(3),
                                     decoration: BoxDecoration(
-                                      color:
-                                          _datePreset == null &&
-                                              _periodMode == mode
-                                          ? colors.surfaceCard
-                                          : Colors.transparent,
+                                      color: colors.segmentedTrack,
                                       borderRadius: BorderRadius.circular(
                                         CashewRadius.pill,
                                       ),
-                                      boxShadow:
-                                          _datePreset == null &&
-                                              _periodMode == mode
-                                          ? [
-                                              BoxShadow(
-                                                color: colors.shadowAmbient,
-                                                blurRadius: 4,
-                                                offset: const Offset(0, 1),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        for (final entry in const [
+                                          ('expense', '支出'),
+                                          ('income', '收入'),
+                                        ])
+                                          GestureDetector(
+                                            key: Key('stats_kind_${entry.$1}'),
+                                            onTap: () => setState(
+                                              () => _kind = entry.$1,
+                                            ),
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 20,
+                                                    vertical: 5,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: _kind == entry.$1
+                                                    ? colors.surfaceCard
+                                                    : Colors.transparent,
+                                                borderRadius:
+                                                    BorderRadius.circular(
+                                                      CashewRadius.pill,
+                                                    ),
                                               ),
-                                            ]
-                                          : null,
+                                              child: Text(
+                                                entry.$2,
+                                                style:
+                                                    CashewTypography.labelMedium(
+                                                      color: _kind == entry.$1
+                                                          ? colors.ink
+                                                          : colors.ink2,
+                                                    ),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+
+                                // Category Ranking Bars
+                                if (report.positiveCategories.isEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 12,
                                     ),
                                     child: Text(
-                                      mode.label,
-                                      style: CashewTypography.labelMedium(
-                                        color:
-                                            _datePreset == null &&
-                                                _periodMode == mode
-                                            ? colors.ink
-                                            : colors.ink2,
+                                      '当前期间暂无正向分类数据',
+                                      textAlign: TextAlign.center,
+                                      style: CashewTypography.caption(
+                                        color: colors.ink3,
+                                      ),
+                                    ),
+                                  )
+                                else
+                                  for (
+                                    var i = 0;
+                                    i < report.positiveCategories.length;
+                                    i++
+                                  )
+                                    _CategoryRankBar(
+                                      item: report.positiveCategories[i],
+                                      color: CategoryIconCatalog.chartColorAt(
+                                        i,
+                                      ),
+                                      onTap: () => _openCategoryDrillDown(
+                                        report.positiveCategories[i],
+                                      ),
+                                    ),
+
+                                // Over-refund surplus shown under income tab without mixing into donut slices (Qianji mode)
+                                if (_kind == 'income' &&
+                                    report.refundIncomeCent > 0) ...[
+                                  Divider(height: 22, color: colors.divider),
+                                  ListTile(
+                                    key: const Key('stats_refund_income_row'),
+                                    contentPadding: EdgeInsets.zero,
+                                    dense: true,
+                                    title: Text(
+                                      '退款收入（不计入收入分类占比）',
+                                      style: CashewTypography.billTitle(
+                                        color: colors.ink,
+                                      ),
+                                    ),
+                                    trailing: Text(
+                                      '+${CashewMoneyFormat.formatCents(report.refundIncomeCent)}',
+                                      style: CashewTypography.billAmount(
+                                        color: colors.income,
                                       ),
                                     ),
                                   ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        Align(
-                          alignment: Alignment.centerRight,
-                          child: CashewHeaderIconButton.custom(
-                            key: const Key('stats_filter_btn'),
-                            tooltip: '自定义筛选',
-                            onTap: _openScopeFilterScreen,
-                            child: CustomPaint(
-                              size: const Size(22, 22),
-                              painter: _FilterFunnelPainter(
-                                color: _hasActiveFilter
-                                    ? colors.brandText
-                                    : colors.ink,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Period Switcher Row: centered `<  [calendar] 2026-12  >`
-                  if (_datePreset == null)
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        CashewHeaderIconButton(
-                          key: const Key('stats_prev_period'),
-                          icon: Icons.chevron_left_rounded,
-                          iconSize: 27,
-                          tooltip: _periodMode == StatisticsPeriodMode.month
-                              ? '上个月'
-                              : '上一年',
-                          onTap: () => _stepPeriod(-1),
-                        ),
-                        const SizedBox(width: 14),
-                        InkWell(
-                          key: const Key('stats_period_picker_btn'),
-                          onTap: _openPeriodPickerSheet,
-                          borderRadius: BorderRadius.circular(10),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 6,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                CustomPaint(
-                                  size: const Size(20, 20),
-                                  painter: _CalendarCheckPainter(
-                                    color: colors.ink,
-                                  ),
-                                ),
-                                const SizedBox(width: 7),
-                                Text(
-                                  _periodLabel(),
-                                  key: const Key('stats_period_label'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: CashewTypography.numeric(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w500,
-                                    color: colors.ink,
-                                  ),
-                                ),
+                                ],
                               ],
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 14),
-                        CashewHeaderIconButton(
-                          key: const Key('stats_next_period'),
-                          icon: Icons.chevron_right_rounded,
-                          iconSize: 27,
-                          tooltip: _periodMode == StatisticsPeriodMode.month
-                              ? '下个月'
-                              : '下一年',
-                          onTap: () => _stepPeriod(1),
-                        ),
-                      ],
-                    )
-                  else
-                    Center(
-                      child: InkWell(
-                        key: const Key('stats_period_picker_btn'),
-                        onTap: _openScopeFilterScreen,
-                        borderRadius: BorderRadius.circular(10),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              CustomPaint(
-                                size: const Size(20, 20),
-                                painter: _CalendarCheckPainter(
-                                  color: colors.ink,
-                                ),
-                              ),
-                              const SizedBox(width: 7),
-                              Flexible(
-                                child: Text(
-                                  _periodLabel(),
-                                  key: const Key('stats_period_label'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: CashewTypography.numeric(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: colors.ink,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  if (freshness.hasWarning) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      '⚠ 同步未完成',
-                      key: const Key('stats_sync_freshness'),
-                      textAlign: TextAlign.center,
-                      style: CashewTypography.meta(color: colors.pending),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
+                          const SizedBox(height: 14),
 
-                  if (periodBalance != null) ...[
-                    _PeriodBalanceCard(
-                      summary: periodBalance,
-                      onHelpTap: _openPeriodBalanceHelpSheet,
-                    ),
-                    const SizedBox(height: 14),
-                  ],
-
-                  // Card 1: 分类统计 (Donut Chart + 支出/收入 + Ranked Progress Bars)
-                  Container(
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceCard,
-                      borderRadius: BorderRadius.circular(CashewRadius.card),
-                      boxShadow: [
-                        BoxShadow(
-                          color: colors.shadowAmbient,
-                          offset: const Offset(0, 4),
-                          blurRadius: 14,
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
-                          '分类统计',
-                          style: CashewTypography.drawerTitle(
-                            color: colors.ink,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-
-                        // Donut Chart with outer category percentage callout labels matching Figma `04_statistics.png`
-                        CategoryDonutChart(
-                          key: const Key('stats_category_donut'),
-                          slices: [
-                            for (
-                              var i = 0;
-                              i < report.positiveCategories.length;
-                              i++
-                            )
-                              CategoryDonutSlice(
-                                name: report.positiveCategories[i].name,
-                                ratio: report.positiveCategories[i].ratio,
-                                color: CategoryIconCatalog.chartColorAt(i),
-                              ),
-                          ],
-                          centerLabel: _kind == 'expense' ? '总支出' : '总收入',
-                          centerValue: CashewMoneyFormat.formatCents(
-                            _kind == 'expense'
-                                ? report.totalExpenseCent
-                                : report.totalIncomeCent,
-                          ),
-                          centerValueKey: const Key('stats_center_total'),
-                          onSliceTap: (index) => _openCategoryDrillDown(
-                            report.positiveCategories[index],
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-
-                        // 支出 / 收入 Toggle Pill
-                        Center(
-                          child: Container(
-                            padding: const EdgeInsets.all(3),
+                          // Card 2: 月度收支趋势 (Bar Chart + 4-state pill)
+                          Container(
+                            padding: const EdgeInsets.all(18),
                             decoration: BoxDecoration(
-                              color: colors.segmentedTrack,
+                              color: colors.surfaceCard,
                               borderRadius: BorderRadius.circular(
-                                CashewRadius.pill,
+                                CashewRadius.card,
                               ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                for (final entry in const [
-                                  ('expense', '支出'),
-                                  ('income', '收入'),
-                                ])
-                                  GestureDetector(
-                                    key: Key('stats_kind_${entry.$1}'),
-                                    onTap: () =>
-                                        setState(() => _kind = entry.$1),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 20,
-                                        vertical: 5,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: _kind == entry.$1
-                                            ? colors.surfaceCard
-                                            : Colors.transparent,
-                                        borderRadius: BorderRadius.circular(
-                                          CashewRadius.pill,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        entry.$2,
-                                        style: CashewTypography.labelMedium(
-                                          color: _kind == entry.$1
-                                              ? colors.ink
-                                              : colors.ink2,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: colors.shadowAmbient,
+                                  offset: const Offset(0, 4),
+                                  blurRadius: 14,
+                                ),
                               ],
                             ),
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-
-                        // Category Ranking Bars
-                        if (report.positiveCategories.isEmpty)
-                          Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                            child: Text(
-                              '当前期间暂无正向分类数据',
-                              textAlign: TextAlign.center,
-                              style: CashewTypography.caption(
-                                color: colors.ink3,
-                              ),
-                            ),
-                          )
-                        else
-                          for (
-                            var i = 0;
-                            i < report.positiveCategories.length;
-                            i++
-                          )
-                            _CategoryRankBar(
-                              item: report.positiveCategories[i],
-                              color: CategoryIconCatalog.chartColorAt(i),
-                              onTap: () => _openCategoryDrillDown(
-                                report.positiveCategories[i],
-                              ),
-                            ),
-
-                        // Over-refund surplus shown under income tab without mixing into donut slices (Qianji mode)
-                        if (_kind == 'income' &&
-                            report.refundIncomeCent > 0) ...[
-                          Divider(height: 22, color: colors.divider),
-                          ListTile(
-                            key: const Key('stats_refund_income_row'),
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                            title: Text(
-                              '退款收入（不计入收入分类占比）',
-                              style: CashewTypography.billTitle(
-                                color: colors.ink,
-                              ),
-                            ),
-                            trailing: Text(
-                              '+${CashewMoneyFormat.formatCents(report.refundIncomeCent)}',
-                              style: CashewTypography.billAmount(
-                                color: colors.income,
-                              ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  '月度收支趋势',
+                                  style: CashewTypography.drawerTitle(
+                                    color: colors.ink,
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                                SizedBox(
+                                  height: 160,
+                                  child: _MonthlyTrendChart(
+                                    points: report.trendPoints,
+                                    mode: _trendMode,
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                Center(
+                                  child: Container(
+                                    padding: const EdgeInsets.all(3),
+                                    decoration: BoxDecoration(
+                                      color: colors.segmentedTrack,
+                                      borderRadius: BorderRadius.circular(
+                                        CashewRadius.pill,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        for (final m in TrendSeriesMode.values)
+                                          GestureDetector(
+                                            key: Key('stats_trend_${m.key}'),
+                                            onTap: () =>
+                                                setState(() => _trendMode = m),
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 14,
+                                                    vertical: 5,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: _trendMode == m
+                                                    ? colors.surfaceCard
+                                                    : Colors.transparent,
+                                                borderRadius:
+                                                    BorderRadius.circular(
+                                                      CashewRadius.pill,
+                                                    ),
+                                              ),
+                                              child: Text(
+                                                m.label,
+                                                style:
+                                                    CashewTypography.captionMedium(
+                                                      color: _trendMode == m
+                                                          ? colors.ink
+                                                          : colors.ink2,
+                                                    ),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Card 2: 月度收支趋势 (Bar Chart + 4-state pill)
-                  Container(
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceCard,
-                      borderRadius: BorderRadius.circular(CashewRadius.card),
-                      boxShadow: [
-                        BoxShadow(
-                          color: colors.shadowAmbient,
-                          offset: const Offset(0, 4),
-                          blurRadius: 14,
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
-                          '月度收支趋势',
-                          style: CashewTypography.drawerTitle(
-                            color: colors.ink,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        SizedBox(
-                          height: 160,
-                          child: _MonthlyTrendChart(
-                            points: report.trendPoints,
-                            mode: _trendMode,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        Center(
-                          child: Container(
-                            padding: const EdgeInsets.all(3),
-                            decoration: BoxDecoration(
-                              color: colors.segmentedTrack,
-                              borderRadius: BorderRadius.circular(
-                                CashewRadius.pill,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                for (final m in TrendSeriesMode.values)
-                                  GestureDetector(
-                                    key: Key('stats_trend_${m.key}'),
-                                    onTap: () => setState(() => _trendMode = m),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                        vertical: 5,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: _trendMode == m
-                                            ? colors.surfaceCard
-                                            : Colors.transparent,
-                                        borderRadius: BorderRadius.circular(
-                                          CashewRadius.pill,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        m.label,
-                                        style: CashewTypography.captionMedium(
-                                          color: _trendMode == m
-                                              ? colors.ink
-                                              : colors.ink2,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ],
@@ -1112,7 +1208,7 @@ class _CategoryRankBar extends StatelessWidget {
               decoration: BoxDecoration(color: color, shape: BoxShape.circle),
               alignment: Alignment.center,
               child: Text(
-                item.name.substring(0, 1),
+                item.name.isEmpty ? '' : item.name.characters.take(1).toString(),
                 style: CashewTypography.captionMedium(color: Colors.white),
               ),
             ),

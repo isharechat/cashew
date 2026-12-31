@@ -4,6 +4,8 @@ cashew:
     access-token-ttl-seconds: 900
     refresh-token-ttl-seconds: 2592000
     open-registration: false
+    rate-limit-enabled: false
+    rate-limit-max-per-minute: 30
   bootstrap:
     admin-email: ""
     admin-password: ""

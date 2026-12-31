@@ -285,16 +285,20 @@ abstract final class CategoryIconCatalog {
         _dataUriPattern.hasMatch(trimmed);
   }
 
+  static const int maxCustomIconInputBytes = 10 * 1024 * 1024;
+  static const int maxCustomIconSourceDimension = 4096;
+
   /// Decodes a custom image Data URI into bytes, using an in-memory LRU cache.
   /// Returns `null` if [icon] is not a valid custom image URI.
   static Uint8List? decodeCustomImageIcon(String? icon) {
-    if (!isCustomImageIcon(icon)) return null;
-    final key = icon!.trim();
+    if (icon == null) return null;
+    final key = icon.trim();
     final cached = _decodedCache.remove(key);
     if (cached != null) {
       _decodedCache[key] = cached;
       return cached;
     }
+    if (!isCustomImageIcon(key)) return null;
     try {
       final comma = key.indexOf(',');
       final bytes = base64Decode(key.substring(comma + 1));
@@ -316,6 +320,12 @@ abstract final class CategoryIconCatalog {
     Uint8List rawBytes, {
     int size = customIconTargetDimension,
   }) {
+    if (rawBytes.isEmpty) {
+      throw const FormatException('图片内容为空');
+    }
+    if (rawBytes.length > maxCustomIconInputBytes) {
+      throw const FormatException('图片文件过大（上限 10 MB），请换一张较小的图片');
+    }
     img.Image? decoded;
     try {
       decoded = img.decodeImage(rawBytes);
@@ -324,6 +334,12 @@ abstract final class CategoryIconCatalog {
     }
     if (decoded == null) {
       throw const FormatException('无法解析所选图片，请更换 PNG/JPG/WebP 图片');
+    }
+    if (decoded.width <= 0 ||
+        decoded.height <= 0 ||
+        decoded.width > maxCustomIconSourceDimension ||
+        decoded.height > maxCustomIconSourceDimension) {
+      throw const FormatException('图片尺寸超出限制（最大 4096×4096）');
     }
     final oriented = img.bakeOrientation(decoded);
     final resized = img.copyResizeCropSquare(
@@ -350,15 +366,21 @@ abstract final class CategoryIconCatalog {
       }
     }
 
-    // Final fallback at 96x96.
-    final smaller = img.copyResize(
-      resized,
-      width: 96,
-      height: 96,
-      interpolation: img.Interpolation.average,
-    );
-    final jpgBytes = img.encodeJpg(smaller, quality: 65);
-    return 'data:image/jpeg;base64,${base64Encode(jpgBytes)}';
+    // Final fallbacks at 96x96 then 64x64, enforcing maxCustomIconDataUriLength.
+    for (final (dim, q) in const [(96, 65), (64, 55)]) {
+      final smaller = img.copyResize(
+        resized,
+        width: dim,
+        height: dim,
+        interpolation: img.Interpolation.average,
+      );
+      final jpgBytes = img.encodeJpg(smaller, quality: q);
+      final uri = 'data:image/jpeg;base64,${base64Encode(jpgBytes)}';
+      if (uri.length <= maxCustomIconDataUriLength) {
+        return uri;
+      }
+    }
+    throw const FormatException('图片压缩后仍超出图标大小上限，请更换其他图片');
   }
 
   /// Returns a human-readable size label for a custom icon Data URI (e.g. `4.8 KB`).

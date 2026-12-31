@@ -342,8 +342,6 @@ class LocalRecurringTasks extends Table {
     'FOREIGN KEY (instance_id, user_id) REFERENCES server_sessions (instance_id, user_id) ON DELETE CASCADE',
     'FOREIGN KEY (instance_id, user_id, ledger_id) REFERENCES local_ledgers (instance_id, user_id, id)',
     'FOREIGN KEY (instance_id, user_id, category_id) REFERENCES local_categories (instance_id, user_id, id)',
-    'FOREIGN KEY (instance_id, user_id, account_id) REFERENCES local_accounts (instance_id, user_id, id)',
-    'FOREIGN KEY (instance_id, user_id, to_account_id) REFERENCES local_accounts (instance_id, user_id, id)',
   ];
 }
 
@@ -434,7 +432,7 @@ class CashewDatabase extends _$CashewDatabase {
     this._onTestUpgrade,
   ]);
 
-  static const int currentSchemaVersion = 10;
+  static const int currentSchemaVersion = 11;
 
   final int? _overrideSchemaVersion;
   final TestUpgradeCallback? _onTestUpgrade;
@@ -503,6 +501,10 @@ class CashewDatabase extends _$CashewDatabase {
       if (from < 6) {
         await m.createTable(localSavingPlans);
         await m.createTable(localAccountAdjustments);
+        // Reset user cursor so upgrades from v5 pull existing saving plans & adjustments.
+        await customStatement(
+          "UPDATE sync_cursors SET last_seq = '0' WHERE scope = 'user'",
+        );
       }
       if (from >= 6 && from < 8) {
         // dev shipped v6/v7 with local_adjustments; the prototype branch
@@ -541,6 +543,11 @@ class CashewDatabase extends _$CashewDatabase {
         if (from >= 3) {
           await m.alterTable(TableMigration(localTransactions));
         }
+      }
+      if (from < 11 && from >= 5) {
+        // Drop hard local_accounts FK on local_recurring_tasks so tasks targeting
+        // another member's bound account in a shared ledger sync cleanly.
+        await m.alterTable(TableMigration(localRecurringTasks));
       }
       if (_onTestUpgrade != null) {
         await _onTestUpgrade(m, from, to);
@@ -609,6 +616,29 @@ class CashewDatabase extends _$CashewDatabase {
       'CREATE INDEX IF NOT EXISTS idx_local_account_adjustments_account '
       'ON local_account_adjustments (instance_id, user_id, account_id, effective_date) '
       'WHERE deleted_at IS NULL',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_local_transactions_active_sort '
+      'ON local_transactions (instance_id, user_id, biz_date DESC, biz_time DESC, created_at DESC, id DESC) '
+      'WHERE deleted_at IS NULL',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_local_transactions_original '
+      'ON local_transactions (instance_id, user_id, original_transaction_id) '
+      'WHERE deleted_at IS NULL AND original_transaction_id IS NOT NULL',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_local_transactions_category '
+      'ON local_transactions (instance_id, user_id, category_id) '
+      'WHERE deleted_at IS NULL AND category_id IS NOT NULL',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_outbox_entity_status '
+      'ON outbox_mutations (instance_id, user_id, entity_type, entity_id, status)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_local_recurring_tasks_ledger '
+      'ON local_recurring_tasks (instance_id, user_id, ledger_id)',
     );
   }
 

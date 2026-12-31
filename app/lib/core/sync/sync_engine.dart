@@ -8,6 +8,8 @@ import '../network/network.dart';
 import '../storage/cashew_database.dart';
 import '../storage/outbox_dependency_engine.dart';
 import '../storage/session_storage_repository.dart';
+import '../storage/token_secure_store.dart';
+import 'auth_token_coordinator.dart';
 
 class _LocalWriteDuringPull implements Exception {
   const _LocalWriteDuringPull();
@@ -70,6 +72,9 @@ class SyncEngine {
   SyncEngine({
     required CashewDatabase database,
     required CashewApiClient apiClient,
+    TokenSecureStore? tokenStore,
+    SessionStorageRepository? sessionRepository,
+    AuthTokenCoordinator? tokenCoordinator,
     this.pageSize = 500,
     this.maxRoundRestarts = 3,
     this.onPagePulledForTest,
@@ -77,13 +82,23 @@ class SyncEngine {
     Uuid? uuid,
   }) : _db = database,
        _api = apiClient,
-       _sessionRepo = SessionStorageRepository(database),
+       _sessionRepo =
+           sessionRepository ??
+           SessionStorageRepository(database, tokenStore: tokenStore),
        _outbox = OutboxDependencyEngine(database),
-       _uuid = uuid ?? const Uuid();
+       _uuid = uuid ?? const Uuid() {
+    _tokenCoordinator =
+        tokenCoordinator ??
+        AuthTokenCoordinator(
+          apiClient: apiClient,
+          sessionRepository: _sessionRepo,
+        );
+  }
 
   final CashewDatabase _db;
   final CashewApiClient _api;
   final SessionStorageRepository _sessionRepo;
+  late final AuthTokenCoordinator _tokenCoordinator;
   final OutboxDependencyEngine _outbox;
   final Uuid _uuid;
   final int pageSize;
@@ -95,14 +110,15 @@ class SyncEngine {
   SyncPhase get phase => _phase;
 
   Future<SyncResult> syncNow() async {
-    var session = await _sessionRepo.getActiveSession();
-    if (session == null) {
+    final initialSession = await _sessionRepo.getActiveSession();
+    if (initialSession == null) {
       return const SyncResult(
         succeeded: false,
         phase: SyncPhase.authRequired,
         errorMessage: '未登录，无法同步',
       );
     }
+    var session = initialSession;
 
     final instanceId = session.instanceId;
     final userId = session.userId;
@@ -175,6 +191,7 @@ class SyncEngine {
     var pushedCount = 0;
     var isolatedCount = 0;
     var stagedConflictRecords = <_StagedConflictServerRecord>[];
+    var needsRecoveryPull = false;
 
     if (handshake.syncEpochChanged) {
       // Stop push, isolate all old-epoch outbox items into sync_conflict_drafts (§6.6)
@@ -188,33 +205,106 @@ class SyncEngine {
     } else {
       isolatedCount += await _isolateLostAccess(session, handshake);
 
-      // 2. Entity-dependency ordered Push
+      // 2. Entity-dependency ordered Push (with unified 401 refresh + error handling)
       _phase = SyncPhase.pushing;
-      final pushStats = await _pushAllReadyBatches(
-        session: session,
-        syncEpoch: activeSyncEpoch,
-      );
-      pushedCount = pushStats.pushedCount;
-      isolatedCount += pushStats.isolatedCount;
-      stagedConflictRecords = pushStats.stagedConflictRecords;
+      try {
+        final pushStats = await _pushAllReadyBatches(
+          session: session,
+          syncEpoch: activeSyncEpoch,
+        );
+        session = (await _sessionRepo.getActiveSession()) ?? session;
+        pushedCount = pushStats.pushedCount;
+        isolatedCount += pushStats.isolatedCount;
+        stagedConflictRecords = pushStats.stagedConflictRecords;
+        needsRecoveryPull = pushStats.needsRecoveryPull;
+      } on CashewApiException catch (e) {
+        final code = e.errorResponse?.errorCode;
+        if (_isAuthFailure(e, code)) {
+          await _isolateActiveOutboxToConflictDrafts(
+            instanceId: instanceId,
+            userId: userId,
+            category: 'auth_or_epoch',
+            errorCode: code?.wireValue ?? 'AUTH_EPOCH_MISMATCH',
+            errorMessage: e.message,
+          );
+          _phase = SyncPhase.authRequired;
+          return SyncResult(
+            succeeded: false,
+            phase: SyncPhase.authRequired,
+            pushedCount: pushedCount,
+            isolatedCount: isolatedCount,
+            errorMessage: e.message,
+            errorCode: code,
+          );
+        }
+        _phase = SyncPhase.error;
+        rethrow;
+      }
     }
 
-    // 3 & 4. Open consistent sync_round_id + Bounded Snapshot Pagination + Catchup (<= 3 rounds)
-    var forceFullRebuild = handshake.syncEpochChanged;
+    // 3 & 4. Open consistent sync_round_id + Bounded Snapshot Pagination + Catchup
+    var forceFullRebuild = handshake.syncEpochChanged || needsRecoveryPull;
     var currentHandshake = handshake;
+    var maxAttempts = maxRoundRestarts;
 
-    for (var attempt = 1; attempt <= maxRoundRestarts; attempt++) {
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         _phase = SyncPhase.openingRound;
-        final round = await _api.openSyncRound(
-          session.serverUrl,
-          session.accessToken,
-          instanceId: instanceId,
-          syncEpoch: activeSyncEpoch,
-          ledgerIds: currentHandshake.ledgers
-              .map((l) => l.ledgerId)
-              .toList(growable: false),
+        final manifestPreview = {
+          for (final entry in currentHandshake.ledgers) entry.ledgerId: entry,
+        };
+        final rejoinedPreview = {
+          for (final l in knownLedgers)
+            if (manifestPreview.containsKey(l.id) &&
+                manifestPreview[l.id]!.membershipEpoch != l.membershipEpoch)
+              l.id,
+        };
+        final reloadPersonalPreview =
+            currentHandshake.revokedLedgerIds.isNotEmpty ||
+            rejoinedPreview.isNotEmpty;
+        final userSinceSeqHint = forceFullRebuild || reloadPersonalPreview
+            ? '0'
+            : await _readCursorLastSeq(
+                instanceId: instanceId,
+                userId: userId,
+                scopeKey: 'user',
+                syncEpoch: activeSyncEpoch,
+                membershipEpoch: '0',
+              );
+        final ledgerSinceSeqHints = <String, String>{};
+        for (final entry in currentHandshake.ledgers) {
+          if (forceFullRebuild) {
+            ledgerSinceSeqHints[entry.ledgerId] = '0';
+          } else {
+            final cur = await _readCursorRow(
+              instanceId: instanceId,
+              userId: userId,
+              scopeKey: entry.ledgerId,
+              syncEpoch: activeSyncEpoch,
+              membershipEpoch: entry.membershipEpoch,
+            );
+            ledgerSinceSeqHints[entry.ledgerId] =
+                (cur == null || cur.contentEpoch != entry.contentEpoch)
+                ? '0'
+                : cur.lastSeq;
+          }
+        }
+
+        final round = await _tokenCoordinator.runAuthenticated(
+          session,
+          (curSession) => _api.openSyncRound(
+            curSession.serverUrl,
+            curSession.accessToken,
+            instanceId: instanceId,
+            syncEpoch: activeSyncEpoch,
+            ledgerIds: currentHandshake.ledgers
+                .map((l) => l.ledgerId)
+                .toList(growable: false),
+            userSinceSeq: userSinceSeqHint,
+            ledgerSinceSeqs: ledgerSinceSeqHints,
+          ),
         );
+        session = (await _sessionRepo.getActiveSession()) ?? session;
 
         // Revocation between handshake and round creation can otherwise apply archives
         // while the original ledger copy is still counted.
@@ -229,11 +319,12 @@ class SyncEngine {
                   manifest[v.ledgerId]?.membershipEpoch != v.membershipEpoch ||
                   manifest[v.ledgerId]?.contentEpoch != v.contentEpoch,
             )) {
-          if (attempt == maxRoundRestarts) break;
+          if (attempt == maxAttempts) break;
           currentHandshake = await _handshakeWithRefresh(
             session: session,
             knownLedgerIds: knownLedgers.map((l) => l.id).toList(),
           );
+          session = (await _sessionRepo.getActiveSession()) ?? session;
           if (currentHandshake.syncEpoch != activeSyncEpoch ||
               currentHandshake.instanceId != instanceId) {
             break;
@@ -259,6 +350,7 @@ class SyncEngine {
           reloadPersonal: resetIds.isNotEmpty,
           forceFullRebuild: forceFullRebuild,
         );
+        session = (await _sessionRepo.getActiveSession()) ?? session;
 
         // Check cross-snapshot dependency closure (including staged conflict server_records)
         final missingDeps = await _hasUnresolvedCrossDomainDeps(
@@ -277,11 +369,14 @@ class SyncEngine {
                 );
                 return BigInt.parse(e.value) > BigInt.parse(vec.highWatermark);
               });
-          if (attempt < maxRoundRestarts && hasNewerServerData) {
+          if (attempt < maxAttempts && hasNewerServerData) {
             continue;
           }
           if (!forceFullRebuild) {
             forceFullRebuild = true;
+            if (attempt == maxAttempts) {
+              maxAttempts++;
+            }
             continue;
           }
         }
@@ -319,6 +414,24 @@ class SyncEngine {
         );
       } on CashewApiException catch (e) {
         final code = e.errorResponse?.errorCode;
+        if (_isAuthFailure(e, code)) {
+          await _isolateActiveOutboxToConflictDrafts(
+            instanceId: instanceId,
+            userId: userId,
+            category: 'auth_or_epoch',
+            errorCode: code?.wireValue ?? 'AUTH_EPOCH_MISMATCH',
+            errorMessage: e.message,
+          );
+          _phase = SyncPhase.authRequired;
+          return SyncResult(
+            succeeded: false,
+            phase: SyncPhase.authRequired,
+            pushedCount: pushedCount,
+            isolatedCount: isolatedCount,
+            errorMessage: e.message,
+            errorCode: code,
+          );
+        }
         final shouldRestartRound =
             e.statusCode == 410 ||
             e.statusCode == 403 ||
@@ -326,7 +439,7 @@ class SyncEngine {
             code == CashewErrorCode.syncRoundInconsistent ||
             code == CashewErrorCode.contentEpochMismatch ||
             code == CashewErrorCode.membershipEpochMismatch;
-        if (shouldRestartRound && attempt < maxRoundRestarts) {
+        if (shouldRestartRound && attempt < maxAttempts) {
           // Discard staging completely & re-handshake before opening a new round
           currentHandshake = await _handshakeWithRefresh(
             session: session,
@@ -334,6 +447,7 @@ class SyncEngine {
                 .map((l) => l.id)
                 .toList(growable: false),
           );
+          session = (await _sessionRepo.getActiveSession()) ?? session;
           if (currentHandshake.syncEpoch != activeSyncEpoch ||
               currentHandshake.instanceId != instanceId) {
             return const SyncResult(
@@ -365,10 +479,16 @@ class SyncEngine {
     );
   }
 
+  static bool _isAuthFailure(CashewApiException e, CashewErrorCode? code) {
+    return e.statusCode == 401 ||
+        code == CashewErrorCode.authEpochMismatch ||
+        code == CashewErrorCode.authRefreshRevoked;
+  }
+
   Future<SyncHandshakeResponse> _handshakeWithRefresh({
     required ServerSession session,
     required List<String> knownLedgerIds,
-  }) async {
+  }) {
     final req = SyncHandshakeRequest(
       instanceId: session.instanceId,
       clientProtocolVersion: _api.clientProtocolVersion,
@@ -376,35 +496,11 @@ class SyncEngine {
       clientSyncEpoch: session.syncEpoch,
       knownLedgerIds: knownLedgerIds,
     );
-    try {
-      return await _api.syncHandshake(
-        session.serverUrl,
-        session.accessToken,
-        req,
-      );
-    } on CashewApiException catch (e) {
-      if (e.statusCode != 401) rethrow;
-      // Single refresh attempt
-      final refreshed = await _api.refresh(
-        session.serverUrl,
-        RefreshTokenRequest(refreshToken: session.refreshToken),
-      );
-      await (_db.update(_db.serverSessions)..where(
-            (t) =>
-                t.instanceId.equals(session.instanceId) &
-                t.userId.equals(session.userId),
-          ))
-          .write(
-            ServerSessionsCompanion(
-              accessToken: Value(refreshed.accessToken),
-              refreshToken: Value(refreshed.refreshToken),
-              authEpoch: Value(refreshed.authEpoch),
-              syncEpoch: Value(refreshed.syncEpoch),
-              updatedAt: Value(DateTime.now().toIso8601String()),
-            ),
-          );
-      return _api.syncHandshake(session.serverUrl, refreshed.accessToken, req);
-    }
+    return _tokenCoordinator.runAuthenticated(
+      session,
+      (curSession) =>
+          _api.syncHandshake(curSession.serverUrl, curSession.accessToken, req),
+    );
   }
 
   Future<_PushStats> _pushAllReadyBatches({
@@ -413,14 +509,16 @@ class SyncEngine {
   }) async {
     var pushedCount = 0;
     var isolatedCount = 0;
+    var needsRecoveryPull = false;
     final stagedConflictRecords = <_StagedConflictServerRecord>[];
+    var activeSession = session;
 
     while (true) {
       // Claim the exact payload we read. An edit cannot coalesce into this batch mid-claim.
       final ready = await _db.transaction(() async {
         final batch = await _outbox.listReadyToPush(
-          session.instanceId,
-          session.userId,
+          activeSession.instanceId,
+          activeSession.userId,
           limit: 100,
         );
         if (batch.isNotEmpty) {
@@ -441,15 +539,19 @@ class SyncEngine {
 
       SyncPushResponse response;
       try {
-        response = await _api.syncPush(
-          session.serverUrl,
-          session.accessToken,
-          SyncPushRequest(
-            instanceId: session.instanceId,
-            syncEpoch: syncEpoch,
-            mutations: mutationItems,
+        response = await _tokenCoordinator.runAuthenticated(
+          activeSession,
+          (curSession) => _api.syncPush(
+            curSession.serverUrl,
+            curSession.accessToken,
+            SyncPushRequest(
+              instanceId: curSession.instanceId,
+              syncEpoch: syncEpoch,
+              mutations: mutationItems,
+            ),
           ),
         );
+        activeSession = (await _sessionRepo.getActiveSession()) ?? activeSession;
       } on CashewApiException catch (e) {
         // Network/server failure: keep original mutation_ids as pending for idempotent retry
         // and record retryCount/lastErrorCode so Pending Sync surfaces them under "网络失败".
@@ -589,6 +691,10 @@ class SyncEngine {
                   recordJson: serverRecordMap,
                 ),
               );
+            } else if (original.operation != 'create') {
+              // Non-create optimistic local mutation was rejected without server_record:
+              // trigger a full rebuild pull so local state converges with server truth.
+              needsRecoveryPull = true;
             }
           }
         }
@@ -601,6 +707,7 @@ class SyncEngine {
       pushedCount: pushedCount,
       isolatedCount: isolatedCount,
       stagedConflictRecords: stagedConflictRecords,
+      needsRecoveryPull: needsRecoveryPull,
     );
   }
 
@@ -622,7 +729,7 @@ class SyncEngine {
     SyncHandshakeResponse handshake,
   ) async {
     final entries = {for (final e in handshake.ledgers) e.ledgerId: e};
-    final stale = await _isolateActiveOutboxToConflictDrafts(
+    final staleMembership = await _isolateActiveOutboxToConflictDrafts(
       instanceId: session.instanceId,
       userId: session.userId,
       category: 'auth_or_epoch',
@@ -630,9 +737,22 @@ class SyncEngine {
       errorMessage: '成员身份已变更，旧草稿已隔离',
       matches: (m) =>
           entries.containsKey(m.ledgerId) &&
+          m.membershipEpoch != null &&
           m.membershipEpoch != entries[m.ledgerId]!.membershipEpoch,
     );
-    return stale +
+    final staleContent = await _isolateActiveOutboxToConflictDrafts(
+      instanceId: session.instanceId,
+      userId: session.userId,
+      category: 'auth_or_epoch',
+      errorCode: 'CONTENT_EPOCH_MISMATCH',
+      errorMessage: '账本内容代次已变更（已清空或迁移），旧草稿已隔离',
+      matches: (m) =>
+          entries.containsKey(m.ledgerId) &&
+          m.contentEpoch != null &&
+          m.contentEpoch != entries[m.ledgerId]!.contentEpoch,
+    );
+    return staleMembership +
+        staleContent +
         await _isolateActiveOutboxToConflictDrafts(
           instanceId: session.instanceId,
           userId: session.userId,
@@ -698,6 +818,19 @@ class SyncEngine {
             lastErrorCode: Value(errorCode),
           ),
         );
+        await _blockDependentChildren(
+          instanceId: instanceId,
+          userId: userId,
+          parentMutationId: m.mutationId,
+        );
+        if (m.operation == 'create') {
+          await _rollbackOptimisticCreateInTx(
+            instanceId: instanceId,
+            userId: userId,
+            entityType: m.entityType,
+            entityId: m.entityId,
+          );
+        }
       }
     });
     return targets.length;
@@ -934,19 +1067,24 @@ class SyncEngine {
     var userLatestSeq = round.userHighWatermark;
     var userPageIdx = 0;
 
+    var activeSession = session;
     while (true) {
       userPageIdx++;
-      final res = await _api.syncPullUser(
-        session.serverUrl,
-        session.accessToken,
-        instanceId: instanceId,
-        syncEpoch: syncEpoch,
-        syncRoundId: round.syncRoundId,
-        sinceSeq: userSinceSeq,
-        snapshotId: userSnapshotId,
-        pageToken: userPageToken,
-        pageSize: pageSize,
+      final res = await _tokenCoordinator.runAuthenticated(
+        activeSession,
+        (curSession) => _api.syncPullUser(
+          curSession.serverUrl,
+          curSession.accessToken,
+          instanceId: instanceId,
+          syncEpoch: syncEpoch,
+          syncRoundId: round.syncRoundId,
+          sinceSeq: userSinceSeq,
+          snapshotId: userSnapshotId,
+          pageToken: userPageToken,
+          pageSize: pageSize,
+        ),
       );
+      activeSession = (await _sessionRepo.getActiveSession()) ?? activeSession;
       userSnapshotId = res.snapshotId;
       userLatestSeq = res.latestSeq;
       userItems.addAll(res.items);
@@ -989,20 +1127,25 @@ class SyncEngine {
 
       while (true) {
         pageIdx++;
-        final res = await _api.syncPullLedger(
-          session.serverUrl,
-          session.accessToken,
-          instanceId: instanceId,
-          syncEpoch: syncEpoch,
-          syncRoundId: round.syncRoundId,
-          ledgerId: vec.ledgerId,
-          membershipEpoch: vec.membershipEpoch,
-          contentEpoch: vec.contentEpoch,
-          sinceSeq: ledgerSinceSeq,
-          snapshotId: snapId,
-          pageToken: pageToken,
-          pageSize: pageSize,
+        final res = await _tokenCoordinator.runAuthenticated(
+          activeSession,
+          (curSession) => _api.syncPullLedger(
+            curSession.serverUrl,
+            curSession.accessToken,
+            instanceId: instanceId,
+            syncEpoch: syncEpoch,
+            syncRoundId: round.syncRoundId,
+            ledgerId: vec.ledgerId,
+            membershipEpoch: vec.membershipEpoch,
+            contentEpoch: vec.contentEpoch,
+            sinceSeq: ledgerSinceSeq,
+            snapshotId: snapId,
+            pageToken: pageToken,
+            pageSize: pageSize,
+          ),
         );
+        activeSession =
+            (await _sessionRepo.getActiveSession()) ?? activeSession;
         snapId = res.snapshotId;
         latestSeq = res.latestSeq;
         items.addAll(res.items);
@@ -1088,6 +1231,38 @@ class SyncEngine {
       }
     }
 
+    for (final item in staged.userItems) {
+      final rec = item.record;
+      if (rec is TransactionDto) {
+        if (rec.accountId != null &&
+            !rec.accountMasked &&
+            !rec.authorDetached &&
+            !existingAccountIds.contains(rec.accountId)) {
+          return true;
+        }
+        if (rec.toAccountId != null &&
+            !rec.accountMasked &&
+            !rec.authorDetached &&
+            !existingAccountIds.contains(rec.toAccountId)) {
+          return true;
+        }
+      } else if (rec is SavingPlanDto) {
+        if (rec.accountId != null &&
+            !existingAccountIds.contains(rec.accountId)) {
+          return true;
+        }
+      } else if (rec is AccountAdjustmentDto) {
+        if (!existingAccountIds.contains(rec.accountId)) {
+          return true;
+        }
+      } else if (rec is RecurringTaskDto) {
+        if (rec.txnTemplate.categoryId != null &&
+            !existingCategoryIds.contains(rec.txnTemplate.categoryId)) {
+          return true;
+        }
+      }
+    }
+
     for (final list in staged.ledgerItemsByLedgerId.values) {
       for (final item in list) {
         if (item.record is TransactionDto) {
@@ -1096,6 +1271,12 @@ class SyncEngine {
               !tx.accountMasked &&
               !tx.authorDetached &&
               !existingAccountIds.contains(tx.accountId)) {
+            return true;
+          }
+          if (tx.toAccountId != null &&
+              !tx.accountMasked &&
+              !tx.authorDetached &&
+              !existingAccountIds.contains(tx.toAccountId)) {
             return true;
           }
           if (tx.categoryId != null &&
@@ -1144,7 +1325,7 @@ class SyncEngine {
     final instanceId = session.instanceId;
     final userId = session.userId;
     final syncEpoch = round.syncEpoch;
-    final nowIso = DateTime.now().toIso8601String();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
 
     await _db.transaction(() async {
       // An edit made during pull must be pushed before its local row can be
@@ -1245,8 +1426,18 @@ class SyncEngine {
       final versions = {
         for (final v in round.ledgers) v.ledgerId: v.ledgerVersion,
       };
+      final ledgerDtosById = <String, LedgerDto>{};
+      for (final list in staged.ledgerItemsByLedgerId.values) {
+        for (final item in list) {
+          if (item.record is LedgerDto) {
+            final dto = item.record as LedgerDto;
+            ledgerDtosById[dto.id] = dto;
+          }
+        }
+      }
       for (final entry in handshake.ledgers) {
         final prev = existingLedgers[entry.ledgerId];
+        final pulledLedger = ledgerDtosById[entry.ledgerId];
         await _db
             .into(_db.localLedgers)
             .insertOnConflictUpdate(
@@ -1254,12 +1445,19 @@ class SyncEngine {
                 id: entry.ledgerId,
                 instanceId: instanceId,
                 userId: userId,
-                name: entry.name,
-                ledgerType: prev?.ledgerType ?? 'daily',
-                coverKey: prev?.coverKey ?? 'cover_blue',
-                isInitial: Value(prev?.isInitial ?? false),
-                ledgerVersion: versions[entry.ledgerId]!,
-                contentEpoch: entry.contentEpoch,
+                name: pulledLedger?.name ?? entry.name,
+                ledgerType:
+                    pulledLedger?.ledgerType ?? prev?.ledgerType ?? 'daily',
+                coverKey:
+                    pulledLedger?.coverKey ??
+                    prev?.coverKey ??
+                    'cover_electric_blue',
+                isInitial: Value(
+                  pulledLedger?.isInitial ?? prev?.isInitial ?? false,
+                ),
+                ledgerVersion:
+                    pulledLedger?.ledgerVersion ?? versions[entry.ledgerId]!,
+                contentEpoch: pulledLedger?.contentEpoch ?? entry.contentEpoch,
                 role: entry.role,
                 membershipStatus: 'active',
                 membershipEpoch: entry.membershipEpoch,
@@ -1267,9 +1465,12 @@ class SyncEngine {
                 joinedAt: resetIds.contains(entry.ledgerId)
                     ? handshake.serverTime
                     : prev?.joinedAt ?? handshake.serverTime,
-                createdAt: prev?.createdAt ?? handshake.serverTime,
-                updatedAt: handshake.serverTime,
-                deletedAt: const Value(null),
+                createdAt:
+                    pulledLedger?.createdAt ??
+                    prev?.createdAt ??
+                    handshake.serverTime,
+                updatedAt: pulledLedger?.updatedAt ?? handshake.serverTime,
+                deletedAt: Value(pulledLedger?.deletedAt),
               ),
             );
       }
@@ -1481,12 +1682,19 @@ class SyncEngine {
         }
       }
 
-      // 6b. Apply staged conflict server_records atomically AFTER snapshot entities
-      // (so cross-domain FK references like Account B created on Device 1 are already present)
+      // 6b. Apply staged conflict server_records atomically in strict FK order:
+      // account -> category (parents then children) -> saving_plan -> transaction -> recurring_task
       for (final conflict in stagedConflictRecords) {
         if (conflict.entityType == 'account') {
+          AccountDto? dto;
           try {
-            final dto = AccountDto.fromJson(conflict.recordJson);
+            dto = AccountDto.fromJson(conflict.recordJson);
+          } on FormatException {
+            dto = null;
+          } on TypeError {
+            dto = null;
+          }
+          if (dto != null) {
             await _db
                 .into(_db.localAccounts)
                 .insertOnConflictUpdate(
@@ -1519,15 +1727,57 @@ class SyncEngine {
                     lastSeq: Value(dto.lastSeq),
                   ),
                 );
-          } catch (_) {
-            // Partial mock server_record; authoritative delta already applied from snapshot
           }
         }
       }
+      final conflictCategories = <CategoryDto>[];
+      for (final conflict in stagedConflictRecords) {
+        if (conflict.entityType == 'category') {
+          try {
+            conflictCategories.add(CategoryDto.fromJson(conflict.recordJson));
+          } on FormatException {
+            // Partial mock server_record; authoritative delta already applied from snapshot
+          } on TypeError {
+            // Partial mock server_record
+          }
+        }
+      }
+      for (final dto in [
+        ...conflictCategories.where((c) => c.parentId == null),
+        ...conflictCategories.where((c) => c.parentId != null),
+      ]) {
+        await _db
+            .into(_db.localCategories)
+            .insertOnConflictUpdate(
+              LocalCategoriesCompanion.insert(
+                id: dto.id,
+                instanceId: instanceId,
+                userId: userId,
+                ledgerId: dto.ledgerId,
+                kind: dto.kind,
+                parentId: Value(dto.parentId),
+                name: dto.name,
+                icon: dto.icon,
+                sort: Value(dto.sort),
+                archivedAt: Value(dto.archivedAt),
+                createdAt: dto.createdAt,
+                updatedAt: dto.updatedAt,
+                deletedAt: Value(dto.deletedAt),
+                lastSeq: dto.lastSeq,
+              ),
+            );
+      }
       for (final conflict in stagedConflictRecords) {
         if (conflict.entityType == 'saving_plan') {
+          SavingPlanDto? dto;
           try {
-            final dto = SavingPlanDto.fromJson(conflict.recordJson);
+            dto = SavingPlanDto.fromJson(conflict.recordJson);
+          } on FormatException {
+            dto = null;
+          } on TypeError {
+            dto = null;
+          }
+          if (dto != null) {
             await _db
                 .into(_db.localSavingPlans)
                 .insertOnConflictUpdate(
@@ -1548,49 +1798,53 @@ class SyncEngine {
                     lastSeq: Value(dto.lastSeq),
                   ),
                 );
-          } catch (_) {}
+          }
         }
+      }
+      for (final conflict in stagedConflictRecords) {
         if (conflict.entityType == 'transaction') {
+          TransactionDto? dto;
           try {
-            final dto = TransactionDto.fromJson(conflict.recordJson);
+            dto = TransactionDto.fromJson(conflict.recordJson);
+          } on FormatException {
+            dto = null;
+          } on TypeError {
+            dto = null;
+          }
+          if (dto != null) {
             await _upsertTransactionInTx(
               instanceId: instanceId,
               userId: userId,
               dto: dto,
             );
-          } catch (_) {
-            // Partial mock server_record; authoritative delta already applied from snapshot
           }
         }
       }
-      // Category server_records land AFTER snapshot categories so a stale local
-      // row never wins over the authoritative server copy.
       for (final conflict in stagedConflictRecords) {
-        if (conflict.entityType == 'category') {
+        if (conflict.entityType == 'recurring_task') {
+          RecurringTaskDto? dto;
           try {
-            final dto = CategoryDto.fromJson(conflict.recordJson);
+            dto = RecurringTaskDto.fromJson(conflict.recordJson);
+          } on FormatException {
+            dto = null;
+          } on TypeError {
+            dto = null;
+          }
+          if (dto != null) {
             await _db
-                .into(_db.localCategories)
+                .into(_db.localRecurringTasks)
                 .insertOnConflictUpdate(
-                  LocalCategoriesCompanion.insert(
-                    id: dto.id,
+                  LocalRecurringTasksCompanion.insert(
                     instanceId: instanceId,
                     userId: userId,
-                    ledgerId: dto.ledgerId,
-                    kind: dto.kind,
-                    parentId: Value(dto.parentId),
-                    name: dto.name,
-                    icon: dto.icon,
-                    sort: Value(dto.sort),
-                    archivedAt: Value(dto.archivedAt),
-                    createdAt: dto.createdAt,
-                    updatedAt: dto.updatedAt,
-                    deletedAt: Value(dto.deletedAt),
-                    lastSeq: dto.lastSeq,
+                    id: dto.id,
+                    ledgerId: Value(dto.ledgerId),
+                    categoryId: Value(dto.txnTemplate.categoryId),
+                    accountId: dto.txnTemplate.accountId,
+                    toAccountId: Value(dto.txnTemplate.toAccountId),
+                    recordJson: jsonEncode(dto.toJson()),
                   ),
                 );
-          } catch (_) {
-            // Partial mock server_record; authoritative delta already applied from snapshot
           }
         }
       }
@@ -1725,11 +1979,13 @@ class _PushStats {
     required this.pushedCount,
     required this.isolatedCount,
     this.stagedConflictRecords = const [],
+    this.needsRecoveryPull = false,
   });
 
   final int pushedCount;
   final int isolatedCount;
   final List<_StagedConflictServerRecord> stagedConflictRecords;
+  final bool needsRecoveryPull;
 }
 
 class _StagedConflictServerRecord {

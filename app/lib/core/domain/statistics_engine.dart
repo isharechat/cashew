@@ -1,4 +1,5 @@
 import '../storage/cashew_database.dart';
+import 'account_balance_engine.dart';
 
 enum StatisticsPeriodMode {
   month('month', '月'),
@@ -127,16 +128,51 @@ abstract final class StatisticsEngine {
     final categoryById = {for (final c in allCategories) c.id: c};
     final txById = {for (final t in allTransactions) t.id: t};
 
+    // Rejoin deduplication: if both Form 4 (personal archive with originLedgerId &
+    // originTransactionId) and Form 2 (authorDetached in ledger) are present, skip Form 2
+    // when ledgerIds is empty (all-scope personal statistics).
+    final archivedOriginKeys = <String>{};
+    if (ledgerIds.isEmpty) {
+      for (final tx in allTransactions) {
+        if (tx.deletedAt == null &&
+            tx.scope == 'user' &&
+            tx.originLedgerId != null &&
+            tx.originTransactionId != null) {
+          archivedOriginKeys.add(
+            '${tx.originLedgerId}:${tx.originTransactionId}',
+          );
+        }
+      }
+    }
+
+    bool isIncludedForm4(LocalTransaction tx) =>
+        ledgerIds.isEmpty &&
+        tx.scope == 'user' &&
+        tx.originTransactionId != null &&
+        tx.type != 'transfer';
+
+    bool isDuplicateForm2(LocalTransaction tx) =>
+        archivedOriginKeys.isNotEmpty &&
+        tx.scope == 'ledger' &&
+        tx.authorDetached &&
+        tx.ledgerId != null &&
+        archivedOriginKeys.contains('${tx.ledgerId}:${tx.id}');
+
     // Qianji mode: fold all active refunds onto their original expense by ID,
     // regardless of the refund's own biz_date.
-    final refundedByOriginalId = <String, int>{};
+    final refundedByOriginalId = <String, BigInt>{};
+    final refundsByOriginalId = <String, List<LocalTransaction>>{};
     for (final tx in allTransactions) {
       if (tx.deletedAt != null) continue;
-      if (tx.scope != 'ledger') continue;
+      if (tx.scope != 'ledger' && !isIncludedForm4(tx)) continue;
+      if (isDuplicateForm2(tx)) continue;
       if (tx.type == 'refund' && tx.originalTransactionId != null) {
         refundedByOriginalId[tx.originalTransactionId!] =
-            (refundedByOriginalId[tx.originalTransactionId!] ?? 0) +
-            tx.amountCent;
+            (refundedByOriginalId[tx.originalTransactionId!] ?? BigInt.zero) +
+            BigInt.from(tx.amountCent);
+        refundsByOriginalId
+            .putIfAbsent(tx.originalTransactionId!, () => [])
+            .add(tx);
       }
     }
 
@@ -161,7 +197,9 @@ abstract final class StatisticsEngine {
 
     bool matchesScope(LocalTransaction tx) {
       if (tx.deletedAt != null) return false;
-      if (tx.scope != 'ledger') return false;
+      if (isDuplicateForm2(tx)) return false;
+      final isForm4 = isIncludedForm4(tx);
+      if (tx.scope != 'ledger' && !isForm4) return false;
       if (ledgerIds.isNotEmpty &&
           (tx.ledgerId == null || !ledgerIds.contains(tx.ledgerId))) {
         return false;
@@ -204,14 +242,14 @@ abstract final class StatisticsEngine {
       return tx.bizDate.startsWith(periodPrefix);
     }
 
-    var totalExpense = 0;
-    var totalIncome = 0;
-    var refundIncome = 0;
+    var totalExpense = BigInt.zero;
+    var totalIncome = BigInt.zero;
+    var refundIncome = BigInt.zero;
 
     // rootId -> { subKey -> (amount, list) }
-    final rootTotals = <String, int>{};
+    final rootTotals = <String, BigInt>{};
     final rootTxns = <String, List<LocalTransaction>>{};
-    final rootSubTotals = <String, Map<String, int>>{};
+    final rootSubTotals = <String, Map<String, BigInt>>{};
     final rootSubTxns = <String, Map<String, List<LocalTransaction>>>{};
 
     final matchedYearMonths = <String>{};
@@ -220,19 +258,34 @@ abstract final class StatisticsEngine {
       if (!matchesScope(tx)) continue;
       if (!matchesCategoryFilter(tx)) continue;
       if (!matchesPeriod(tx)) continue;
-      if (tx.type == 'refund') continue;
+      if (tx.type == 'refund') {
+        // Standalone Form 4 refund archive (whose original expense is not present locally)
+        if (isIncludedForm4(tx) &&
+            (tx.originalTransactionId == null ||
+                !txById.containsKey(tx.originalTransactionId))) {
+          if (tx.bizDate.length >= 7) {
+            matchedYearMonths.add(tx.bizDate.substring(0, 7));
+          }
+          final amt = BigInt.from(tx.amountCent);
+          refundIncome += amt;
+          totalIncome += amt;
+        }
+        continue;
+      }
 
       if (tx.bizDate.length >= 7) {
         matchedYearMonths.add(tx.bizDate.substring(0, 7));
       }
 
       if (tx.type == 'income') {
-        totalIncome += tx.amountCent;
+        final amt = BigInt.from(tx.amountCent);
+        totalIncome += amt;
         if (kind == 'income') {
           _accumulateCategory(
             effectiveCatId: tx.categoryId,
-            delta: tx.amountCent,
+            delta: amt,
             tx: tx,
+            linkedRefunds: const [],
             categoryById: categoryById,
             rootTotals: rootTotals,
             rootTxns: rootTxns,
@@ -241,14 +294,17 @@ abstract final class StatisticsEngine {
           );
         }
       } else if (tx.type == 'expense') {
-        final netCent = tx.amountCent - (refundedByOriginalId[tx.id] ?? 0);
-        if (netCent > 0) {
+        final netCent =
+            BigInt.from(tx.amountCent) -
+            (refundedByOriginalId[tx.id] ?? BigInt.zero);
+        if (netCent > BigInt.zero) {
           totalExpense += netCent;
           if (kind == 'expense') {
             _accumulateCategory(
               effectiveCatId: tx.categoryId,
               delta: netCent,
               tx: tx,
+              linkedRefunds: refundsByOriginalId[tx.id] ?? const [],
               categoryById: categoryById,
               rootTotals: rootTotals,
               rootTxns: rootTxns,
@@ -256,7 +312,7 @@ abstract final class StatisticsEngine {
               rootSubTxns: rootSubTxns,
             );
           }
-        } else if (netCent < 0) {
+        } else if (netCent < BigInt.zero) {
           final surplus = -netCent;
           refundIncome += surplus;
           totalIncome += surplus;
@@ -264,18 +320,20 @@ abstract final class StatisticsEngine {
       }
     }
 
-    var positiveTotal = 0;
+    var positiveTotal = BigInt.zero;
     for (final v in rootTotals.values) {
-      if (v > 0) positiveTotal += v;
+      if (v > BigInt.zero) positiveTotal += v;
     }
+    final positiveTotalInt = AccountBalanceOverflow.checkedCents(positiveTotal);
 
     final positiveItems = <CategoryStatItem>[];
     final negativeItems = <CategoryStatItem>[];
 
     for (final entry in rootTotals.entries) {
       final rootId = entry.key;
-      final net = entry.value;
-      if (net == 0) continue;
+      final netBig = entry.value;
+      if (netBig == BigInt.zero) continue;
+      final net = AccountBalanceOverflow.checkedCents(netBig);
       final rootCat = categoryById[rootId];
       final name = rootCat?.name ?? '其他';
       final icon = rootCat?.icon ?? 'other';
@@ -292,7 +350,7 @@ abstract final class StatisticsEngine {
             categoryId: isDirect ? null : subKey,
             name: isDirect ? '直接记入' : (subCat?.name ?? '其他'),
             icon: isDirect ? icon : (subCat?.icon ?? icon),
-            amountCent: subEntry.value,
+            amountCent: AccountBalanceOverflow.checkedCents(subEntry.value),
             isDirectToRoot: isDirect,
             transactions: subTxMap[subKey] ?? const [],
           ),
@@ -305,7 +363,9 @@ abstract final class StatisticsEngine {
         name: name,
         icon: icon,
         netAmountCent: net,
-        ratio: (net > 0 && positiveTotal > 0) ? net / positiveTotal : 0.0,
+        ratio: (net > 0 && positiveTotalInt > 0)
+            ? net / positiveTotalInt
+            : 0.0,
         subItems: subItems,
         transactions: rootTxns[rootId] ?? const [],
       );
@@ -330,8 +390,8 @@ abstract final class StatisticsEngine {
       matchedYearMonths: matchedYearMonths,
     );
 
-    final monthIncome = <String, int>{};
-    final monthExpense = <String, int>{};
+    final monthIncome = <String, BigInt>{};
+    final monthExpense = <String, BigInt>{};
     final targetYmSet = {
       for (final (y, m) in trendMonths)
         '${y.toString().padLeft(4, '0')}-${m.toString().padLeft(2, '0')}',
@@ -349,14 +409,23 @@ abstract final class StatisticsEngine {
       final ym = tx.bizDate.substring(0, 7);
       if (!targetYmSet.contains(ym)) continue;
       if (tx.type == 'income') {
-        monthIncome[ym] = (monthIncome[ym] ?? 0) + tx.amountCent;
+        monthIncome[ym] =
+            (monthIncome[ym] ?? BigInt.zero) + BigInt.from(tx.amountCent);
       } else if (tx.type == 'expense') {
-        final netCent = tx.amountCent - (refundedByOriginalId[tx.id] ?? 0);
-        if (netCent > 0) {
-          monthExpense[ym] = (monthExpense[ym] ?? 0) + netCent;
-        } else if (netCent < 0) {
-          monthIncome[ym] = (monthIncome[ym] ?? 0) + (-netCent);
+        final netCent =
+            BigInt.from(tx.amountCent) -
+            (refundedByOriginalId[tx.id] ?? BigInt.zero);
+        if (netCent > BigInt.zero) {
+          monthExpense[ym] = (monthExpense[ym] ?? BigInt.zero) + netCent;
+        } else if (netCent < BigInt.zero) {
+          monthIncome[ym] = (monthIncome[ym] ?? BigInt.zero) + (-netCent);
         }
+      } else if (tx.type == 'refund' &&
+          isIncludedForm4(tx) &&
+          (tx.originalTransactionId == null ||
+              !txById.containsKey(tx.originalTransactionId))) {
+        monthIncome[ym] =
+            (monthIncome[ym] ?? BigInt.zero) + BigInt.from(tx.amountCent);
       }
     }
 
@@ -364,27 +433,27 @@ abstract final class StatisticsEngine {
     for (final (y, m) in trendMonths) {
       final ym =
           '${y.toString().padLeft(4, '0')}-${m.toString().padLeft(2, '0')}';
-      final inc = monthIncome[ym] ?? 0;
-      final exp = monthExpense[ym] ?? 0;
+      final inc = monthIncome[ym] ?? BigInt.zero;
+      final exp = monthExpense[ym] ?? BigInt.zero;
       trendPoints.add(
         MonthlyTrendPoint(
           yearMonth: ym,
           shortLabel: '$m月',
-          incomeCent: inc,
-          expenseCent: exp,
-          balanceCent: inc - exp,
+          incomeCent: AccountBalanceOverflow.checkedCents(inc),
+          expenseCent: AccountBalanceOverflow.checkedCents(exp),
+          balanceCent: AccountBalanceOverflow.checkedCents(inc - exp),
         ),
       );
     }
 
     return StatisticsReport(
-      totalExpenseCent: totalExpense,
-      totalIncomeCent: totalIncome,
-      positiveTotalCent: positiveTotal,
+      totalExpenseCent: AccountBalanceOverflow.checkedCents(totalExpense),
+      totalIncomeCent: AccountBalanceOverflow.checkedCents(totalIncome),
+      positiveTotalCent: positiveTotalInt,
       positiveCategories: positiveItems,
       negativeCategories: negativeItems,
       trendPoints: trendPoints,
-      refundIncomeCent: refundIncome,
+      refundIncomeCent: AccountBalanceOverflow.checkedCents(refundIncome),
     );
   }
 
@@ -463,12 +532,13 @@ abstract final class StatisticsEngine {
 
   static void _accumulateCategory({
     required String? effectiveCatId,
-    required int delta,
+    required BigInt delta,
     required LocalTransaction tx,
+    required List<LocalTransaction> linkedRefunds,
     required Map<String, LocalCategory> categoryById,
-    required Map<String, int> rootTotals,
+    required Map<String, BigInt> rootTotals,
     required Map<String, List<LocalTransaction>> rootTxns,
-    required Map<String, Map<String, int>> rootSubTotals,
+    required Map<String, Map<String, BigInt>> rootSubTotals,
     required Map<String, Map<String, List<LocalTransaction>>> rootSubTxns,
   }) {
     final cat = effectiveCatId != null ? categoryById[effectiveCatId] : null;
@@ -477,13 +547,16 @@ abstract final class StatisticsEngine {
         ? cat.id
         : '__direct__';
 
-    rootTotals[rootId] = (rootTotals[rootId] ?? 0) + delta;
-    rootTxns.putIfAbsent(rootId, () => []).add(tx);
+    rootTotals[rootId] = (rootTotals[rootId] ?? BigInt.zero) + delta;
+    final rootList = rootTxns.putIfAbsent(rootId, () => []);
+    rootList.add(tx);
+    if (linkedRefunds.isNotEmpty) rootList.addAll(linkedRefunds);
     final subMap = rootSubTotals.putIfAbsent(rootId, () => {});
-    subMap[subKey] = (subMap[subKey] ?? 0) + delta;
-    rootSubTxns
+    subMap[subKey] = (subMap[subKey] ?? BigInt.zero) + delta;
+    final subList = rootSubTxns
         .putIfAbsent(rootId, () => {})
-        .putIfAbsent(subKey, () => [])
-        .add(tx);
+        .putIfAbsent(subKey, () => []);
+    subList.add(tx);
+    if (linkedRefunds.isNotEmpty) subList.addAll(linkedRefunds);
   }
 }

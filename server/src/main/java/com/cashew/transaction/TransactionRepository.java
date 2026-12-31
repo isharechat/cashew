@@ -106,6 +106,8 @@ public class TransactionRepository {
                     to_account_id = :toAccountId,
                     category_id = :categoryId,
                     saving_plan_id = :savingPlanId,
+                    detached_ledger_name = :detachedLedgerName,
+                    detached_at = :detachedAt,
                     note = :note,
                     biz_date = :bizDate,
                     biz_time = :bizTime,
@@ -120,6 +122,8 @@ public class TransactionRepository {
                 .param("toAccountId", r.toAccountId())
                 .param("categoryId", r.categoryId())
                 .param("savingPlanId", r.savingPlanId())
+                .param("detachedLedgerName", r.detachedLedgerName())
+                .param("detachedAt", toTimestamp(r.detachedAt()))
                 .param("note", r.note())
                 .param("bizDate", Date.valueOf(r.bizDate()))
                 .param("bizTime", r.bizTime())
@@ -131,6 +135,26 @@ public class TransactionRepository {
     }
 
     public List<TransactionRecord> findActiveByLedgerId(UUID ledgerId) {
+        return findActiveByLedgerId(ledgerId, null, null);
+    }
+
+    public List<TransactionRecord> findActiveByLedgerId(UUID ledgerId, Integer limit, Integer offset) {
+        if (limit != null) {
+            int safeOffset = offset == null ? 0 : offset;
+            return jdbcClient.sql("SELECT " + BASE_COLUMNS + """
+                    FROM transactions
+                    WHERE scope = 'ledger'
+                      AND ledger_id = :ledgerId
+                      AND deleted_at IS NULL
+                    ORDER BY biz_date DESC, biz_time DESC NULLS LAST, created_at DESC, id DESC
+                    LIMIT :limit OFFSET :offset
+                    """)
+                    .param("ledgerId", ledgerId)
+                    .param("limit", limit)
+                    .param("offset", safeOffset)
+                    .query(ROW_MAPPER)
+                    .list();
+        }
         return jdbcClient.sql("SELECT " + BASE_COLUMNS + """
                 FROM transactions
                 WHERE scope = 'ledger'

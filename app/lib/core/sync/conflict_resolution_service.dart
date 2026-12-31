@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:drift/drift.dart';
 import 'package:uuid/uuid.dart';
 
+import '../domain/cashew_clock.dart';
 import '../storage/storage.dart';
 
 class ConflictResolutionException implements Exception {
@@ -410,6 +411,7 @@ class ConflictResolutionService {
               ),
             );
       } else {
+        final dueRule = payload['due_day_rule'];
         await (_db.update(_db.localAccounts)..where(
               (t) =>
                   t.instanceId.equals(draft.instanceId) &
@@ -418,11 +420,51 @@ class ConflictResolutionService {
             ))
             .write(
               LocalAccountsCompanion(
+                iconKey: payload.containsKey('icon_key')
+                    ? Value(payload['icon_key'] as String)
+                    : const Value.absent(),
                 name: payload.containsKey('name')
                     ? Value(payload['name'] as String)
                     : const Value.absent(),
                 note: payload.containsKey('note')
                     ? Value(payload['note'] as String?)
+                    : const Value.absent(),
+                includeInNetWorth: payload.containsKey('include_in_net_worth')
+                    ? Value(payload['include_in_net_worth'] as bool)
+                    : const Value.absent(),
+                openingBalanceCent: payload.containsKey('opening_balance_cent')
+                    ? Value((payload['opening_balance_cent'] as num).toInt())
+                    : const Value.absent(),
+                openingEffectiveDate:
+                    payload.containsKey('opening_effective_date')
+                    ? Value(payload['opening_effective_date'] as String?)
+                    : const Value.absent(),
+                sort: payload.containsKey('sort')
+                    ? Value((payload['sort'] as num).toInt())
+                    : const Value.absent(),
+                creditLimitCent: payload.containsKey('credit_limit_cent')
+                    ? Value((payload['credit_limit_cent'] as num?)?.toInt())
+                    : const Value.absent(),
+                statementDay: payload.containsKey('statement_day')
+                    ? Value((payload['statement_day'] as num?)?.toInt())
+                    : const Value.absent(),
+                dueDayRuleType: payload.containsKey('due_day_rule')
+                    ? Value(
+                        dueRule is Map
+                            ? dueRule['rule_type'] as String?
+                            : null,
+                      )
+                    : const Value.absent(),
+                dueDayRuleValue: payload.containsKey('due_day_rule')
+                    ? Value(
+                        dueRule is Map
+                            ? (dueRule['value'] as num?)?.toInt()
+                            : null,
+                      )
+                    : const Value.absent(),
+                statementDayInclusion:
+                    payload.containsKey('statement_day_inclusion')
+                    ? Value(payload['statement_day_inclusion'] as String?)
                     : const Value.absent(),
                 updatedAt: Value(nowIso),
               ),
@@ -455,10 +497,13 @@ class ConflictResolutionService {
         final originalTxId =
             (payload['original_transaction_id'] as String?) ??
             (serverMap['original_transaction_id'] as String?);
+        final savingPlanId =
+            (payload['saving_plan_id'] as String?) ??
+            (serverMap['saving_plan_id'] as String?);
         final bizDate =
             (payload['biz_date'] as String?) ??
             (serverMap['biz_date'] as String?) ??
-            nowIso.substring(0, 10);
+            CashewClock.todayBizDate();
         final bizTime =
             (payload['biz_time'] as String?) ??
             (serverMap['biz_time'] as String?);
@@ -475,6 +520,7 @@ class ConflictResolutionService {
         if (originalTxId != null) {
           payload['original_transaction_id'] = originalTxId;
         }
+        if (savingPlanId != null) payload['saving_plan_id'] = savingPlanId;
         payload['biz_date'] = bizDate;
         if (bizTime != null) payload['biz_time'] = bizTime;
         if (note != null) payload['note'] = note;
@@ -495,6 +541,7 @@ class ConflictResolutionService {
                 toAccountId: Value(toAccountId),
                 categoryId: Value(categoryId),
                 originalTransactionId: Value(originalTxId),
+                savingPlanId: Value(savingPlanId),
                 note: Value(note),
                 bizDate: bizDate,
                 bizTime: Value(bizTime),
@@ -516,6 +563,18 @@ class ConflictResolutionService {
                 amountCent: payload.containsKey('amount_cent')
                     ? Value((payload['amount_cent'] as num).toInt())
                     : const Value.absent(),
+                accountId: payload.containsKey('account_id')
+                    ? Value(payload['account_id'] as String?)
+                    : const Value.absent(),
+                toAccountId: payload.containsKey('to_account_id')
+                    ? Value(payload['to_account_id'] as String?)
+                    : const Value.absent(),
+                categoryId: payload.containsKey('category_id')
+                    ? Value(payload['category_id'] as String?)
+                    : const Value.absent(),
+                savingPlanId: payload.containsKey('saving_plan_id')
+                    ? Value(payload['saving_plan_id'] as String?)
+                    : const Value.absent(),
                 note: payload.containsKey('note')
                     ? Value(payload['note'] as String?)
                     : const Value.absent(),
@@ -526,6 +585,128 @@ class ConflictResolutionService {
                     ? Value(payload['biz_time'] as String?)
                     : const Value.absent(),
                 updatedAt: Value(nowIso),
+              ),
+            );
+      }
+    } else if (draft.entityType == 'saving_plan') {
+      final serverMap = draft.serverRecordJson == null
+          ? const <String, dynamic>{}
+          : Map<String, dynamic>.from(
+              jsonDecode(draft.serverRecordJson!) as Map,
+            );
+      if (isCreate) {
+        final name =
+            (payload['name'] as String?) ??
+            (serverMap['name'] as String?) ??
+            '存钱计划';
+        final icon =
+            (payload['icon'] as String?) ??
+            (serverMap['icon'] as String?) ??
+            'compass';
+        final target =
+            (payload['target_amount_cent'] as num?)?.toInt() ??
+            (serverMap['target_amount_cent'] as num?)?.toInt() ??
+            10000;
+        final accountId =
+            (payload['account_id'] as String?) ??
+            (serverMap['account_id'] as String?);
+        final startDate =
+            (payload['start_date'] as String?) ??
+            (serverMap['start_date'] as String?) ??
+            CashewClock.todayBizDate();
+        final endDate =
+            (payload['end_date'] as String?) ??
+            (serverMap['end_date'] as String?);
+        payload['name'] = name;
+        payload['icon'] = icon;
+        payload['target_amount_cent'] = target;
+        if (accountId != null) payload['account_id'] = accountId;
+        payload['start_date'] = startDate;
+        if (endDate != null) payload['end_date'] = endDate;
+        await _db
+            .into(_db.localSavingPlans)
+            .insertOnConflictUpdate(
+              LocalSavingPlansCompanion.insert(
+                id: entityId,
+                instanceId: draft.instanceId,
+                userId: draft.userId,
+                name: name,
+                icon: Value(icon),
+                targetAmountCent: target,
+                accountId: Value(accountId),
+                startDate: startDate,
+                endDate: Value(endDate),
+                status: Value((payload['status'] as String?) ?? 'active'),
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                lastSeq: const Value('0'),
+              ),
+            );
+      } else {
+        await (_db.update(_db.localSavingPlans)..where(
+              (t) =>
+                  t.instanceId.equals(draft.instanceId) &
+                  t.userId.equals(draft.userId) &
+                  t.id.equals(entityId),
+            ))
+            .write(
+              LocalSavingPlansCompanion(
+                name: payload.containsKey('name')
+                    ? Value(payload['name'] as String)
+                    : const Value.absent(),
+                icon: payload.containsKey('icon')
+                    ? Value(payload['icon'] as String)
+                    : const Value.absent(),
+                targetAmountCent: payload.containsKey('target_amount_cent')
+                    ? Value((payload['target_amount_cent'] as num).toInt())
+                    : const Value.absent(),
+                accountId: payload.containsKey('account_id')
+                    ? Value(payload['account_id'] as String?)
+                    : const Value.absent(),
+                startDate: payload.containsKey('start_date')
+                    ? Value(payload['start_date'] as String)
+                    : const Value.absent(),
+                endDate: payload.containsKey('end_date')
+                    ? Value(payload['end_date'] as String?)
+                    : const Value.absent(),
+                status: payload.containsKey('status')
+                    ? Value(payload['status'] as String)
+                    : const Value.absent(),
+                updatedAt: Value(nowIso),
+              ),
+            );
+      }
+    } else if (draft.entityType == 'recurring_task') {
+      final serverMap = draft.serverRecordJson == null
+          ? const <String, dynamic>{}
+          : Map<String, dynamic>.from(
+              jsonDecode(draft.serverRecordJson!) as Map,
+            );
+      final merged = <String, dynamic>{...serverMap, ...payload};
+      merged['id'] = entityId;
+      merged['user_id'] = draft.userId;
+      merged['updated_at'] = nowIso;
+      merged['created_at'] ??= nowIso;
+      merged['last_seq'] ??= '0';
+      final tpl = merged['txn_template'] is Map
+          ? Map<String, dynamic>.from(merged['txn_template'] as Map)
+          : const <String, dynamic>{};
+      final accId = tpl['account_id']?.toString();
+      if (accId != null && accId.isNotEmpty) {
+        await _db
+            .into(_db.localRecurringTasks)
+            .insertOnConflictUpdate(
+              LocalRecurringTasksCompanion.insert(
+                instanceId: draft.instanceId,
+                userId: draft.userId,
+                id: entityId,
+                ledgerId: Value(
+                  (merged['ledger_id'] as String?) ?? draft.ledgerId,
+                ),
+                categoryId: Value(tpl['category_id'] as String?),
+                accountId: accId,
+                toAccountId: Value(tpl['to_account_id'] as String?),
+                recordJson: jsonEncode(merged),
               ),
             );
       }
@@ -639,7 +820,12 @@ class ConflictResolutionService {
             )
           : <String, Object?>{};
 
+      var nextChildEntityId = child.entityId;
       if (oldParentEntityId != newParentEntityId) {
+        if (child.entityType == parentEntityType &&
+            child.entityId == oldParentEntityId) {
+          nextChildEntityId = newParentEntityId;
+        }
         if (parentEntityType == 'account') {
           if (childPayload['account_id'] == oldParentEntityId) {
             childPayload['account_id'] = newParentEntityId;
@@ -647,40 +833,164 @@ class ConflictResolutionService {
           if (childPayload['to_account_id'] == oldParentEntityId) {
             childPayload['to_account_id'] = newParentEntityId;
           }
+          if (child.entityType == 'recurring_task' &&
+              childPayload['txn_template'] is Map) {
+            final tpl = Map<String, Object?>.from(
+              childPayload['txn_template'] as Map,
+            );
+            if (tpl['account_id'] == oldParentEntityId) {
+              tpl['account_id'] = newParentEntityId;
+            }
+            if (tpl['to_account_id'] == oldParentEntityId) {
+              tpl['to_account_id'] = newParentEntityId;
+            }
+            childPayload['txn_template'] = tpl;
+          }
         } else if (parentEntityType == 'transaction') {
           if (childPayload['original_transaction_id'] == oldParentEntityId) {
             childPayload['original_transaction_id'] = newParentEntityId;
           }
+        } else if (parentEntityType == 'category') {
+          if (childPayload['category_id'] == oldParentEntityId) {
+            childPayload['category_id'] = newParentEntityId;
+          }
+          if (childPayload['parent_id'] == oldParentEntityId) {
+            childPayload['parent_id'] = newParentEntityId;
+          }
+        } else if (parentEntityType == 'saving_plan') {
+          if (childPayload['saving_plan_id'] == oldParentEntityId) {
+            childPayload['saving_plan_id'] = newParentEntityId;
+          }
         }
-        // Also rebind optimistic local transaction row if present
+
+        // Rebind or restore optimistic local child row if present/rolled back
         if (child.entityType == 'transaction') {
-          await (_db.update(_db.localTransactions)..where(
-                (t) =>
-                    t.instanceId.equals(instanceId) &
-                    t.userId.equals(userId) &
-                    t.id.equals(child.entityId),
-              ))
-              .write(
-                LocalTransactionsCompanion(
-                  accountId:
-                      parentEntityType == 'account' &&
-                          childPayload['account_id'] == newParentEntityId
-                      ? Value(newParentEntityId)
-                      : const Value.absent(),
-                  toAccountId:
-                      parentEntityType == 'account' &&
-                          childPayload['to_account_id'] == newParentEntityId
-                      ? Value(newParentEntityId)
-                      : const Value.absent(),
-                  originalTransactionId:
-                      parentEntityType == 'transaction' &&
-                          childPayload['original_transaction_id'] ==
-                              newParentEntityId
-                      ? Value(newParentEntityId)
-                      : const Value.absent(),
-                  updatedAt: Value(nowIso),
-                ),
-              );
+          final existingChildRow =
+              await (_db.select(_db.localTransactions)..where(
+                    (t) =>
+                        t.instanceId.equals(instanceId) &
+                        t.userId.equals(userId) &
+                        t.id.equals(nextChildEntityId),
+                  ))
+                  .getSingleOrNull();
+          if (existingChildRow != null) {
+            await (_db.update(_db.localTransactions)..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      t.id.equals(nextChildEntityId),
+                ))
+                .write(
+                  LocalTransactionsCompanion(
+                    accountId:
+                        parentEntityType == 'account' &&
+                            childPayload['account_id'] == newParentEntityId
+                        ? Value(newParentEntityId)
+                        : const Value.absent(),
+                    toAccountId:
+                        parentEntityType == 'account' &&
+                            childPayload['to_account_id'] == newParentEntityId
+                        ? Value(newParentEntityId)
+                        : const Value.absent(),
+                    originalTransactionId:
+                        parentEntityType == 'transaction' &&
+                            childPayload['original_transaction_id'] ==
+                                newParentEntityId
+                        ? Value(newParentEntityId)
+                        : const Value.absent(),
+                    categoryId:
+                        parentEntityType == 'category' &&
+                            childPayload['category_id'] == newParentEntityId
+                        ? Value(newParentEntityId)
+                        : const Value.absent(),
+                    savingPlanId:
+                        parentEntityType == 'saving_plan' &&
+                            childPayload['saving_plan_id'] == newParentEntityId
+                        ? Value(newParentEntityId)
+                        : const Value.absent(),
+                    updatedAt: Value(nowIso),
+                  ),
+                );
+          } else if (child.operation == 'create') {
+            await _db
+                .into(_db.localTransactions)
+                .insertOnConflictUpdate(
+                  LocalTransactionsCompanion.insert(
+                    id: nextChildEntityId,
+                    instanceId: instanceId,
+                    userId: userId,
+                    scope: child.scope,
+                    ownerUserId: userId,
+                    ledgerId: Value(child.ledgerId),
+                    type: (childPayload['type'] as String?) ?? 'expense',
+                    amountCent:
+                        (childPayload['amount_cent'] as num?)?.toInt() ?? 1,
+                    accountId: Value(childPayload['account_id'] as String?),
+                    toAccountId: Value(
+                      childPayload['to_account_id'] as String?,
+                    ),
+                    categoryId: Value(childPayload['category_id'] as String?),
+                    originalTransactionId: Value(
+                      childPayload['original_transaction_id'] as String?,
+                    ),
+                    savingPlanId: Value(
+                      childPayload['saving_plan_id'] as String?,
+                    ),
+                    note: Value(childPayload['note'] as String?),
+                    bizDate:
+                        (childPayload['biz_date'] as String?) ??
+                        CashewClock.todayBizDate(),
+                    bizTime: Value(childPayload['biz_time'] as String?),
+                    createdBy: userId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                    lastSeq: const Value('0'),
+                  ),
+                );
+          }
+        } else if (child.entityType == 'category' &&
+            parentEntityType == 'category') {
+          final existingCatRow =
+              await (_db.select(_db.localCategories)..where(
+                    (t) =>
+                        t.instanceId.equals(instanceId) &
+                        t.userId.equals(userId) &
+                        t.id.equals(nextChildEntityId),
+                  ))
+                  .getSingleOrNull();
+          if (existingCatRow != null) {
+            await (_db.update(_db.localCategories)..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      t.id.equals(nextChildEntityId),
+                ))
+                .write(
+                  LocalCategoriesCompanion(
+                    parentId: Value(childPayload['parent_id'] as String?),
+                    updatedAt: Value(nowIso),
+                  ),
+                );
+          } else if (child.operation == 'create') {
+            await _db
+                .into(_db.localCategories)
+                .insertOnConflictUpdate(
+                  LocalCategoriesCompanion.insert(
+                    id: nextChildEntityId,
+                    instanceId: instanceId,
+                    userId: userId,
+                    ledgerId: child.ledgerId ?? '',
+                    kind: (childPayload['kind'] as String?) ?? 'expense',
+                    parentId: Value(childPayload['parent_id'] as String?),
+                    name: (childPayload['name'] as String?) ?? '未命名分类',
+                    icon: (childPayload['icon'] as String?) ?? 'tag',
+                    sort: Value((childPayload['sort'] as num?)?.toInt() ?? 0),
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                    lastSeq: '0',
+                  ),
+                );
+          }
         }
       }
 
@@ -691,6 +1001,7 @@ class ConflictResolutionService {
         _db.outboxMutations,
       )..where((t) => t.mutationId.equals(child.mutationId))).write(
         OutboxMutationsCompanion(
+          entityId: Value(nextChildEntityId),
           dependsOnJson: Value(jsonEncode(updatedDeps)),
           payloadJson: Value(canonicalJson),
           payloadHash: Value(hash),

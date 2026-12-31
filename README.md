@@ -81,7 +81,7 @@ docker compose pull
 docker compose up -d
 ```
 
-升级时备份数据库，再通过 `CASHEW_SERVER_IMAGE` 设置目标镜像的版本标签，重新执行 `docker compose pull` 和 `docker compose up -d`。如需从源码构建，执行 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。
+升级前先验证数据库备份能恢复。跨越 V14 或 V15 时安排维护窗口，先在与生产规模相近的备份副本上计时。V14 校验约束并创建索引，V15 增加清理索引，期间可能阻塞写入。通过 `CASHEW_SERVER_IMAGE` 设置目标版本并执行 `docker compose pull`，停止所有连接该库的服务端实例和写入任务（单机执行 `docker compose stop server`）。保留 PostgreSQL 运行，只启动一个新版实例 `docker compose up -d server`。确认 Flyway 迁移成功、健康检查通过后，再启动其他实例并恢复流量。迁移失败时保持停写，检查日志和备份，避免直接修改已应用的迁移。如需从源码构建，执行 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。
 
 [Server Image](.github/workflows/server-image.yml) 会在推送版本标签时构建并发布同标签的镜像。已推送的标签也可以在 Actions 页面手动运行该工作流。
 
@@ -91,7 +91,20 @@ docker compose up -d
 curl http://127.0.0.1:8080/api/v1/meta
 ```
 
-> 服务端默认监听 `127.0.0.1:8080`；如需对公网或局域网提供访问，请配置反向代理（HTTPS）并合理设置 `CASHEW_BIND_HOST` 与 `CASHEW_PORT`。
+> 服务端默认监听 `127.0.0.1:8080`；如需对公网或局域网提供访问，请配置反向代理（HTTPS）并合理设置 `CASHEW_BIND_HOST` 与 `CASHEW_PORT`；反代层建议剥离外部伪造的 `Forwarded` 头。首次初始化管理员完成后，建议从环境配置中移除 `CASHEW_BOOTSTRAP_ADMIN_PASSWORD`。
+
+#### 备份恢复与代次轮换
+
+从历史数据库备份恢复后、对外恢复服务前，**必须**单事务执行 [scripts/rotate-epochs-after-restore.sql](scripts/rotate-epochs-after-restore.sql) 轮换 `sync_epoch` 与 `auth_epoch` 并全量撤销旧 `refresh_token`，使旧设备安全隔离未发草稿并在重新登录后重建一致快照：
+
+停止所有服务端实例。在覆盖原库前查询 `SELECT GREATEST(sync_epoch, auth_epoch) FROM app_meta WHERE singleton_id = 1`，将结果与库外保存的历次恢复记录取最大值，设置为 `PREVIOUS_EPOCH`。恢复备份后执行下列命令。
+
+```bash
+docker compose exec -T postgres psql -X -U "${POSTGRES_USER:-cashew}" -d "${POSTGRES_DB:-cashew}" \
+  -v ON_ERROR_STOP=1 -v previous_epoch="${PREVIOUS_EPOCH:?请提供历史最大代次}" < scripts/rotate-epochs-after-restore.sql
+```
+
+确认输出的两个代次均高于历史最大值，将新值按 `instance_id` 保存在备份之外，再启动服务。原库不可用时可从库外记录读取上限。若记录也丢失，需先确认新代次高于所有历史值，单靠系统时间无法排除时钟回拨导致的重复。
 
 ### 2. 运行客户端
 

@@ -10,6 +10,7 @@ import '../search/bill_search_screen.dart';
 import '../stats/statistics_screen.dart';
 import '../transactions/bill_home_tab.dart';
 import '../transactions/record_transaction_screen.dart';
+import 'pull_to_refresh_sync.dart';
 
 /// Authenticated root shell matching Figma `cashew原型图` 1:1:
 /// - `FloatingDock` (`账单` | `+` 记一笔 | `资产`)
@@ -106,28 +107,62 @@ class _CashewMainShellState extends State<CashewMainShell> {
           child: ListenableBuilder(
             listenable: ctrl,
             builder: (context, _) {
+              final isBillTab = _activeTab == CashewDockTab.bill;
               return Stack(
                 children: [
-                  CustomScrollView(
-                    slivers: [
-                      SliverPadding(
+                  Column(
+                    children: [
+                      // Top header / tab bar stays pinned; only the region
+                      // below it participates in pull-to-refresh scrolling.
+                      Padding(
                         padding: const EdgeInsets.fromLTRB(
                           CashewSpacing.s4,
                           CashewSpacing.s3,
                           CashewSpacing.s4,
-                          CashewSpacing.dockClearance,
+                          0,
                         ),
-                        sliver: _activeTab == CashewDockTab.bill
-                            ? BillHomeTabView(
+                        child: isBillTab
+                            ? BillHomeTopBar(
                                 controller: ctrl,
                                 onOpenSearch: _openSearchScreen,
                                 onOpenStats: _openStatsScreen,
                                 onOpenProfile: _openProfileScreen,
-                                onOpenLedgers: _openLedgersScreen,
                               )
-                            : SliverToBoxAdapter(
-                                child: AssetOverviewTabView(controller: ctrl),
+                            : AssetOverviewTopBar(controller: ctrl),
+                      ),
+                      Expanded(
+                        child: CashewPullToRefresh(
+                          key: const Key('main_pull_to_refresh'),
+                          controller: ctrl,
+                          child: CustomScrollView(
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            slivers: [
+                              SliverPadding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  CashewSpacing.s4,
+                                  16,
+                                  CashewSpacing.s4,
+                                  CashewSpacing.dockClearance,
+                                ),
+                                sliver: isBillTab
+                                    ? BillHomeTabView(
+                                        controller: ctrl,
+                                        onOpenSearch: _openSearchScreen,
+                                        onOpenStats: _openStatsScreen,
+                                        onOpenProfile: _openProfileScreen,
+                                        onOpenLedgers: _openLedgersScreen,
+                                        showTopHeader: false,
+                                      )
+                                    : SliverToBoxAdapter(
+                                        child: AssetOverviewTabView(
+                                          controller: ctrl,
+                                          showTopHeader: false,
+                                        ),
+                                      ),
                               ),
+                            ],
+                          ),
+                        ),
                       ),
                     ],
                   ),

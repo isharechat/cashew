@@ -6,12 +6,14 @@ import com.cashew.account.AccountReferenceInspector;
 import com.cashew.account.AccountRepository;
 import com.cashew.account.AccountService;
 import com.cashew.auth.AuthenticatedUser;
+import com.cashew.command.SyncMutationIdempotencyService;
 import com.cashew.common.ApiException;
 import com.cashew.common.ErrorCode;
 import com.cashew.common.TimeFormatters;
 import com.cashew.common.Uint64Strings;
 import com.cashew.common.WriteTransactionLockOrderer;
 import com.cashew.ledger.CategoryMutationService;
+import com.cashew.ledger.LedgerAccountService;
 import com.cashew.meta.AppMeta;
 import com.cashew.meta.AppMetaRepository;
 import com.cashew.recurring.RecurringTaskService;
@@ -19,6 +21,9 @@ import com.cashew.savingplan.SavingPlanService;
 import com.cashew.transaction.TransactionRecord;
 import com.cashew.transaction.TransactionRepository;
 import com.cashew.transaction.TransactionService;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.PessimisticLockingFailureException;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -50,6 +55,7 @@ public class SyncPushService {
     private final AccountReferenceInspector referenceInspector;
     private final TransactionRepository transactionRepository;
     private final TransactionService transactionService;
+    private final LedgerAccountService ledgerAccountService;
     private final WriteTransactionLockOrderer lockOrderer;
     private final JdbcClient jdbcClient;
     private final ObjectMapper objectMapper;
@@ -64,6 +70,7 @@ public class SyncPushService {
             AccountReferenceInspector referenceInspector,
             TransactionRepository transactionRepository,
             TransactionService transactionService,
+            LedgerAccountService ledgerAccountService,
             WriteTransactionLockOrderer lockOrderer,
             JdbcClient jdbcClient,
             ObjectMapper objectMapper,
@@ -80,6 +87,7 @@ public class SyncPushService {
         this.referenceInspector = referenceInspector;
         this.transactionRepository = transactionRepository;
         this.transactionService = transactionService;
+        this.ledgerAccountService = ledgerAccountService;
         this.lockOrderer = lockOrderer;
         this.jdbcClient = jdbcClient;
         this.objectMapper = objectMapper;
@@ -130,6 +138,10 @@ public class SyncPushService {
             );
         } catch (ConflictReceiptException ex) {
             return ex.receipt();
+        } catch (DuplicateKeyException ex) {
+            return rejectedReceipt(item, ErrorCode.BASE_SEQ_CONFLICT, "Duplicate entity or unique constraint violation", false);
+        } catch (PessimisticLockingFailureException | QueryTimeoutException ex) {
+            return rejectedReceipt(item, ErrorCode.LOCK_TIMEOUT, "Concurrent write lock timeout, please retry", true);
         } catch (ApiException ex) {
             if (ex.getDetails() != null && ex.getDetails().containsKey("server_record")) {
                 return new SyncDtos.SyncPushReceiptItem(item.mutationId(), item.entityType(), item.entityId(), "conflict",
@@ -185,16 +197,25 @@ public class SyncPushService {
             userIds.add(actor.user().id());
             if ("account".equals(item.entityType())) {
                 accountIds.add(item.entityId());
+                if ("archive".equals(item.operation())) {
+                    userIds.addAll(jdbcClient.sql("""
+                                    SELECT DISTINCT user_id FROM recurring_tasks
+                                    WHERE deleted_at IS NULL AND enabled = TRUE
+                                      AND (txn_template->>'account_id' = :aidStr OR txn_template->>'to_account_id' = :aidStr)
+                                    """)
+                            .param("aidStr", item.entityId().toString())
+                            .query(UUID.class)
+                            .list());
+                }
             } else if ("transaction".equals(item.entityType())) {
                 addUuidIfPresent(accountIds, optUuid(item.payload(), "account_id"));
                 addUuidIfPresent(accountIds, optUuid(item.payload(), "to_account_id"));
                 transactionRepository.findById(item.entityId()).ifPresent(existing -> {
                     addUuidIfPresent(accountIds, existing.accountId());
                     addUuidIfPresent(accountIds, existing.toAccountId());
+                    addUuidIfPresent(ledgerIds, existing.ledgerId());
                 });
-                if (item.referencedLedgerId() != null) {
-                    ledgerIds.add(item.referencedLedgerId());
-                }
+                addUuidIfPresent(ledgerIds, resolveEffectiveReferencedLedgerId(item));
             } else if ("saving_plan".equals(item.entityType())) {
                 // §5.3: a saving plan binds an account, and §5.3 forbids binding an
                 // ARCHIVED account. The archive path locks the account row, so the
@@ -206,6 +227,7 @@ public class SyncPushService {
             } else if ("recurring_task".equals(item.entityType())) {
                 // §5.6: a recurring task binds an account; same archive-race guard.
                 addUuidIfPresent(ledgerIds, item.referencedLedgerId());
+                addUuidIfPresent(ledgerIds, item.ledgerId());
                 addUuidIfPresent(ledgerIds, optUuid(item.payload(), "ledger_id"));
                 JsonNode template = item.payload().path("txn_template");
                 addUuidIfPresent(accountIds, optUuid(template, "account_id"));
@@ -269,6 +291,23 @@ public class SyncPushService {
 
     }
 
+    private UUID resolveEffectiveReferencedLedgerId(SyncDtos.SyncMutationItem item) {
+        UUID topRef = item.referencedLedgerId();
+        UUID fallbackLedgerId = "recurring_task".equals(item.entityType()) ? item.ledgerId() : null;
+        if (topRef != null && fallbackLedgerId != null && !topRef.equals(fallbackLedgerId)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "referenced_ledger_id and ledger_id must match when both are provided");
+        }
+        UUID headerRef = topRef != null ? topRef : fallbackLedgerId;
+        UUID payloadRef = ("transaction".equals(item.entityType()) || "recurring_task".equals(item.entityType()))
+                ? optUuid(item.payload(), "ledger_id") : null;
+        if (headerRef != null && payloadRef != null && !headerRef.equals(payloadRef)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "referenced_ledger_id and payload.ledger_id must match when both are provided");
+        }
+        return headerRef != null ? headerRef : payloadRef;
+    }
+
     private SyncDtos.SyncPushReceiptItem executeUserScopeItem(
             AuthenticatedUser actor,
             long syncEpoch,
@@ -276,11 +315,13 @@ public class SyncPushService {
             String payloadHash,
             WriteTransactionLockOrderer.LockedResources locked
     ) {
-        // Re-auth referenced ledger BEFORE idempotency replay if referenced_ledger_id is present
+        UUID effectiveRefLedgerId = resolveEffectiveReferencedLedgerId(item);
+
+        // Re-auth referenced ledger BEFORE idempotency replay if referenced_ledger_id or payload.ledger_id is present
         TransactionRepository.LedgerMembershipSnapshot refMembership = null;
-        if (item.referencedLedgerId() != null) {
+        if (effectiveRefLedgerId != null) {
             refMembership = transactionRepository
-                    .findActiveLedgerMembership(item.referencedLedgerId(), actor.user().id())
+                    .findActiveLedgerMembership(effectiveRefLedgerId, actor.user().id())
                     .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, ErrorCode.AUTH_FORBIDDEN,
                             "Insufficient permissions for referenced ledger"));
         }
@@ -292,9 +333,15 @@ public class SyncPushService {
         }
 
         // Validate referenced ledger epochs on fresh execution
-        if (item.referencedLedgerId() != null) {
-            long reqRefMemEpoch = requireEpoch(item.referencedLedgerMembershipEpoch(), "referenced_ledger_membership_epoch");
-            long reqRefContentEpoch = requireEpoch(item.referencedLedgerContentEpoch(), "referenced_ledger_content_epoch");
+        if (effectiveRefLedgerId != null) {
+            String rawMemEpoch = item.referencedLedgerMembershipEpoch() != null
+                    ? item.referencedLedgerMembershipEpoch()
+                    : ("recurring_task".equals(item.entityType()) ? item.membershipEpoch() : null);
+            String rawContentEpoch = item.referencedLedgerContentEpoch() != null
+                    ? item.referencedLedgerContentEpoch()
+                    : ("recurring_task".equals(item.entityType()) ? item.contentEpoch() : null);
+            long reqRefMemEpoch = requireEpoch(rawMemEpoch, "referenced_ledger_membership_epoch");
+            long reqRefContentEpoch = requireEpoch(rawContentEpoch, "referenced_ledger_content_epoch");
             if (refMembership.membershipEpoch() != reqRefMemEpoch) {
                 throw new ApiException(HttpStatus.CONFLICT, ErrorCode.MEMBERSHIP_EPOCH_MISMATCH,
                         "referenced_ledger_membership_epoch mismatch");
@@ -538,6 +585,32 @@ public class SyncPushService {
                 checkTombstoneAndBaseSeq(item, existing.deletedAt() != null, existing.lastSeq(),
                         objectMapper.valueToTree(AccountService.toDto(existing)));
                 boolean archiveBoundPlans = p != null && p.path("archive_bound_saving_plans").asBoolean(false);
+                List<UUID> boundPlanIds = jdbcClient.sql("""
+                        SELECT id FROM saving_plans
+                        WHERE user_id = :uid AND account_id = :aid AND status = 'active' AND deleted_at IS NULL
+                        ORDER BY id ASC
+                        """).param("uid", actor.user().id()).param("aid", existing.id()).query(UUID.class).list();
+                if (!boundPlanIds.isEmpty() && !archiveBoundPlans) {
+                    throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ENTITY_REFERENCED_ARCHIVE_ONLY,
+                            "Account has active bound saving plans; set archive_bound_saving_plans=true to archive them together");
+                }
+
+                record TaskRef(UUID id, UUID ownerId) {}
+                List<TaskRef> affectedTasks = jdbcClient.sql("""
+                        SELECT id, user_id FROM recurring_tasks
+                        WHERE deleted_at IS NULL AND enabled = TRUE
+                          AND (txn_template->>'account_id' = :aidStr OR txn_template->>'to_account_id' = :aidStr)
+                        ORDER BY user_id ASC, id ASC
+                        """).param("aidStr", existing.id().toString())
+                        .query((rs, rn) -> new TaskRef(rs.getObject("id", UUID.class), rs.getObject("user_id", UUID.class)))
+                        .list();
+                for (TaskRef task : affectedTasks) {
+                    if (!locked.hasLockedUser(task.ownerId())) {
+                        throw new WriteTransactionLockOrderer.LockSetChangedException(
+                                "Missing user lock for recurring task owner " + task.ownerId());
+                    }
+                }
+
                 long newSeq = locked.incrementUserSeq(actor.user().id(), now);
                 Instant archivedAt = existing.archivedAt() != null ? existing.archivedAt() : now;
                 AccountRecord archived = new AccountRecord(
@@ -553,35 +626,22 @@ public class SyncPushService {
                 accountRepository.update(archived);
 
                 // §10.3: Atomically archive active saving plans bound to this account in the SAME locked transaction
-                if (archiveBoundPlans) {
-                    List<UUID> boundPlanIds = jdbcClient.sql("""
-                            SELECT id FROM saving_plans
-                            WHERE user_id = :uid AND account_id = :aid AND status = 'active' AND deleted_at IS NULL
-                            ORDER BY id ASC
-                            """).param("uid", actor.user().id()).param("aid", existing.id()).query(UUID.class).list();
-                    for (UUID planId : boundPlanIds) {
-                        long planSeq = locked.incrementUserSeq(actor.user().id(), now);
-                        jdbcClient.sql("""
-                                UPDATE saving_plans
-                                SET status = 'archived', updated_at = :now, last_seq = :seq
-                                WHERE id = :id
-                                """)
-                                .param("now", java.sql.Timestamp.from(now))
-                                .param("seq", planSeq)
-                                .param("id", planId)
-                                .update();
-                    }
+                for (UUID planId : boundPlanIds) {
+                    long planSeq = locked.incrementUserSeq(actor.user().id(), now);
+                    jdbcClient.sql("""
+                            UPDATE saving_plans
+                            SET status = 'archived', updated_at = :now, last_seq = :seq
+                            WHERE id = :id
+                            """)
+                            .param("now", java.sql.Timestamp.from(now))
+                            .param("seq", planSeq)
+                            .param("id", planId)
+                            .update();
                 }
 
-                // §9: Auto-pause active recurring tasks referencing this archived account atomically
-                List<UUID> affectedTaskIds = jdbcClient.sql("""
-                        SELECT id FROM recurring_tasks
-                        WHERE user_id = :uid AND deleted_at IS NULL AND enabled = TRUE
-                          AND (txn_template->>'account_id' = :aidStr OR txn_template->>'to_account_id' = :aidStr)
-                        ORDER BY id ASC
-                        """).param("uid", actor.user().id()).param("aidStr", existing.id().toString()).query(UUID.class).list();
-                for (UUID taskId : affectedTaskIds) {
-                    long taskSeq = locked.incrementUserSeq(actor.user().id(), now);
+                // §9: Auto-pause ALL active recurring tasks (across all users) referencing this archived account atomically
+                for (TaskRef task : affectedTasks) {
+                    long taskSeq = locked.incrementUserSeq(task.ownerId(), now);
                     jdbcClient.sql("""
                             UPDATE recurring_tasks
                             SET enabled = FALSE, paused_reason = 'account_archived', next_run_at = NULL,
@@ -590,11 +650,29 @@ public class SyncPushService {
                             """)
                             .param("now", java.sql.Timestamp.from(now))
                             .param("seq", taskSeq)
-                            .param("id", taskId)
+                            .param("id", task.id())
                             .update();
                 }
 
                 yield acceptedReceipt(item, newSeq, Map.of(archived.id(), Uint64Strings.format(archived.accountBalanceVersion())));
+            }
+            case "unarchive" -> {
+                AccountRecord existing = requireOwnedAccount(locked.account(item.entityId()), actor.user().id());
+                checkTombstoneAndBaseSeq(item, existing.deletedAt() != null, existing.lastSeq(),
+                        objectMapper.valueToTree(AccountService.toDto(existing)));
+                long newSeq = locked.incrementUserSeq(actor.user().id(), now);
+                AccountRecord restored = new AccountRecord(
+                        existing.id(), existing.userId(), existing.accountGroup(), existing.subType(),
+                        existing.iconKey(), existing.name(), existing.note(), existing.includeInNetWorth(),
+                        existing.openingBalanceCent(), existing.openingEffectiveDate(),
+                        existing.accountBalanceVersion(), existing.sort(), existing.creditLimitCent(),
+                        existing.statementDay(), existing.dueDayRuleType(), existing.dueDayRuleValue(),
+                        existing.statementDayInclusion(), existing.debtBaselineState(),
+                        existing.baselineStatementDate(), existing.openingBilledDebtCent(),
+                        null, existing.createdAt(), now, null, newSeq
+                );
+                accountRepository.update(restored);
+                yield acceptedReceipt(item, newSeq, Map.of(restored.id(), Uint64Strings.format(restored.accountBalanceVersion())));
             }
             case "delete" -> {
                 AccountRecord existing = requireOwnedAccount(locked.account(item.entityId()), actor.user().id());
@@ -648,11 +726,14 @@ public class SyncPushService {
                 LocalDate bizDate = requireLocalDate(p, "biz_date");
                 String bizTime = normalizeBizTime(optText(p, "biz_time", 5));
                 String note = optText(p, "note", 500);
-                UUID linkedLedgerId = item.referencedLedgerId() != null
-                        ? item.referencedLedgerId() : optUuid(p, "ledger_id");
+                UUID linkedLedgerId = resolveEffectiveReferencedLedgerId(item);
 
-                AccountRecord fromAcc = validateOwnedActiveAccount(locked.account(fromId), actor.user().id(), bizDate);
-                AccountRecord toAcc = validateOwnedActiveAccount(locked.account(toId), actor.user().id(), bizDate);
+                AccountRecord fromAcc = linkedLedgerId == null
+                        ? validateOwnedActiveAccount(locked.account(fromId), actor.user().id(), bizDate)
+                        : transactionService.validateLedgerAccountAccess(locked.account(fromId), linkedLedgerId, actor.user().id(), bizDate, false);
+                AccountRecord toAcc = linkedLedgerId == null
+                        ? validateOwnedActiveAccount(locked.account(toId), actor.user().id(), bizDate)
+                        : transactionService.validateLedgerAccountAccess(locked.account(toId), linkedLedgerId, actor.user().id(), bizDate, false);
                 UUID savingPlanId = optUuid(p, "saving_plan_id");
                 if (savingPlanId != null) {
                     savingPlanService.validateTransactionSavingPlanLink(
@@ -745,10 +826,10 @@ public class SyncPushService {
                     throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAME_ACCOUNT_TRANSFER_FORBIDDEN,
                             "Transfer accounts must be different");
                 }
-                if ((existing.accountId() != null && !locked.hasLockedAccount(existing.accountId()))
-                        || (existing.toAccountId() != null && !locked.hasLockedAccount(existing.toAccountId()))
-                        || !locked.hasLockedAccount(newFromId)
-                        || !locked.hasLockedAccount(newToId)) {
+                if ((existing.accountId() != null && !locked.wasAccountPlanned(existing.accountId()))
+                        || (existing.toAccountId() != null && !locked.wasAccountPlanned(existing.toAccountId()))
+                        || !locked.wasAccountPlanned(newFromId)
+                        || !locked.wasAccountPlanned(newToId)) {
                     throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for transfer account");
                 }
 
@@ -760,6 +841,13 @@ public class SyncPushService {
                         oldFrom, newFrom, actor.user().id(), existing.amountCent(), amountCent, existing.bizDate(), newBizDate);
                 TransactionService.validateAccountEditBoundary(
                         oldTo, newTo, actor.user().id(), existing.amountCent(), amountCent, existing.bizDate(), newBizDate);
+                if (newLedgerId != null && ledgerAccountService.hasAnyBoundAccounts(newLedgerId)) {
+                    if (!ledgerAccountService.isAccountBoundToLedger(newLedgerId, newFrom.id())
+                            || !ledgerAccountService.isAccountBoundToLedger(newLedgerId, newTo.id())) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NOT_BOUND_TO_LEDGER,
+                                "Transfer accounts are not bound to target ledger");
+                    }
+                }
 
                 long newSeq = locked.incrementUserSeq(actor.user().id(), now);
                 Map<UUID, String> versions = new LinkedHashMap<>();
@@ -817,6 +905,12 @@ public class SyncPushService {
                 }
                 checkTombstoneAndBaseSeq(item, existing.deletedAt() != null, existing.lastSeq(),
                         objectMapper.valueToTree(TransactionService.toDtoForViewer(existing, actor.user().id())));
+                if ((existing.accountId() != null && !locked.hasLockedAccount(existing.accountId()))
+                        || (existing.toAccountId() != null && !locked.hasLockedAccount(existing.toAccountId()))) {
+                    throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for transfer account");
+                }
+                assertNotArchivedAccount(existing.accountId(), locked);
+                assertNotArchivedAccount(existing.toAccountId(), locked);
 
                 long newSeq = locked.incrementUserSeq(actor.user().id(), now);
                 Map<UUID, String> versions = new LinkedHashMap<>();
@@ -898,6 +992,10 @@ public class SyncPushService {
                     }
                     toAccount = transactionService.validateLedgerAccountAccess(
                             locked.account(toAccountId), item.ledgerId(), actor.user().id(), bizDate, true);
+                    if (toAccount.userId().equals(actor.user().id())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "Ledger-scope transfer requires a destination account belonging to another member");
+                    }
                 } else if ("refund".equals(type)) {
                     if (optUuid(p, "category_id") != null) {
                         throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
@@ -918,6 +1016,10 @@ public class SyncPushService {
                     if (optUuid(p, "original_transaction_id") != null) {
                         throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                                 "original_transaction_id must be null for expense/income transactions");
+                    }
+                    if ("expense".equals(type) && optUuid(p, "saving_plan_id") != null) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                                "Only income or transfer transactions may reference a saving_plan_id");
                     }
                     categoryId = requireUuid(p, "category_id");
                     TransactionRepository.CategorySnapshot category = transactionRepository.findCategoryById(categoryId)
@@ -953,9 +1055,15 @@ public class SyncPushService {
                 long newLedgerSeq = locked.incrementLedgerSeq(item.ledgerId(), now);
                 transactionRepository.incrementLedgerVersion(item.ledgerId(), now);
                 Map<UUID, String> versions = new LinkedHashMap<>();
-                versions.put(account.id(), Uint64Strings.format(locked.incrementAccountBalanceVersion(account.id(), now)));
+                long accVer = locked.incrementAccountBalanceVersion(account.id(), now);
+                if (account.userId().equals(actor.user().id())) {
+                    versions.put(account.id(), Uint64Strings.format(accVer));
+                }
                 if (toAccount != null) {
-                    versions.put(toAccount.id(), Uint64Strings.format(locked.incrementAccountBalanceVersion(toAccount.id(), now)));
+                    long toVer = locked.incrementAccountBalanceVersion(toAccount.id(), now);
+                    if (toAccount.userId().equals(actor.user().id())) {
+                        versions.put(toAccount.id(), Uint64Strings.format(toVer));
+                    }
                 }
 
                 TransactionRecord record = new TransactionRecord(
@@ -992,25 +1100,72 @@ public class SyncPushService {
 
                 long amountCent = p.has("amount_cent") ? requirePositiveAmount(p) : existing.amountCent();
                 UUID newAccountId = p.has("account_id") ? requireUuid(p, "account_id") : existing.accountId();
+                UUID newToAccountId = p.has("to_account_id") ? optUuid(p, "to_account_id") : existing.toAccountId();
                 LocalDate newBizDate = p.has("biz_date") ? requireLocalDate(p, "biz_date") : existing.bizDate();
                 String newBizTime = p.has("biz_time") ? normalizeBizTime(optText(p, "biz_time", 5)) : existing.bizTime();
                 String newNote = p.has("note") ? optText(p, "note", 500) : existing.note();
 
-                if ((existing.accountId() != null && !locked.hasLockedAccount(existing.accountId()))
-                        || !locked.hasLockedAccount(newAccountId)) {
+                if ((existing.accountId() != null && !locked.wasAccountPlanned(existing.accountId()))
+                        || (existing.toAccountId() != null && !locked.wasAccountPlanned(existing.toAccountId()))
+                        || !locked.wasAccountPlanned(newAccountId)
+                        || (newToAccountId != null && !locked.wasAccountPlanned(newToAccountId))) {
                     throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for account");
                 }
+
+                boolean isTransfer = "transfer".equals(existing.type());
+                boolean allowMemberInflow = "income".equals(existing.type()) || "refund".equals(existing.type());
+                if (!isTransfer && newToAccountId != null) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                            "to_account_id must be null for non-transfer ledger transactions");
+                }
+
                 AccountRecord oldAccount = existing.accountId() == null ? null : locked.account(existing.accountId());
                 AccountRecord targetAccount = locked.account(newAccountId);
-                TransactionService.validateAccountEditBoundary(
-                        oldAccount, targetAccount, actor.user().id(),
-                        existing.amountCent(), amountCent, existing.bizDate(), newBizDate);
+                transactionService.validateLedgerAccountEditBoundary(
+                        oldAccount, targetAccount, existing.ledgerId(), actor.user().id(),
+                        existing.amountCent(), amountCent, existing.bizDate(), newBizDate,
+                        allowMemberInflow);
 
+                AccountRecord oldToAccount = existing.toAccountId() == null ? null : locked.account(existing.toAccountId());
+                AccountRecord targetToAccount = null;
                 UUID newCategoryId;
-                if ("refund".equals(existing.type())) {
+                UUID updatedSavingPlanId = null;
+
+                if (isTransfer) {
+                    if (newToAccountId == null) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "to_account_id is required for ledger transfer transactions");
+                    }
+                    if (newAccountId.equals(newToAccountId)) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAME_ACCOUNT_TRANSFER_FORBIDDEN,
+                                "Transfer source and destination accounts must be different");
+                    }
+                    if (p.has("category_id") && optUuid(p, "category_id") != null) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "category_id must be null for transfer transactions");
+                    }
+                    if (p.has("saving_plan_id") && optUuid(p, "saving_plan_id") != null) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                                "saving_plan_id is not allowed for cross-user ledger transfer");
+                    }
+                    targetToAccount = locked.account(newToAccountId);
+                    transactionService.validateLedgerAccountEditBoundary(
+                            oldToAccount, targetToAccount, existing.ledgerId(), actor.user().id(),
+                            existing.amountCent(), amountCent, existing.bizDate(), newBizDate,
+                            true);
+                    if (targetToAccount.userId().equals(actor.user().id())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "Ledger-scope transfer destination must belong to another member");
+                    }
+                    newCategoryId = null;
+                } else if ("refund".equals(existing.type())) {
                     if (p.has("category_id") && optUuid(p, "category_id") != null) {
                         throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                                 "category_id must be null for refund transactions");
+                    }
+                    if (p.has("saving_plan_id") && optUuid(p, "saving_plan_id") != null) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "saving_plan_id must be null for refund transactions");
                     }
                     UUID reqOrigId = optUuid(p, "original_transaction_id");
                     if (reqOrigId != null && !reqOrigId.equals(existing.originalTransactionId())) {
@@ -1021,6 +1176,10 @@ public class SyncPushService {
                             existing.ledgerId(), existing.originalTransactionId(), amountCent, newBizDate, existing.id());
                     newCategoryId = null;
                 } else {
+                    if ("expense".equals(existing.type()) && p.has("saving_plan_id") && optUuid(p, "saving_plan_id") != null) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                                "Only income or transfer transactions may reference a saving_plan_id");
+                    }
                     newCategoryId = p.has("category_id") ? requireUuid(p, "category_id") : existing.categoryId();
                     if (!Objects.equals(newCategoryId, existing.categoryId())) {
                         TransactionRepository.CategorySnapshot category = transactionRepository.findCategoryById(newCategoryId)
@@ -1043,39 +1202,57 @@ public class SyncPushService {
                     }
                     if ("expense".equals(existing.type())) {
                         transactionService.validateExpenseRefundProtectionOnUpdate(existing.id(), amountCent, newBizDate);
+                    } else if ("income".equals(existing.type())) {
+                        updatedSavingPlanId = p.has("saving_plan_id")
+                                ? optUuid(p, "saving_plan_id")
+                                : existing.savingPlanId();
                     }
                 }
 
-                long newLedgerSeq = locked.incrementLedgerSeq(item.ledgerId(), now);
-                transactionRepository.incrementLedgerVersion(item.ledgerId(), now);
-                Map<UUID, String> versions = new LinkedHashMap<>();
                 boolean financialChanged = existing.amountCent() != amountCent
                         || !Objects.equals(existing.accountId(), targetAccount.id())
+                        || !Objects.equals(existing.toAccountId(), targetToAccount == null ? null : targetToAccount.id())
                         || !existing.bizDate().equals(newBizDate);
-                if (financialChanged) {
-                    if (existing.accountId() != null && !existing.accountId().equals(targetAccount.id())) {
-                        versions.put(existing.accountId(), Uint64Strings.format(
-                                locked.incrementAccountBalanceVersion(existing.accountId(), now)));
-                    }
-                    versions.put(targetAccount.id(), Uint64Strings.format(
-                            locked.incrementAccountBalanceVersion(targetAccount.id(), now)));
-                } else {
-                    versions.put(targetAccount.id(), Uint64Strings.format(targetAccount.accountBalanceVersion()));
-                }
 
-                UUID updatedSavingPlanId = "income".equals(existing.type()) && p.has("saving_plan_id")
-                        ? optUuid(p, "saving_plan_id")
-                        : existing.savingPlanId();
                 if (updatedSavingPlanId != null) {
+                    if (!targetAccount.userId().equals(actor.user().id())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
+                                "Cannot link personal saving plan to another member's account");
+                    }
                     savingPlanService.validateTransactionSavingPlanLink(
                             actor.user().id(), updatedSavingPlanId, existing.savingPlanId(),
                             existing.type(), targetAccount.id(), null, newBizDate, financialChanged);
                 }
 
+                long newLedgerSeq = locked.incrementLedgerSeq(item.ledgerId(), now);
+                transactionRepository.incrementLedgerVersion(item.ledgerId(), now);
+                Map<UUID, String> versions = new LinkedHashMap<>();
+                if (financialChanged) {
+                    Set<UUID> touched = new LinkedHashSet<>();
+                    if (existing.accountId() != null) touched.add(existing.accountId());
+                    if (existing.toAccountId() != null) touched.add(existing.toAccountId());
+                    touched.add(targetAccount.id());
+                    if (targetToAccount != null) touched.add(targetToAccount.id());
+                    for (UUID accId : touched) {
+                        long newVer = locked.incrementAccountBalanceVersion(accId, now);
+                        AccountRecord accRec = locked.account(accId);
+                        if (accRec != null && accRec.userId().equals(actor.user().id())) {
+                            versions.put(accId, Uint64Strings.format(newVer));
+                        }
+                    }
+                } else {
+                    if (targetAccount.userId().equals(actor.user().id())) {
+                        versions.put(targetAccount.id(), Uint64Strings.format(targetAccount.accountBalanceVersion()));
+                    }
+                    if (targetToAccount != null && targetToAccount.userId().equals(actor.user().id())) {
+                        versions.put(targetToAccount.id(), Uint64Strings.format(targetToAccount.accountBalanceVersion()));
+                    }
+                }
+
                 TransactionRecord updated = new TransactionRecord(
                         existing.id(), existing.scope(), existing.ownerUserId(), existing.ledgerId(),
                         existing.authorDetached(), existing.type(), amountCent,
-                        targetAccount.id(), existing.toAccountId(), newCategoryId,
+                        targetAccount.id(), targetToAccount == null ? null : targetToAccount.id(), newCategoryId,
                         existing.originalTransactionId(), existing.recurringTaskId(), existing.plannedOccurrence(),
                         updatedSavingPlanId, existing.originLedgerId(), existing.originTransactionId(),
                         existing.detachedLedgerName(), existing.detachedCategoryName(), existing.detachedAt(),
@@ -1091,6 +1268,12 @@ public class SyncPushService {
                         .filter(t -> "ledger".equals(t.scope()) && item.ledgerId().equals(t.ledgerId()))
                         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND,
                                 "Transaction not found"));
+                if (existing.accountId() != null && !locked.hasLockedAccount(existing.accountId())) {
+                    throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for existing account");
+                }
+                if (existing.toAccountId() != null && !locked.hasLockedAccount(existing.toAccountId())) {
+                    throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for existing to_account");
+                }
                 if (existing.authorDetached()) {
                     throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.TRANSACTION_FROZEN_READ_ONLY,
                             "Frozen transaction is read-only");
@@ -1112,6 +1295,9 @@ public class SyncPushService {
                 }
                 checkTombstoneAndBaseSeq(item, existing.deletedAt() != null, existing.lastSeq(),
                         objectMapper.valueToTree(TransactionService.toDtoForViewer(existing, actor.user().id())));
+                assertNotArchivedAccount(existing.accountId(), locked);
+                assertNotArchivedAccount(existing.toAccountId(), locked);
+
                 List<TransactionRecord> activeRefunds = "expense".equals(existing.type())
                         ? transactionRepository.findActiveRefundsForOriginal(existing.id())
                         : List.of();
@@ -1126,9 +1312,11 @@ public class SyncPushService {
                     if (refund.toAccountId() != null && !locked.hasLockedAccount(refund.toAccountId())) {
                         throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for cascaded refund to_account");
                     }
+                    assertNotArchivedAccount(refund.accountId(), locked);
+                    assertNotArchivedAccount(refund.toAccountId(), locked);
                 }
 
-                long newLedgerSeq = locked.incrementLedgerSeq(item.ledgerId(), now);
+                long nextSeq = locked.reserveLedgerSeqBlock(item.ledgerId(), 1 + activeRefunds.size(), now);
                 transactionRepository.incrementLedgerVersion(item.ledgerId(), now);
                 Set<UUID> affectedAccounts = new LinkedHashSet<>();
                 if (existing.accountId() != null) affectedAccounts.add(existing.accountId());
@@ -1145,15 +1333,19 @@ public class SyncPushService {
                             refund.detachedLedgerName(), refund.detachedCategoryName(), refund.detachedAt(),
                             refund.note(), refund.source(), refund.importSourceId(),
                             refund.bizDate(), refund.bizTime(), refund.createdBy(),
-                            refund.createdAt(), now, now, newLedgerSeq
+                            refund.createdAt(), now, now, nextSeq++
                     );
                     transactionRepository.update(deletedRefund);
                 }
                 Map<UUID, String> versions = new LinkedHashMap<>();
                 for (UUID accId : affectedAccounts) {
-                    versions.put(accId, Uint64Strings.format(
-                            locked.incrementAccountBalanceVersion(accId, now)));
+                    long newVer = locked.incrementAccountBalanceVersion(accId, now);
+                    AccountRecord accRec = locked.account(accId);
+                    if (accRec != null && accRec.userId().equals(actor.user().id())) {
+                        versions.put(accId, Uint64Strings.format(newVer));
+                    }
                 }
+                long deletedSeq = nextSeq;
                 TransactionRecord deleted = new TransactionRecord(
                         existing.id(), existing.scope(), existing.ownerUserId(), existing.ledgerId(),
                         existing.authorDetached(), existing.type(), existing.amountCent(),
@@ -1163,10 +1355,10 @@ public class SyncPushService {
                         existing.detachedLedgerName(), existing.detachedCategoryName(), existing.detachedAt(),
                         existing.note(), existing.source(), existing.importSourceId(),
                         existing.bizDate(), existing.bizTime(), existing.createdBy(),
-                        existing.createdAt(), now, now, newLedgerSeq
+                        existing.createdAt(), now, now, deletedSeq
                 );
                 transactionRepository.update(deleted);
-                yield acceptedReceipt(item, newLedgerSeq, versions);
+                yield acceptedReceipt(item, deletedSeq, versions);
             }
             default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                     "Unsupported ledger transaction operation: " + item.operation());
@@ -1186,13 +1378,20 @@ public class SyncPushService {
                     false
             );
         }
-        SyncDtos.SyncPushReceiptItem stored = objectMapper.readValue(
-                entry.receiptJson(), SyncDtos.SyncPushReceiptItem.class);
+        JsonNode root = objectMapper.readTree(entry.receiptJson());
+        JsonNode receiptNode = root.has(SyncMutationIdempotencyService.FIELD_RECEIPT)
+                ? root.get(SyncMutationIdempotencyService.FIELD_RECEIPT)
+                : root;
+        SyncDtos.SyncPushReceiptItem stored = objectMapper.treeToValue(
+                receiptNode, SyncDtos.SyncPushReceiptItem.class);
+        String replayStatus = ("accepted".equals(stored.status()) || "idempotent_replay".equals(stored.status()))
+                ? "idempotent_replay"
+                : stored.status();
         return new SyncDtos.SyncPushReceiptItem(
                 stored.mutationId(),
                 stored.entityType(),
                 stored.entityId(),
-                "idempotent_replay",
+                replayStatus,
                 stored.assignedSeq(),
                 stored.accountBalanceVersions(),
                 stored.errorCode(),
@@ -1462,13 +1661,22 @@ public class SyncPushService {
         }
     }
 
+    private static void assertNotArchivedAccount(UUID accountId, WriteTransactionLockOrderer.LockedResources locked) {
+        if (accountId == null) return;
+        AccountRecord acc = locked.account(accountId);
+        if (acc != null && acc.archivedAt() != null) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                    "Cannot delete transaction belonging to an archived account");
+        }
+    }
+
     private static String normalizeSource(String raw) {
         if (raw == null || raw.isBlank()) return "manual";
         return switch (raw) {
-            case "manual", "recurring", "csv" -> raw;
+            case "manual", "csv" -> raw;
             case "csv_import" -> "csv";
             default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
-                    "Unsupported source: " + raw);
+                    "Unsupported client transaction source: " + raw);
         };
     }
 
@@ -1517,11 +1725,11 @@ public class SyncPushService {
                     );
                     yield acceptedReceipt(item, Long.parseLong(dto.lastSeq()), Map.of());
                 } catch (ApiException ex) {
-                    // §6.4 #6: return authoritative server_record on business rejection so client converges cleanly
-                    yield new SyncDtos.SyncPushReceiptItem(
+                    // §6.4 #6: return authoritative server_record on business rejection WITHOUT caching in idempotency table
+                    throw new ConflictReceiptException(new SyncDtos.SyncPushReceiptItem(
                             item.mutationId(), item.entityType(), item.entityId(),
                             "rejected", null, null, ex.getErrorCode(), ex.getMessage(),
-                            false, false, existingJson);
+                            false, false, existingJson));
                 }
             }
             case "delete" -> {
@@ -1544,7 +1752,17 @@ public class SyncPushService {
             WriteTransactionLockOrderer.LockedResources locked
     ) {
         JsonNode p = item.payload();
-        UUID ledgerId = item.referencedLedgerId() != null ? item.referencedLedgerId() : optUuid(p, "ledger_id");
+        UUID headerLedgerId = item.referencedLedgerId() != null ? item.referencedLedgerId() : item.ledgerId();
+        UUID payloadLedgerId = optUuid(p, "ledger_id");
+        if (headerLedgerId != null && payloadLedgerId != null && !headerLedgerId.equals(payloadLedgerId)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "Conflicting ledger_id between mutation header and payload");
+        }
+        UUID ledgerId = headerLedgerId != null ? headerLedgerId : payloadLedgerId;
+        String refMemEpoch = item.referencedLedgerMembershipEpoch() != null
+                ? item.referencedLedgerMembershipEpoch() : item.membershipEpoch();
+        String refContentEpoch = item.referencedLedgerContentEpoch() != null
+                ? item.referencedLedgerContentEpoch() : item.contentEpoch();
         return switch (item.operation()) {
             case "create" -> {
                 boolean enabled = !p.has("enabled") || p.get("enabled").asBoolean(true);
@@ -1553,8 +1771,8 @@ public class SyncPushService {
                         item.entityId(),
                         requireText(p, "name", 64),
                         ledgerId,
-                        item.referencedLedgerMembershipEpoch(),
-                        item.referencedLedgerContentEpoch(),
+                        refMemEpoch,
+                        refContentEpoch,
                         p.get("txn_template"),
                         p.get("rule"),
                         requireText(p, "start_date", 10),
@@ -1571,22 +1789,25 @@ public class SyncPushService {
                 checkTombstoneAndBaseSeq(item, existing.deletedAt() != null, Long.parseLong(existing.lastSeq()),
                         objectMapper.valueToTree(existing));
                 Boolean reqEnabled = p.has("enabled") && !p.get("enabled").isNull() ? p.get("enabled").asBoolean() : null;
+                boolean onlyEnabledChanged = !p.has("txn_template") && !p.has("rule")
+                        && !p.has("name") && !p.has("ledger_id") && !p.has("start_date") && !p.has("end_date")
+                        && headerLedgerId == null;
                 RecurringTaskService.RecurringTaskDto dto;
-                if (Boolean.FALSE.equals(reqEnabled) && existing.enabled() && !p.has("txn_template") && !p.has("rule")) {
+                if (Boolean.FALSE.equals(reqEnabled) && existing.enabled() && onlyEnabledChanged) {
                     dto = recurringTaskService.pauseInLockedTx(actor.user().id(), item.entityId(), existing.lastSeq(), locked);
-                } else if (Boolean.TRUE.equals(reqEnabled) && !existing.enabled() && !p.has("txn_template") && !p.has("rule")) {
+                } else if (Boolean.TRUE.equals(reqEnabled) && !existing.enabled() && onlyEnabledChanged) {
                     dto = recurringTaskService.resumeInLockedTx(
                             actor.user().id(), item.entityId(), existing.lastSeq(),
-                            item.referencedLedgerMembershipEpoch(), item.referencedLedgerContentEpoch(), locked);
+                            refMemEpoch, refContentEpoch, locked);
                 } else {
                     dto = recurringTaskService.updateInLockedTx(
                             actor.user().id(),
                             item.entityId(),
                             existing.lastSeq(),
                             p.has("name") ? requireText(p, "name", 64) : existing.name(),
-                            p.has("ledger_id") || item.referencedLedgerId() != null ? ledgerId : existing.ledgerId(),
-                            item.referencedLedgerMembershipEpoch(),
-                            item.referencedLedgerContentEpoch(),
+                            p.has("ledger_id") || headerLedgerId != null ? ledgerId : existing.ledgerId(),
+                            refMemEpoch,
+                            refContentEpoch,
                             p.has("txn_template") ? p.get("txn_template") : existing.txnTemplate(),
                             p.has("rule") ? p.get("rule") : existing.rule(),
                             p.has("start_date") ? requireText(p, "start_date", 10) : existing.startDate(),

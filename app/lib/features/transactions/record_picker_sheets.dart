@@ -104,9 +104,11 @@ class _SheetCard extends StatelessWidget {
     required this.children,
     this.verticalPadding = 12,
     this.compact = false,
+    this.scrollable = true,
   });
 
   final bool compact;
+  final bool scrollable;
 
   final List<Widget> children;
   final double verticalPadding;
@@ -127,24 +129,34 @@ class _SheetCard extends StatelessWidget {
       }
       rows.add(children[i]);
     }
+    final card = Container(
+      decoration: BoxDecoration(
+        color: colors.surfaceCard,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: scrollable
+          ? SingleChildScrollView(
+              padding: EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: verticalPadding,
+              ),
+              child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+            )
+          : Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: verticalPadding,
+              ),
+              child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+            ),
+    );
+    if (!scrollable) return card;
     return ConstrainedBox(
       constraints: BoxConstraints(
         maxHeight: compact ? 396 : MediaQuery.sizeOf(context).height * 0.62,
       ),
-      child: Container(
-        decoration: BoxDecoration(
-          color: colors.surfaceCard,
-          borderRadius: BorderRadius.circular(20),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: SingleChildScrollView(
-          padding: EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: verticalPadding,
-          ),
-          child: Column(mainAxisSize: MainAxisSize.min, children: rows),
-        ),
-      ),
+      child: card,
     );
   }
 }
@@ -274,64 +286,66 @@ class _RecordAccountPickerSheetState extends State<RecordAccountPickerSheet> {
                 ],
               ),
             )
-          : Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (widget.accounts.isNotEmpty) ...[
-                  if (widget.memberAccounts.isNotEmpty)
+          : SingleChildScrollView(
+              key: const Key('record_account_list_scroll'),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (widget.accounts.isNotEmpty) ...[
+                    if (widget.memberAccounts.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4, bottom: 6),
+                        child: Text(
+                          '我的账户',
+                          style: CashewTypography.captionMedium(
+                            color: colors.ink2,
+                          ),
+                        ),
+                      ),
+                    _SheetCard(
+                      compact: widget.compact,
+                      scrollable: false,
+                      children: [
+                        for (final acc in widget.accounts)
+                          _buildRow(
+                            context,
+                            acc,
+                            balanceCent:
+                                overview.balanceCentByAccountId[acc.id] ??
+                                acc.openingBalanceCent,
+                            availableCent: metrics[acc.id]?.availableCreditCent,
+                          ),
+                      ],
+                    ),
+                  ],
+                  if (widget.memberAccounts.isNotEmpty) ...[
+                    if (widget.accounts.isNotEmpty) const SizedBox(height: 12),
                     Padding(
                       padding: const EdgeInsets.only(left: 4, bottom: 6),
                       child: Text(
-                        '我的账户',
+                        '成员账户（仅可转入）',
                         style: CashewTypography.captionMedium(
-                          color: colors.ink2,
+                          color: colors.transfer,
                         ),
                       ),
                     ),
-                  _SheetCard(
-                    compact: widget.compact,
-                    children: [
-                      for (final acc in widget.accounts)
-                        _buildRow(
-                          context,
-                          acc,
-                          balanceCent:
-                              overview.balanceCentByAccountId[acc.id] ??
-                              acc.openingBalanceCent,
-                          availableCent: metrics[acc.id]?.availableCreditCent,
-                        ),
-                    ],
-                  ),
-                ],
-                if (widget.memberAccounts.isNotEmpty) ...[
-                  if (widget.accounts.isNotEmpty) const SizedBox(height: 12),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 4, bottom: 6),
-                    child: Text(
-                      '成员账户（仅可转入）',
-                      style: CashewTypography.captionMedium(
-                        color: colors.transfer,
-                      ),
+                    _SheetCard(
+                      compact: widget.compact,
+                      scrollable: false,
+                      children: [
+                        for (final member in widget.memberAccounts)
+                          _buildMemberRow(context, member),
+                      ],
                     ),
-                  ),
-                  _SheetCard(
-                    compact: widget.compact,
-                    children: [
-                      for (final member in widget.memberAccounts)
-                        _buildMemberRow(context, member),
-                    ],
-                  ),
+                  ],
                 ],
-              ],
+              ),
             ),
     );
   }
 
-  Widget _buildMemberRow(
-    BuildContext context,
-    LocalLedgerBoundAccount member,
-  ) {
+  Widget _buildMemberRow(BuildContext context, LocalLedgerBoundAccount member) {
     final colors = context.cashewColors;
     final checked = member.accountId == _selected;
     final sub = member.creditLimitCent != null

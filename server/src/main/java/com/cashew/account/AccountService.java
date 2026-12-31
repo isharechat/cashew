@@ -1,12 +1,16 @@
 package com.cashew.account;
 
 import com.cashew.auth.AuthenticatedUser;
+import com.cashew.command.SyncMutationIdempotencyService;
 import com.cashew.common.ApiException;
 import com.cashew.common.ErrorCode;
 import com.cashew.common.TimeFormatters;
 import com.cashew.common.Uint64Strings;
+import com.cashew.common.WriteTransactionLockOrderer;
 import com.cashew.meta.AppMeta;
 import com.cashew.meta.AppMetaRepository;
+import com.cashew.sync.SyncDtos;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -16,9 +20,12 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -29,6 +36,8 @@ public class AccountService {
     private final AccountRepository accountRepository;
     private final AccountReferenceInspector referenceInspector;
     private final AppMetaRepository appMetaRepository;
+    private final WriteTransactionLockOrderer lockOrderer;
+    private final SyncMutationIdempotencyService mutationIdempotency;
     private final JdbcClient jdbcClient;
     private final Clock clock;
 
@@ -36,12 +45,16 @@ public class AccountService {
             AccountRepository accountRepository,
             AccountReferenceInspector referenceInspector,
             AppMetaRepository appMetaRepository,
+            WriteTransactionLockOrderer lockOrderer,
+            SyncMutationIdempotencyService mutationIdempotency,
             JdbcClient jdbcClient,
             Clock clock
     ) {
         this.accountRepository = accountRepository;
         this.referenceInspector = referenceInspector;
         this.appMetaRepository = appMetaRepository;
+        this.lockOrderer = lockOrderer;
+        this.mutationIdempotency = mutationIdempotency;
         this.jdbcClient = jdbcClient;
         this.clock = clock;
     }
@@ -55,368 +68,566 @@ public class AccountService {
         return new AccountDtos.AccountListResponse(dtos);
     }
 
-    @Transactional
     public AccountDtos.AccountDto createAccount(AuthenticatedUser actor, AccountDtos.CreateAccountRequest req) {
-        validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-account-create", req));
+        UUID userId = actor.user().id();
 
-        if (!AccountGroupSubTypeCatalog.isValidGroup(req.accountGroup())) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid account_group");
-        }
-        if (!AccountGroupSubTypeCatalog.isValidSubTypeForGroup(req.accountGroup(), req.subType())) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
-                    "sub_type does not match account_group");
-        }
+        return lockOrderer.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(userId), List.of()),
+                locked -> {
+                    validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, AccountDtos.AccountDto.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
 
-        String trimmedName = normalizeRequiredText(req.name(), "name", 64);
-        String trimmedIconKey = normalizeRequiredText(req.iconKey(), "icon_key", 64);
-        String normalizedNote = normalizeOptionalNote(req.note());
-        long openingBalanceCent = validateSignedAmount(req.openingBalanceCent());
+                    if (!AccountGroupSubTypeCatalog.isValidGroup(req.accountGroup())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid account_group");
+                    }
+                    if (!AccountGroupSubTypeCatalog.isValidSubTypeForGroup(req.accountGroup(), req.subType())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "sub_type does not match account_group");
+                    }
 
-        validateCreditCardFields(
-                req.accountGroup(),
-                req.creditLimitCent(),
-                req.statementDay(),
-                req.dueDayRule(),
-                req.statementDayInclusion()
+                    String trimmedName = normalizeRequiredText(req.name(), "name", 64);
+                    String trimmedIconKey = normalizeRequiredText(req.iconKey(), "icon_key", 64);
+                    String normalizedNote = normalizeOptionalNote(req.note());
+                    long openingBalanceCent = validateSignedAmount(req.openingBalanceCent());
+
+                    validateCreditCardFields(
+                            req.accountGroup(),
+                            req.creditLimitCent(),
+                            req.statementDay(),
+                            req.dueDayRule(),
+                            req.statementDayInclusion()
+                    );
+
+                    Instant now = clock.instant();
+                    LocalDate serverToday = LocalDate.ofInstant(now, TimeFormatters.BIZ_ZONE);
+                    LocalDate effectiveDate;
+                    if (openingBalanceCent == 0L) {
+                        if (req.openingEffectiveDate() != null) {
+                            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.OPENING_EFFECTIVE_DATE_VIOLATION,
+                                    "Zero-balance account must have null opening_effective_date");
+                        }
+                        effectiveDate = null;
+                    } else {
+                        effectiveDate = req.openingEffectiveDate() != null ? req.openingEffectiveDate() : serverToday;
+                    }
+
+                    String debtBaselineState = null;
+                    if (AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(req.accountGroup())) {
+                        debtBaselineState = openingBalanceCent < 0L ? "pending_split" : "confirmed";
+                    }
+
+                    if (accountRepository.existsActiveName(userId, trimmedName, null)) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NAME_CONFLICT,
+                                "Account name already exists: " + trimmedName);
+                    }
+
+                    long newSeq = locked.incrementUserSeq(userId, now);
+                    AccountRecord record = new AccountRecord(
+                            req.id(),
+                            userId,
+                            req.accountGroup(),
+                            req.subType(),
+                            trimmedIconKey,
+                            trimmedName,
+                            normalizedNote,
+                            Boolean.TRUE.equals(req.includeInNetWorth()),
+                            openingBalanceCent,
+                            effectiveDate,
+                            1L,
+                            req.sort() == null ? 0 : req.sort(),
+                            req.creditLimitCent(),
+                            req.statementDay(),
+                            req.dueDayRule() == null ? null : req.dueDayRule().ruleType(),
+                            req.dueDayRule() == null ? null : req.dueDayRule().value(),
+                            req.statementDayInclusion(),
+                            debtBaselineState,
+                            null,
+                            null,
+                            null,
+                            now,
+                            now,
+                            null,
+                            newSeq
+                    );
+                    try {
+                        accountRepository.insert(record);
+                    } catch (DuplicateKeyException ex) {
+                        String msg = ex.getMostSpecificCause() == null ? "" : ex.getMostSpecificCause().getMessage();
+                        if (msg.contains("uq_accounts_active_name")) {
+                            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NAME_CONFLICT,
+                                    "Account name already exists: " + trimmedName);
+                        }
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                                "Account id already exists: " + req.id());
+                    }
+
+                    AccountDtos.AccountDto dto = toDto(record);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedAccountReceipt(req.mutationId(), record.id(), newSeq, 1L),
+                            dto
+                    );
+                    return dto;
+                }
         );
-
-        Instant now = clock.instant();
-        LocalDate serverToday = LocalDate.ofInstant(now, TimeFormatters.BIZ_ZONE);
-        LocalDate effectiveDate;
-        if (openingBalanceCent == 0L) {
-            if (req.openingEffectiveDate() != null) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.OPENING_EFFECTIVE_DATE_VIOLATION,
-                        "Zero-balance account must have null opening_effective_date");
-            }
-            effectiveDate = null;
-        } else {
-            effectiveDate = req.openingEffectiveDate() != null ? req.openingEffectiveDate() : serverToday;
-        }
-
-        String debtBaselineState = null;
-        if (AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(req.accountGroup())) {
-            debtBaselineState = openingBalanceCent < 0L ? "pending_split" : "confirmed";
-        }
-
-        // Unified lock order (§6.1): user_seq_counter
-        accountRepository.applyLockTimeout();
-        long newSeq = accountRepository.lockAndIncrementUserSeq(actor.user().id(), now);
-
-        if (accountRepository.existsActiveName(actor.user().id(), trimmedName, null)) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NAME_CONFLICT,
-                    "Account name already exists: " + trimmedName);
-        }
-
-        AccountRecord record = new AccountRecord(
-                req.id(),
-                actor.user().id(),
-                req.accountGroup(),
-                req.subType(),
-                trimmedIconKey,
-                trimmedName,
-                normalizedNote,
-                Boolean.TRUE.equals(req.includeInNetWorth()),
-                openingBalanceCent,
-                effectiveDate,
-                1L,
-                req.sort() == null ? 0 : req.sort(),
-                req.creditLimitCent(),
-                req.statementDay(),
-                req.dueDayRule() == null ? null : req.dueDayRule().ruleType(),
-                req.dueDayRule() == null ? null : req.dueDayRule().value(),
-                req.statementDayInclusion(),
-                debtBaselineState,
-                null,
-                null,
-                null,
-                now,
-                now,
-                null,
-                newSeq
-        );
-        accountRepository.insert(record);
-        return toDto(record);
     }
 
-    @Transactional
     public AccountDtos.AccountDto updateAccount(
             AuthenticatedUser actor,
             UUID accountId,
             AccountDtos.UpdateAccountRequest req
     ) {
-        validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
         long expectedBaseSeq = parseUint64(req.baseSeq(), "base_seq");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-account-update", accountId, req));
+        UUID userId = actor.user().id();
 
-        String trimmedName = normalizeRequiredText(req.name(), "name", 64);
-        String trimmedIconKey = normalizeRequiredText(req.iconKey(), "icon_key", 64);
-        String normalizedNote = normalizeOptionalNote(req.note());
-        long newOpeningBalanceCent = validateSignedAmount(req.openingBalanceCent());
+        return lockOrderer.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(accountId), List.of(userId), List.of()),
+                locked -> {
+                    validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, AccountDtos.AccountDto.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
 
-        // Unified lock order (§6.1): ① accounts row -> ② user_seq_counter
-        accountRepository.applyLockTimeout();
-        AccountRecord existing = accountRepository.findByIdForUpdate(accountId)
-                .filter(a -> a.userId().equals(actor.user().id()))
-                .orElseThrow(() -> new ApiException(
-                        HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found"));
+                    String trimmedName = normalizeRequiredText(req.name(), "name", 64);
+                    String trimmedIconKey = normalizeRequiredText(req.iconKey(), "icon_key", 64);
+                    String normalizedNote = normalizeOptionalNote(req.note());
+                    long newOpeningBalanceCent = validateSignedAmount(req.openingBalanceCent());
 
-        if (existing.deletedAt() != null) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
-                    "Account has already been soft-deleted");
-        }
-        if (existing.lastSeq() != expectedBaseSeq) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
-                    "Account was modified concurrently (base_seq mismatch)");
-        }
+                    AccountRecord existing = locked.account(accountId);
+                    if (existing == null || !existing.userId().equals(userId)) {
+                        throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+                    }
 
-        validateCreditCardFields(
-                existing.accountGroup(),
-                req.creditLimitCent(),
-                req.statementDay(),
-                req.dueDayRule(),
-                req.statementDayInclusion()
+                    if (existing.deletedAt() != null) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
+                                "Account has already been soft-deleted");
+                    }
+                    if (existing.lastSeq() != expectedBaseSeq) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                                "Account was modified concurrently (base_seq mismatch)");
+                    }
+
+                    validateCreditCardFields(
+                            existing.accountGroup(),
+                            req.creditLimitCent(),
+                            req.statementDay(),
+                            req.dueDayRule(),
+                            req.statementDayInclusion()
+                    );
+
+                    boolean openingBalanceChanged = existing.openingBalanceCent() != newOpeningBalanceCent;
+                    LocalDate newEffectiveDate;
+                    if (newOpeningBalanceCent == 0L) {
+                        if (req.openingEffectiveDate() != null) {
+                            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.OPENING_EFFECTIVE_DATE_VIOLATION,
+                                    "Zero-balance account must have null opening_effective_date");
+                        }
+                        newEffectiveDate = null;
+                    } else {
+                        newEffectiveDate = req.openingEffectiveDate() != null
+                                ? req.openingEffectiveDate()
+                                : (existing.openingEffectiveDate() != null
+                                    ? existing.openingEffectiveDate()
+                                    : LocalDate.ofInstant(clock.instant(), TimeFormatters.BIZ_ZONE));
+                    }
+
+                    boolean effectiveDateChanged = !Objects.equals(existing.openingEffectiveDate(), newEffectiveDate);
+                    if (existing.archivedAt() != null && (openingBalanceChanged || effectiveDateChanged)) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                                "Archived account cannot modify opening balance or effective date");
+                    }
+
+                    if (newEffectiveDate != null) {
+                        Optional<LocalDate> earliest = referenceInspector.findEarliestActiveEffectiveDate(accountId);
+                        if (earliest.isPresent() && newEffectiveDate.isAfter(earliest.get())) {
+                            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.OPENING_EFFECTIVE_DATE_VIOLATION,
+                                    "opening_effective_date cannot be later than earliest transaction/adjustment date " + earliest.get());
+                        }
+                    }
+
+                    if (!existing.name().equals(trimmedName)
+                            && accountRepository.existsActiveName(userId, trimmedName, accountId)) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NAME_CONFLICT,
+                                "Account name already exists: " + trimmedName);
+                    }
+
+                    Instant now = clock.instant();
+                    long newSeq = locked.incrementUserSeq(userId, now);
+
+                    // Crucial invariant (§5.3): account_balance_version ONLY increments when opening balance or effective date changes.
+                    long newBalanceVersion = openingBalanceChanged || effectiveDateChanged
+                            ? existing.accountBalanceVersion() + 1L
+                            : existing.accountBalanceVersion();
+
+                    var split = openingSplit(existing, newOpeningBalanceCent, newEffectiveDate,
+                            req.statementDay(), req.statementDayInclusion());
+
+                    AccountRecord updated = new AccountRecord(
+                            existing.id(),
+                            existing.userId(),
+                            existing.accountGroup(),
+                            existing.subType(),
+                            trimmedIconKey,
+                            trimmedName,
+                            normalizedNote,
+                            Boolean.TRUE.equals(req.includeInNetWorth()),
+                            newOpeningBalanceCent,
+                            newEffectiveDate,
+                            newBalanceVersion,
+                            req.sort(),
+                            req.creditLimitCent(),
+                            req.statementDay(),
+                            req.dueDayRule() == null ? null : req.dueDayRule().ruleType(),
+                            req.dueDayRule() == null ? null : req.dueDayRule().value(),
+                            req.statementDayInclusion(),
+                            split.state(), split.date(), split.billedCent(),
+                            existing.archivedAt(),
+                            existing.createdAt(),
+                            now,
+                            null,
+                            newSeq
+                    );
+                    try {
+                        accountRepository.update(updated);
+                    } catch (DuplicateKeyException ex) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NAME_CONFLICT,
+                                "Account name already exists: " + trimmedName);
+                    }
+
+                    AccountDtos.AccountDto dto = toDto(updated);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedAccountReceipt(req.mutationId(), updated.id(), newSeq, newBalanceVersion),
+                            dto
+                    );
+                    return dto;
+                }
         );
-
-        boolean openingBalanceChanged = existing.openingBalanceCent() != newOpeningBalanceCent;
-        LocalDate newEffectiveDate;
-        if (newOpeningBalanceCent == 0L) {
-            if (req.openingEffectiveDate() != null) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.OPENING_EFFECTIVE_DATE_VIOLATION,
-                        "Zero-balance account must have null opening_effective_date");
-            }
-            newEffectiveDate = null;
-        } else {
-            newEffectiveDate = req.openingEffectiveDate() != null
-                    ? req.openingEffectiveDate()
-                    : (existing.openingEffectiveDate() != null
-                        ? existing.openingEffectiveDate()
-                        : LocalDate.ofInstant(clock.instant(), TimeFormatters.BIZ_ZONE));
-        }
-
-        boolean effectiveDateChanged = !Objects.equals(existing.openingEffectiveDate(), newEffectiveDate);
-        if (existing.archivedAt() != null && (openingBalanceChanged || effectiveDateChanged)) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
-                    "Archived account cannot modify opening balance or effective date");
-        }
-
-        if (newEffectiveDate != null) {
-            Optional<LocalDate> earliest = referenceInspector.findEarliestActiveEffectiveDate(accountId);
-            if (earliest.isPresent() && newEffectiveDate.isAfter(earliest.get())) {
-                throw new ApiException(HttpStatus.CONFLICT, ErrorCode.OPENING_EFFECTIVE_DATE_VIOLATION,
-                        "opening_effective_date cannot be later than earliest transaction/adjustment date " + earliest.get());
-            }
-        }
-
-        Instant now = clock.instant();
-        long newSeq = accountRepository.lockAndIncrementUserSeq(actor.user().id(), now);
-
-        if (!existing.name().equals(trimmedName)
-                && accountRepository.existsActiveName(actor.user().id(), trimmedName, accountId)) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NAME_CONFLICT,
-                    "Account name already exists: " + trimmedName);
-        }
-
-        // Crucial invariant (§5.3): account_balance_version ONLY increments when opening_balance_cent changes.
-        long newBalanceVersion = openingBalanceChanged || effectiveDateChanged
-                ? existing.accountBalanceVersion() + 1L
-                : existing.accountBalanceVersion();
-
-        var split = openingSplit(existing, newOpeningBalanceCent, newEffectiveDate,
-                req.statementDay(), req.statementDayInclusion());
-
-        AccountRecord updated = new AccountRecord(
-                existing.id(),
-                existing.userId(),
-                existing.accountGroup(),
-                existing.subType(),
-                trimmedIconKey,
-                trimmedName,
-                normalizedNote,
-                Boolean.TRUE.equals(req.includeInNetWorth()),
-                newOpeningBalanceCent,
-                newEffectiveDate,
-                newBalanceVersion,
-                req.sort(),
-                req.creditLimitCent(),
-                req.statementDay(),
-                req.dueDayRule() == null ? null : req.dueDayRule().ruleType(),
-                req.dueDayRule() == null ? null : req.dueDayRule().value(),
-                req.statementDayInclusion(),
-                split.state(), split.date(), split.billedCent(),
-                existing.archivedAt(),
-                existing.createdAt(),
-                now,
-                null,
-                newSeq
-        );
-        accountRepository.update(updated);
-        return toDto(updated);
     }
 
-    @Transactional
     public AccountDtos.AccountDto archiveAccount(
             AuthenticatedUser actor,
             UUID accountId,
             AccountDtos.ArchiveEntityRequest req
     ) {
-        validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
         long expectedBaseSeq = parseUint64(req.baseSeq(), "base_seq");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-account-archive", accountId, req));
+        UUID userId = actor.user().id();
+        String aidStr = accountId.toString();
 
-        // Unified lock order (§6.1): ① accounts row -> ② user_seq_counter
-        accountRepository.applyLockTimeout();
-        AccountRecord existing = accountRepository.findByIdForUpdate(accountId)
-                .filter(a -> a.userId().equals(actor.user().id()))
-                .orElseThrow(() -> new ApiException(
-                        HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found"));
+        return lockOrderer.execute(
+                () -> {
+                    Set<UUID> users = new LinkedHashSet<>();
+                    users.add(userId);
+                    users.addAll(jdbcClient.sql("""
+                                    SELECT DISTINCT user_id FROM recurring_tasks
+                                    WHERE deleted_at IS NULL AND enabled = TRUE
+                                      AND (txn_template->>'account_id' = :aidStr OR txn_template->>'to_account_id' = :aidStr)
+                                    """)
+                            .param("aidStr", aidStr)
+                            .query(UUID.class)
+                            .list());
+                    return WriteTransactionLockOrderer.LockPlan.of(List.of(accountId), users, List.of());
+                },
+                locked -> {
+                    validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, AccountDtos.AccountDto.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
 
-        if (existing.deletedAt() != null) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
-                    "Account has already been soft-deleted");
-        }
-        if (existing.lastSeq() != expectedBaseSeq) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
-                    "Account was modified concurrently (base_seq mismatch)");
-        }
+                    AccountRecord existing = locked.account(accountId);
+                    if (existing == null || !existing.userId().equals(userId)) {
+                        throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+                    }
 
-        Instant now = clock.instant();
-        long newSeq = accountRepository.lockAndIncrementUserSeq(actor.user().id(), now);
-        Instant archivedAt = existing.archivedAt() != null ? existing.archivedAt() : now;
+                    if (existing.deletedAt() != null) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
+                                "Account has already been soft-deleted");
+                    }
+                    if (existing.lastSeq() != expectedBaseSeq) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                                "Account was modified concurrently (base_seq mismatch)");
+                    }
 
-        AccountRecord updated = new AccountRecord(
-                existing.id(),
-                existing.userId(),
-                existing.accountGroup(),
-                existing.subType(),
-                existing.iconKey(),
-                existing.name(),
-                existing.note(),
-                existing.includeInNetWorth(),
-                existing.openingBalanceCent(),
-                existing.openingEffectiveDate(),
-                existing.accountBalanceVersion(),
-                existing.sort(),
-                existing.creditLimitCent(),
-                existing.statementDay(),
-                existing.dueDayRuleType(),
-                existing.dueDayRuleValue(),
-                existing.statementDayInclusion(),
-                existing.debtBaselineState(),
-                existing.baselineStatementDate(),
-                existing.openingBilledDebtCent(),
-                archivedAt,
-                existing.createdAt(),
-                now,
-                null,
-                newSeq
+                    List<UUID> boundPlanIds = jdbcClient.sql("""
+                            SELECT id FROM saving_plans
+                            WHERE user_id = :uid AND account_id = :aid AND status = 'active' AND deleted_at IS NULL
+                            ORDER BY id ASC
+                            """).param("uid", userId).param("aid", accountId).query(UUID.class).list();
+                    if (!boundPlanIds.isEmpty() && !Boolean.TRUE.equals(req.archiveBoundSavingPlans())) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ENTITY_REFERENCED_ARCHIVE_ONLY,
+                                "Account has active bound saving plans; set archive_bound_saving_plans=true to archive them together");
+                    }
+
+                    record TaskRef(UUID id, UUID ownerId) {}
+                    List<TaskRef> affectedTasks = jdbcClient.sql("""
+                            SELECT id, user_id FROM recurring_tasks
+                            WHERE deleted_at IS NULL AND enabled = TRUE
+                              AND (txn_template->>'account_id' = :aidStr OR txn_template->>'to_account_id' = :aidStr)
+                            ORDER BY user_id ASC, id ASC
+                            """).param("aidStr", aidStr)
+                            .query((rs, rn) -> new TaskRef(rs.getObject("id", UUID.class), rs.getObject("user_id", UUID.class)))
+                            .list();
+                    for (TaskRef task : affectedTasks) {
+                        if (!locked.hasLockedUser(task.ownerId())) {
+                            throw new WriteTransactionLockOrderer.LockSetChangedException(
+                                    "Missing user lock for recurring task owner " + task.ownerId());
+                        }
+                    }
+
+                    Instant now = clock.instant();
+                    long newSeq = locked.incrementUserSeq(userId, now);
+                    Instant archivedAt = existing.archivedAt() != null ? existing.archivedAt() : now;
+
+                    AccountRecord updated = new AccountRecord(
+                            existing.id(),
+                            existing.userId(),
+                            existing.accountGroup(),
+                            existing.subType(),
+                            existing.iconKey(),
+                            existing.name(),
+                            existing.note(),
+                            existing.includeInNetWorth(),
+                            existing.openingBalanceCent(),
+                            existing.openingEffectiveDate(),
+                            existing.accountBalanceVersion(),
+                            existing.sort(),
+                            existing.creditLimitCent(),
+                            existing.statementDay(),
+                            existing.dueDayRuleType(),
+                            existing.dueDayRuleValue(),
+                            existing.statementDayInclusion(),
+                            existing.debtBaselineState(),
+                            existing.baselineStatementDate(),
+                            existing.openingBilledDebtCent(),
+                            archivedAt,
+                            existing.createdAt(),
+                            now,
+                            null,
+                            newSeq
+                    );
+                    accountRepository.update(updated);
+
+                    // §10.3: Atomically archive active saving plans bound to this account in the same transaction
+                    for (UUID planId : boundPlanIds) {
+                        long planSeq = locked.incrementUserSeq(userId, now);
+                        jdbcClient.sql("""
+                                UPDATE saving_plans
+                                SET status = 'archived', updated_at = :now, last_seq = :seq
+                                WHERE id = :id
+                                """)
+                                .param("now", Timestamp.from(now))
+                                .param("seq", planSeq)
+                                .param("id", planId)
+                                .update();
+                    }
+
+                    // §9: Atomically auto-pause ALL active recurring tasks (across all users) referencing this archived account
+                    for (TaskRef task : affectedTasks) {
+                        long taskSeq = locked.incrementUserSeq(task.ownerId(), now);
+                        jdbcClient.sql("""
+                                UPDATE recurring_tasks
+                                SET enabled = FALSE, paused_reason = 'account_archived', next_run_at = NULL,
+                                    updated_at = :now, last_seq = :seq
+                                WHERE id = :id
+                                """)
+                                .param("now", Timestamp.from(now))
+                                .param("seq", taskSeq)
+                                .param("id", task.id())
+                                .update();
+                    }
+
+                    AccountDtos.AccountDto dto = toDto(updated);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedAccountReceipt(req.mutationId(), updated.id(), newSeq, updated.accountBalanceVersion()),
+                            dto
+                    );
+                    return dto;
+                }
         );
-        accountRepository.update(updated);
-
-        // §10.3: Atomically archive active saving plans bound to this account in the same transaction when requested
-        if (Boolean.TRUE.equals(req.archiveBoundSavingPlans())) {
-            List<UUID> boundPlanIds = jdbcClient.sql("""
-                    SELECT id FROM saving_plans
-                    WHERE user_id = :uid AND account_id = :aid AND status = 'active' AND deleted_at IS NULL
-                    ORDER BY id ASC
-                    """).param("uid", actor.user().id()).param("aid", accountId).query(UUID.class).list();
-            for (UUID planId : boundPlanIds) {
-                long planSeq = accountRepository.lockAndIncrementUserSeq(actor.user().id(), now);
-                jdbcClient.sql("""
-                        UPDATE saving_plans
-                        SET status = 'archived', updated_at = :now, last_seq = :seq
-                        WHERE id = :id
-                        """)
-                        .param("now", Timestamp.from(now))
-                        .param("seq", planSeq)
-                        .param("id", planId)
-                        .update();
-            }
-        }
-
-        // §9: Atomically auto-pause any active recurring tasks referencing this archived account
-        List<UUID> affectedTaskIds = jdbcClient.sql("""
-                SELECT id FROM recurring_tasks
-                WHERE user_id = :uid AND deleted_at IS NULL AND enabled = TRUE
-                  AND (txn_template->>'account_id' = :aidStr OR txn_template->>'to_account_id' = :aidStr)
-                ORDER BY id ASC
-                """).param("uid", actor.user().id()).param("aidStr", accountId.toString()).query(UUID.class).list();
-        for (UUID taskId : affectedTaskIds) {
-            long taskSeq = accountRepository.lockAndIncrementUserSeq(actor.user().id(), now);
-            jdbcClient.sql("""
-                    UPDATE recurring_tasks
-                    SET enabled = FALSE, paused_reason = 'account_archived', next_run_at = NULL,
-                        updated_at = :now, last_seq = :seq
-                    WHERE id = :id
-                    """)
-                    .param("now", Timestamp.from(now))
-                    .param("seq", taskSeq)
-                    .param("id", taskId)
-                    .update();
-        }
-
-        return toDto(updated);
     }
 
-    @Transactional
+    public AccountDtos.AccountDto unarchiveAccount(
+            AuthenticatedUser actor,
+            UUID accountId,
+            AccountDtos.ArchiveEntityRequest req
+    ) {
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
+        long expectedBaseSeq = parseUint64(req.baseSeq(), "base_seq");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-account-unarchive", accountId, req));
+        UUID userId = actor.user().id();
+
+        return lockOrderer.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(accountId), List.of(userId), List.of()),
+                locked -> {
+                    validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+                    Optional<AccountDtos.AccountDto> replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, AccountDtos.AccountDto.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
+
+                    AccountRecord existing = locked.account(accountId);
+                    if (existing == null || !existing.userId().equals(userId)) {
+                        throw new ApiException(
+                                HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+                    }
+                    if (existing.deletedAt() != null) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
+                                "Account has already been soft-deleted");
+                    }
+                    if (existing.lastSeq() != expectedBaseSeq) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                                "Account was modified concurrently (base_seq mismatch)");
+                    }
+
+                    Instant now = clock.instant();
+                    long newSeq = locked.incrementUserSeq(userId, now);
+
+                    AccountRecord restored = new AccountRecord(
+                            existing.id(),
+                            existing.userId(),
+                            existing.accountGroup(),
+                            existing.subType(),
+                            existing.iconKey(),
+                            existing.name(),
+                            existing.note(),
+                            existing.includeInNetWorth(),
+                            existing.openingBalanceCent(),
+                            existing.openingEffectiveDate(),
+                            existing.accountBalanceVersion(),
+                            existing.sort(),
+                            existing.creditLimitCent(),
+                            existing.statementDay(),
+                            existing.dueDayRuleType(),
+                            existing.dueDayRuleValue(),
+                            existing.statementDayInclusion(),
+                            existing.debtBaselineState(),
+                            existing.baselineStatementDate(),
+                            existing.openingBilledDebtCent(),
+                            null,
+                            existing.createdAt(),
+                            now,
+                            null,
+                            newSeq
+                    );
+                    accountRepository.update(restored);
+                    AccountDtos.AccountDto dto = toDto(restored);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedAccountReceipt(req.mutationId(), restored.id(), newSeq, restored.accountBalanceVersion()),
+                            dto
+                    );
+                    return dto;
+                }
+        );
+    }
+
     public AccountDtos.AccountDto deleteAccount(
             AuthenticatedUser actor,
             UUID accountId,
             AccountDtos.OptimisticDeleteRequest req
     ) {
-        validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+        long syncEpoch = parseUint64(req.syncEpoch(), "sync_epoch");
         long expectedBaseSeq = parseUint64(req.baseSeq(), "base_seq");
+        String payloadHash = mutationIdempotency.computePayloadHash(List.of("rest-account-delete", accountId, req));
+        UUID userId = actor.user().id();
 
-        // Unified lock order (§6.1): ① accounts row -> ② user_seq_counter
-        accountRepository.applyLockTimeout();
-        AccountRecord existing = accountRepository.findByIdForUpdate(accountId)
-                .filter(a -> a.userId().equals(actor.user().id()))
-                .orElseThrow(() -> new ApiException(
-                        HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found"));
+        return lockOrderer.execute(
+                () -> WriteTransactionLockOrderer.LockPlan.of(List.of(accountId), List.of(userId), List.of()),
+                locked -> {
+                    validateInstanceAndSyncEpoch(req.instanceId(), req.syncEpoch());
+                    var replay = mutationIdempotency.findUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash, AccountDtos.AccountDto.class);
+                    if (replay.isPresent()) {
+                        return replay.get();
+                    }
 
-        if (existing.deletedAt() != null) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
-                    "Account has already been soft-deleted");
-        }
-        if (existing.lastSeq() != expectedBaseSeq) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
-                    "Account was modified concurrently (base_seq mismatch)");
-        }
+                    AccountRecord existing = locked.account(accountId);
+                    if (existing == null || !existing.userId().equals(userId)) {
+                        throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+                    }
 
-        if (referenceInspector.isAccountReferenced(accountId)) {
-            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ENTITY_REFERENCED_ARCHIVE_ONLY,
-                    "Account is referenced by transactions, adjustments, saving plans, or recurring tasks and can only be archived");
-        }
+                    if (existing.deletedAt() != null) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT,
+                                "Account has already been soft-deleted");
+                    }
+                    if (existing.lastSeq() != expectedBaseSeq) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                                "Account was modified concurrently (base_seq mismatch)");
+                    }
 
-        Instant now = clock.instant();
-        long newSeq = accountRepository.lockAndIncrementUserSeq(actor.user().id(), now);
+                    if (referenceInspector.isAccountReferenced(accountId)) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ENTITY_REFERENCED_ARCHIVE_ONLY,
+                                "Account is referenced by transactions, adjustments, saving plans, or recurring tasks and can only be archived");
+                    }
 
-        AccountRecord deleted = new AccountRecord(
-                existing.id(),
-                existing.userId(),
-                existing.accountGroup(),
-                existing.subType(),
-                existing.iconKey(),
-                existing.name(),
-                existing.note(),
-                existing.includeInNetWorth(),
-                existing.openingBalanceCent(),
-                existing.openingEffectiveDate(),
-                existing.accountBalanceVersion(),
-                existing.sort(),
-                existing.creditLimitCent(),
-                existing.statementDay(),
-                existing.dueDayRuleType(),
-                existing.dueDayRuleValue(),
-                existing.statementDayInclusion(),
-                existing.debtBaselineState(),
-                existing.baselineStatementDate(),
-                existing.openingBilledDebtCent(),
-                existing.archivedAt(),
-                existing.createdAt(),
-                now,
-                now,
-                newSeq
+                    Instant now = clock.instant();
+                    long newSeq = locked.incrementUserSeq(userId, now);
+
+                    AccountRecord deleted = new AccountRecord(
+                            existing.id(),
+                            existing.userId(),
+                            existing.accountGroup(),
+                            existing.subType(),
+                            existing.iconKey(),
+                            existing.name(),
+                            existing.note(),
+                            existing.includeInNetWorth(),
+                            existing.openingBalanceCent(),
+                            existing.openingEffectiveDate(),
+                            existing.accountBalanceVersion(),
+                            existing.sort(),
+                            existing.creditLimitCent(),
+                            existing.statementDay(),
+                            existing.dueDayRuleType(),
+                            existing.dueDayRuleValue(),
+                            existing.statementDayInclusion(),
+                            existing.debtBaselineState(),
+                            existing.baselineStatementDate(),
+                            existing.openingBilledDebtCent(),
+                            existing.archivedAt(),
+                            existing.createdAt(),
+                            now,
+                            now,
+                            newSeq
+                    );
+                    accountRepository.update(deleted);
+
+                    AccountDtos.AccountDto dto = toDto(deleted);
+                    mutationIdempotency.saveUserReplay(
+                            userId, syncEpoch, req.mutationId(), payloadHash,
+                            acceptedAccountReceipt(req.mutationId(), deleted.id(), newSeq, deleted.accountBalanceVersion()),
+                            dto
+                    );
+                    return dto;
+                }
         );
-        accountRepository.update(deleted);
-        return toDto(deleted);
+    }
+
+    private static SyncDtos.SyncPushReceiptItem acceptedAccountReceipt(
+            UUID mutationId, UUID accountId, long assignedSeq, long balanceVersion
+    ) {
+        return new SyncDtos.SyncPushReceiptItem(
+                mutationId, "account", accountId, "accepted",
+                Uint64Strings.format(assignedSeq),
+                Map.of(accountId, Uint64Strings.format(balanceVersion)),
+                null, null, null, null, null
+        );
     }
 
     private void validateInstanceAndSyncEpoch(UUID instanceId, String syncEpochStr) {

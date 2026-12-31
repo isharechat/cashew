@@ -176,6 +176,24 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen> {
                             isLoading: _isChangingPassword,
                             onPressed: _handleChangePassword,
                           ),
+                          if (_passwordSuccess) ...[
+                            const SizedBox(height: 10),
+                            CashewSecondaryButton(
+                              key: const Key('security_relogin_btn'),
+                              label: '前往重新登录',
+                              fullWidth: true,
+                              borderRadius: 14,
+                              minHeight: 46,
+                              onPressed: () {
+                                widget.controller.requireReauthentication(
+                                  message: '密码已更新，请使用新密码重新登录',
+                                );
+                                Navigator.of(context).popUntil(
+                                  (route) => route.isFirst,
+                                );
+                              },
+                            ),
+                          ],
                         ],
                       ),
                     ),

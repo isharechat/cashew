@@ -43,8 +43,8 @@ public final class AuthDtos {
     }
 
     public record LoginRequest(
-            @JsonProperty("email") @NotBlank String email,
-            @JsonProperty("password") @NotBlank String password
+            @JsonProperty("email") @NotBlank @Size(max = 254) String email,
+            @JsonProperty("password") @NotBlank @Size(max = 128) String password
     ) {
     }
 
@@ -59,7 +59,7 @@ public final class AuthDtos {
     }
 
     public record ChangePasswordRequest(
-            @JsonProperty("current_password") @NotBlank String currentPassword,
+            @JsonProperty("current_password") @NotBlank @Size(max = 128) String currentPassword,
             @JsonProperty("new_password") @NotBlank @Size(min = 8, max = 128) String newPassword
     ) {
     }

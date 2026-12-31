@@ -1,4 +1,5 @@
 import '../storage/cashew_database.dart';
+import 'account_balance_engine.dart';
 import 'money_format.dart';
 
 enum SearchTimePreset {
@@ -304,7 +305,11 @@ abstract final class BillSearchEngine {
       final tB = b.bizTime ?? '';
       final t = tB.compareTo(tA);
       if (t != 0) return t;
-      final c = b.createdAt.compareTo(a.createdAt);
+      final pa = DateTime.tryParse(a.createdAt);
+      final pb = DateTime.tryParse(b.createdAt);
+      final c = (pa != null && pb != null)
+          ? pb.toUtc().compareTo(pa.toUtc())
+          : b.createdAt.compareTo(a.createdAt);
       if (c != 0) return c;
       return b.id.compareTo(a.id);
     });
@@ -320,16 +325,16 @@ abstract final class BillSearchEngine {
 
     final groups = <SearchMonthGroup>[];
     for (final entry in map.entries) {
-      var inc = 0;
-      var exp = 0;
+      var inc = BigInt.zero;
+      var exp = BigInt.zero;
       for (final tx in entry.value) {
         switch (tx.type) {
           case 'income':
-            inc += tx.amountCent;
+            inc += BigInt.from(tx.amountCent);
           case 'expense':
-            exp += tx.amountCent;
+            exp += BigInt.from(tx.amountCent);
           case 'refund':
-            exp -= tx.amountCent;
+            exp -= BigInt.from(tx.amountCent);
           case 'transfer':
             break;
         }
@@ -337,8 +342,8 @@ abstract final class BillSearchEngine {
       groups.add(
         SearchMonthGroup(
           yearMonthLabel: entry.key,
-          incomeCent: inc,
-          expenseCent: exp,
+          incomeCent: AccountBalanceOverflow.checkedCents(inc),
+          expenseCent: AccountBalanceOverflow.checkedCents(exp),
           transactions: entry.value,
         ),
       );

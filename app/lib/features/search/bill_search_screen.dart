@@ -8,6 +8,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
 import '../ledgers/ledger_bound_accounts_screen.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import '../transactions/bill_detail_sheet.dart';
 import '../transactions/bill_home_tab.dart';
 
@@ -54,6 +55,56 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
   Set<String> _draftAccountIds = {};
   Set<String> _draftCategoryIds = {};
   SearchBillType _draftBillType = SearchBillType.all;
+
+  int? _cachedSearchRev;
+  BillSearchFilter? _cachedSearchFilter;
+  String? _cachedSearchToday;
+  List<SearchMonthGroup> _cachedGroups = const [];
+  List<_SearchFlatRow> _cachedFlatRows = const [];
+
+  List<LocalCategory> _categoriesInScope(Set<String> ledgerIds) {
+    final all = widget.controller.allCategories;
+    if (ledgerIds.isEmpty) return all;
+    return all
+        .where((c) => ledgerIds.contains(c.ledgerId))
+        .toList(growable: false);
+  }
+
+  List<_SearchFlatRow> _computeFlatRows(CashewAppController ctrl) {
+    final rev = ctrl.dataRevision;
+    final today = ctrl.todayBizDate;
+    if (_cachedSearchRev == rev &&
+        identical(_cachedSearchFilter, _filter) &&
+        _cachedSearchToday == today) {
+      return _cachedFlatRows;
+    }
+    final groups = BillSearchEngine.search(
+      allTransactions: ctrl.allTransactions,
+      allCategories: ctrl.allCategories,
+      filter: _filter,
+      todayBizDate: today,
+    );
+    final rows = <_SearchFlatRow>[];
+    for (var gi = 0; gi < groups.length; gi++) {
+      final g = groups[gi];
+      rows.add(_SearchMonthHeaderRow(group: g, isFirstGroup: gi == 0));
+      for (var ti = 0; ti < g.transactions.length; ti++) {
+        rows.add(
+          _SearchTxItemRow(
+            tx: g.transactions[ti],
+            isFirstInGroup: ti == 0,
+            isLastInGroup: ti == g.transactions.length - 1,
+          ),
+        );
+      }
+    }
+    _cachedSearchRev = rev;
+    _cachedSearchFilter = _filter;
+    _cachedSearchToday = today;
+    _cachedGroups = groups;
+    _cachedFlatRows = rows;
+    return rows;
+  }
 
   @override
   void initState() {
@@ -212,7 +263,7 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
   Future<void> _openCategoryPicker() async {
     final picked = await _FilterCategorySheet.show(
       context,
-      categories: widget.controller.allCategories,
+      categories: _categoriesInScope(_filter.ledgerIds),
       initialSelected: _draftCategoryIds,
     );
     if (picked != null && mounted) {
@@ -230,12 +281,16 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
     );
     if (res != null && mounted) {
       setState(() {
-        final available = _accountsInScope(
+        final availableAccounts = _accountsInScope(
           res.ledgerIds,
           res.includePersonal,
         ).map((a) => a.id).toSet();
+        final availableCategories = _categoriesInScope(
+          res.ledgerIds,
+        ).map((c) => c.id).toSet();
         _filter = _filter.copyWith(
-          accountIds: _filter.accountIds.intersection(available),
+          accountIds: _filter.accountIds.intersection(availableAccounts),
+          categoryIds: _filter.categoryIds.intersection(availableCategories),
           ledgerIds: res.ledgerIds,
           includePersonalRecords: res.includePersonal,
         );
@@ -254,18 +309,15 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
         child: ListenableBuilder(
           listenable: ctrl,
           builder: (context, _) {
-            final groups = BillSearchEngine.search(
-              allTransactions: ctrl.allTransactions,
-              allCategories: ctrl.allCategories,
-              filter: _filter,
-              todayBizDate: ctrl.todayBizDate,
-            );
+            final flatRows = _computeFlatRows(ctrl);
+            final groups = _cachedGroups;
             final catById = {for (final c in ctrl.allCategories) c.id: c};
             final accById = {for (final a in ctrl.accounts) a.id: a};
             final txById = {for (final t in ctrl.allTransactions) t.id: t};
-            final refundedByOriginalId = BillDayGroupCard.computeRefundedTotals(
-              ctrl.allTransactions,
-            );
+            final refundedByOriginalId = {
+              for (final entry in ctrl.refundStatsByOriginalId.entries)
+                entry.key: entry.value.refundedCent,
+            };
 
             return Column(
               children: [
@@ -426,54 +478,94 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
 
                             // Results List grouped by YYYY/MM
                             Expanded(
-                              child: groups.isEmpty
-                                  ? Center(
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.search_off_rounded,
-                                            size: 42,
-                                            color: colors.ink3,
-                                          ),
-                                          const SizedBox(height: 10),
-                                          Text(
-                                            '没有符合条件的账单',
-                                            key: const Key('search_empty_text'),
-                                            style: CashewTypography.body(
-                                              color: colors.ink3,
+                              child: CashewPullToRefresh(
+                                controller: ctrl,
+                                child: groups.isEmpty
+                                    ? LayoutBuilder(
+                                        builder: (context, constraints) =>
+                                            SingleChildScrollView(
+                                              physics:
+                                                  const AlwaysScrollableScrollPhysics(),
+                                              child: ConstrainedBox(
+                                                constraints: BoxConstraints(
+                                                  minHeight:
+                                                      constraints.maxHeight,
+                                                ),
+                                                child: Center(
+                                                  child: Column(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: [
+                                                      Icon(
+                                                        Icons
+                                                            .search_off_rounded,
+                                                        size: 42,
+                                                        color: colors.ink3,
+                                                      ),
+                                                      const SizedBox(
+                                                        height: 10,
+                                                      ),
+                                                      Text(
+                                                        '没有符合条件的账单',
+                                                        key: const Key(
+                                                          'search_empty_text',
+                                                        ),
+                                                        style:
+                                                            CashewTypography.body(
+                                                              color:
+                                                                  colors.ink3,
+                                                            ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
                                             ),
-                                          ),
-                                        ],
+                                      )
+                                    : ListView.builder(
+                                        physics:
+                                            const AlwaysScrollableScrollPhysics(),
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          2,
+                                          16,
+                                          28,
+                                        ),
+                                        itemCount: flatRows.length,
+                                        itemBuilder: (context, index) {
+                                          final row = flatRows[index];
+                                          if (row is _SearchMonthHeaderRow) {
+                                            return _SearchMonthHeaderSlice(
+                                              group: row.group,
+                                              topSpacing: row.isFirstGroup
+                                                  ? 0
+                                                  : 12,
+                                            );
+                                          }
+                                          final item = row as _SearchTxItemRow;
+                                          return _SearchTxSlice(
+                                            tx: item.tx,
+                                            isFirstInGroup: item.isFirstInGroup,
+                                            isLastInGroup: item.isLastInGroup,
+                                            catById: catById,
+                                            accById: accById,
+                                            resolveAccountName:
+                                                ctrl.displayAccountName,
+                                            txById: txById,
+                                            refundedCent:
+                                                refundedByOriginalId[item
+                                                    .tx
+                                                    .id] ??
+                                                0,
+                                            onTap: () => BillDetailSheet.show(
+                                              context,
+                                              controller: ctrl,
+                                              transaction: item.tx,
+                                            ),
+                                          );
+                                        },
                                       ),
-                                    )
-                                  : ListView.separated(
-                                      padding: const EdgeInsets.fromLTRB(
-                                        16,
-                                        2,
-                                        16,
-                                        28,
-                                      ),
-                                      itemCount: groups.length,
-                                      separatorBuilder: (_, _) =>
-                                          const SizedBox(height: 12),
-                                      itemBuilder: (context, index) {
-                                        final g = groups[index];
-                                        return _SearchMonthCard(
-                                          group: g,
-                                          catById: catById,
-                                          accById: accById,
-                                          txById: txById,
-                                          refundedByOriginalId:
-                                              refundedByOriginalId,
-                                          onTapTx: (tx) => BillDetailSheet.show(
-                                            context,
-                                            controller: ctrl,
-                                            transaction: tx,
-                                          ),
-                                        );
-                                      },
-                                    ),
+                              ),
                             ),
                           ],
                         ),
@@ -997,39 +1089,60 @@ class _FilterBarTab extends StatelessWidget {
   }
 }
 
-class _SearchMonthCard extends StatelessWidget {
-  const _SearchMonthCard({
+sealed class _SearchFlatRow {
+  const _SearchFlatRow();
+}
+
+class _SearchMonthHeaderRow extends _SearchFlatRow {
+  const _SearchMonthHeaderRow({
     required this.group,
-    required this.catById,
-    required this.accById,
-    this.txById = const {},
-    this.refundedByOriginalId = const {},
-    required this.onTapTx,
+    required this.isFirstGroup,
   });
 
   final SearchMonthGroup group;
-  final Map<String, LocalCategory> catById;
-  final Map<String, LocalAccount> accById;
-  final Map<String, LocalTransaction> txById;
-  final Map<String, int> refundedByOriginalId;
-  final ValueChanged<LocalTransaction> onTapTx;
+  final bool isFirstGroup;
+}
+
+class _SearchTxItemRow extends _SearchFlatRow {
+  const _SearchTxItemRow({
+    required this.tx,
+    required this.isFirstInGroup,
+    required this.isLastInGroup,
+  });
+
+  final LocalTransaction tx;
+  final bool isFirstInGroup;
+  final bool isLastInGroup;
+}
+
+class _SearchMonthHeaderSlice extends StatelessWidget {
+  const _SearchMonthHeaderSlice({
+    required this.group,
+    required this.topSpacing,
+  });
+
+  final SearchMonthGroup group;
+  final double topSpacing;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.cashewColors;
     return Container(
+      margin: EdgeInsets.only(top: topSpacing),
       decoration: BoxDecoration(
         color: colors.surfaceCard,
-        borderRadius: BorderRadius.circular(CashewRadius.card),
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(CashewRadius.card),
+        ),
         boxShadow: [
           BoxShadow(
             color: colors.shadowAmbient,
-            offset: const Offset(0, 4),
-            blurRadius: 14,
+            offset: const Offset(0, 2),
+            blurRadius: 10,
           ),
         ],
       ),
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
       child: Column(
         children: [
           Row(
@@ -1043,10 +1156,6 @@ class _SearchMonthCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              // `Expanded` (not Spacer+Flexible, which splits the free space
-              // 50/50) keeps the month label at its intrinsic width and gives
-              // the summary the remaining room, so it only ellipsises when
-              // the amount genuinely does not fit.
               Expanded(
                 child: Text(
                   '收:${CashewMoneyFormat.formatCents(group.incomeCent)}  支:${CashewMoneyFormat.formatCents(group.expenseCent)}',
@@ -1065,22 +1174,66 @@ class _SearchMonthCard extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Container(height: 1, color: colors.divider),
-          for (var i = 0; i < group.transactions.length; i++) ...[
-            if (i > 0)
-              Padding(
-                padding: const EdgeInsets.only(left: 50),
-                child: Container(height: 1, color: colors.divider),
-              ),
-            BillTransactionRow(
-              tx: group.transactions[i],
-              categoryById: catById,
-              accountById: accById,
-              txById: txById,
-              refundedCent: refundedByOriginalId[group.transactions[i].id] ?? 0,
-              searchResult: true,
-              onTap: () => onTapTx(group.transactions[i]),
+        ],
+      ),
+    );
+  }
+}
+
+class _SearchTxSlice extends StatelessWidget {
+  const _SearchTxSlice({
+    required this.tx,
+    required this.isFirstInGroup,
+    required this.isLastInGroup,
+    required this.catById,
+    required this.accById,
+    required this.resolveAccountName,
+    required this.txById,
+    required this.refundedCent,
+    required this.onTap,
+  });
+
+  final LocalTransaction tx;
+  final bool isFirstInGroup;
+  final bool isLastInGroup;
+  final Map<String, LocalCategory> catById;
+  final Map<String, LocalAccount> accById;
+  final String? Function(String? accountId, {String? ledgerId})
+      resolveAccountName;
+  final Map<String, LocalTransaction> txById;
+  final int refundedCent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surfaceCard,
+        borderRadius: isLastInGroup
+            ? const BorderRadius.vertical(
+                bottom: Radius.circular(CashewRadius.card),
+              )
+            : null,
+      ),
+      padding: EdgeInsets.fromLTRB(16, 0, 16, isLastInGroup ? 8 : 0),
+      child: Column(
+        children: [
+          if (!isFirstInGroup)
+            Padding(
+              padding: const EdgeInsets.only(left: 50),
+              child: Container(height: 1, color: colors.divider),
             ),
-          ],
+          BillTransactionRow(
+            tx: tx,
+            categoryById: catById,
+            accountById: accById,
+            resolveAccountName: resolveAccountName,
+            txById: txById,
+            refundedCent: refundedCent,
+            searchResult: true,
+            onTap: onTap,
+          ),
         ],
       ),
     );

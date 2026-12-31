@@ -40,6 +40,7 @@ class _PendingSyncScreenState extends State<PendingSyncScreen> {
   String? _feedback;
 
   Future<void> _runAction(String key, Future<void> Function() action) async {
+    if (_busyKey != null) return;
     setState(() {
       _busyKey = key;
       _feedback = null;
@@ -61,171 +62,29 @@ class _PendingSyncScreenState extends State<PendingSyncScreen> {
     SyncConflictDraft draft, {
     required bool saveAsNew,
   }) async {
+    if (_busyKey != null) return;
     final decoded = _tryDecodeMap(draft.localPayloadJson);
-    final isAccount = draft.entityType == 'account';
-    final isTransaction = draft.entityType == 'transaction';
-    final noteCtrl = TextEditingController(
-      text: (decoded['note'] ?? decoded['name'] ?? '').toString(),
-    );
-    final origCent = decoded['amount_cent'] is int
-        ? decoded['amount_cent'] as int
-        : int.tryParse('${decoded['amount_cent'] ?? ''}');
-    final amountCtrl = TextEditingController(
-      text: origCent != null ? (origCent / 100.0).toStringAsFixed(2) : '',
-    );
-    final bizDateCtrl = TextEditingController(
-      text: (decoded['biz_date'] ?? '').toString(),
-    );
-    String? dialogError;
+    final origId = decoded['type']?.toString() == 'refund'
+        ? decoded['original_transaction_id']?.toString()
+        : null;
+    final origBizDate = origId == null
+        ? null
+        : widget.controller.allTransactions
+              .where((t) => t.id == origId && t.deletedAt == null)
+              .firstOrNull
+              ?.bizDate;
 
-    final confirmed = await showDialog<bool>(
+    final edits = await showDialog<Map<String, Object?>>(
       context: context,
-      builder: (ctx) {
-        final colors = ctx.cashewColors;
-        return StatefulBuilder(
-          builder: (ctx, setDialogState) => AlertDialog(
-            backgroundColor: colors.surfaceCard,
-            title: Text(
-              saveAsNew ? '修改并另存为新记录' : '编辑草稿并重发',
-              style: CashewTypography.drawerTitle(color: colors.ink),
-            ),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (isTransaction) ...[
-                    TextField(
-                      key: const Key('conflict_edit_amount_field'),
-                      controller: amountCtrl,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      decoration: const InputDecoration(
-                        labelText: '金额（元）',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('conflict_edit_date_field'),
-                      controller: bizDateCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '业务日期（YYYY-MM-DD）',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                  ],
-                  TextField(
-                    key: const Key('conflict_edit_field'),
-                    controller: noteCtrl,
-                    decoration: InputDecoration(
-                      labelText: isAccount ? '账户名称' : '备注',
-                      border: const OutlineInputBorder(),
-                    ),
-                  ),
-                  if (dialogError != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      dialogError!,
-                      style: CashewTypography.caption(color: colors.expense),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                key: const Key('conflict_edit_confirm_btn'),
-                onPressed: () {
-                  if (isTransaction) {
-                    final parsedAmt = _parsePositiveCents(
-                      amountCtrl.text.trim(),
-                    );
-                    if (amountCtrl.text.trim().isNotEmpty &&
-                        (parsedAmt == null ||
-                            parsedAmt <= 0 ||
-                            parsedAmt > 99999999999)) {
-                      setDialogState(
-                        () => dialogError = '金额须在 ¥0.01 至 ¥999,999,999.99 之间',
-                      );
-                      return;
-                    }
-                    final d = bizDateCtrl.text.trim();
-                    if (d.isNotEmpty && !CashewClock.isValidRealIsoDate(d)) {
-                      setDialogState(
-                        () => dialogError = '日期无效（须为真实公历日期 YYYY-MM-DD）',
-                      );
-                      return;
-                    }
-                    // Validate refund headroom & date >= original when resolving refund drafts
-                    if (decoded['type']?.toString() == 'refund' &&
-                        decoded['original_transaction_id'] != null) {
-                      final origId = decoded['original_transaction_id']
-                          .toString();
-                      final orig = widget.controller.allTransactions
-                          .where((t) => t.id == origId && t.deletedAt == null)
-                          .firstOrNull;
-                      if (orig != null) {
-                        if (d.isNotEmpty && d.compareTo(orig.bizDate) < 0) {
-                          setDialogState(
-                            () =>
-                                dialogError = '退款日期不能早于原支出日期（${orig.bizDate}）',
-                          );
-                          return;
-                        }
-                        if (parsedAmt != null) {
-                          var otherRefunds = 0;
-                          for (final t in widget.controller.allTransactions) {
-                            if (t.deletedAt == null &&
-                                t.type == 'refund' &&
-                                t.originalTransactionId == origId &&
-                                t.id != draft.entityId) {
-                              otherRefunds += t.amountCent;
-                            }
-                          }
-                          final remaining = orig.amountCent - otherRefunds;
-                          if (parsedAmt > remaining) {
-                            setDialogState(
-                              () => dialogError =
-                                  '退款金额超过剩余可退额度（${CashewMoneyFormat.formatCents(remaining > 0 ? remaining : 0)}）',
-                            );
-                            return;
-                          }
-                        }
-                      }
-                    }
-                  }
-                  Navigator.of(ctx).pop(true);
-                },
-                child: const Text('确认重发'),
-              ),
-            ],
-          ),
-        );
-      },
+      builder: (_) => _ConflictEditDialog(
+        draft: draft,
+        decoded: decoded,
+        saveAsNew: saveAsNew,
+        originalExpenseBizDate: origBizDate,
+      ),
     );
 
-    if (confirmed == true && mounted) {
-      final value = noteCtrl.text.trim();
-      final edits = <String, Object?>{
-        if (isAccount) 'name': value else 'note': value,
-      };
-      if (isTransaction) {
-        final parsedAmt = _parsePositiveCents(amountCtrl.text.trim());
-        if (parsedAmt != null && parsedAmt > 0) {
-          edits['amount_cent'] = parsedAmt;
-        }
-        final d = bizDateCtrl.text.trim();
-        if (d.isNotEmpty) {
-          edits['biz_date'] = d;
-        }
-      }
+    if (edits != null && mounted) {
       await _runAction(draft.draftId, () async {
         if (saveAsNew) {
           await widget.controller.resolveConflictSaveAsNew(
@@ -240,19 +99,6 @@ class _PendingSyncScreenState extends State<PendingSyncScreen> {
         }
       });
     }
-    noteCtrl.dispose();
-    amountCtrl.dispose();
-    bizDateCtrl.dispose();
-  }
-
-  int? _parsePositiveCents(String raw) {
-    final s = raw.trim();
-    if (s.isEmpty) return null;
-    final m = RegExp(r'^(\d+)(?:\.(\d{1,2}))?$').firstMatch(s);
-    if (m == null) return null;
-    final yuan = int.parse(m.group(1)!);
-    final dec = (m.group(2) ?? '').padRight(2, '0');
-    return yuan * 100 + int.parse(dec);
   }
 
   @override
@@ -520,6 +366,7 @@ class _PendingSyncScreenState extends State<PendingSyncScreen> {
         _ConflictDraftCard(
           draft: draft,
           busy: _busyKey == draft.draftId,
+          anyBusy: _busyKey != null,
           onKeepServer: () => _runAction(
             draft.draftId,
             () => widget.controller.resolveConflictKeepServer(draft.draftId),
@@ -551,6 +398,7 @@ class _ConflictDraftCard extends StatelessWidget {
   const _ConflictDraftCard({
     required this.draft,
     required this.busy,
+    this.anyBusy = false,
     required this.onKeepServer,
     required this.onKeepLocal,
     required this.onSaveAsNew,
@@ -560,6 +408,7 @@ class _ConflictDraftCard extends StatelessWidget {
 
   final SyncConflictDraft draft;
   final bool busy;
+  final bool anyBusy;
   final VoidCallback onKeepServer;
   final VoidCallback onKeepLocal;
   final VoidCallback onSaveAsNew;
@@ -668,7 +517,7 @@ class _ConflictDraftCard extends StatelessWidget {
               width: double.infinity,
               child: OutlinedButton(
                 key: Key('conflict_discard_${draft.draftId}'),
-                onPressed: busy ? null : onDiscard,
+                onPressed: anyBusy ? null : onDiscard,
                 child: const Text('放弃对账草稿'),
               ),
             )
@@ -678,7 +527,7 @@ class _ConflictDraftCard extends StatelessWidget {
                 Expanded(
                   child: OutlinedButton(
                     key: Key('conflict_discard_${draft.draftId}'),
-                    onPressed: busy ? null : onDiscard,
+                    onPressed: anyBusy ? null : onDiscard,
                     child: const Text('放弃修改'),
                   ),
                 ),
@@ -688,7 +537,7 @@ class _ConflictDraftCard extends StatelessWidget {
                     key: Key('conflict_save_new_${draft.draftId}'),
                     label: '另存为新记录',
                     isLoading: busy,
-                    onPressed: onSaveAsNew,
+                    onPressed: anyBusy ? null : onSaveAsNew,
                   ),
                 ),
               ],
@@ -699,7 +548,7 @@ class _ConflictDraftCard extends StatelessWidget {
                 Expanded(
                   child: OutlinedButton(
                     key: Key('conflict_discard_${draft.draftId}'),
-                    onPressed: busy ? null : onDiscard,
+                    onPressed: anyBusy ? null : onDiscard,
                     child: const Text('放弃草稿'),
                   ),
                 ),
@@ -709,7 +558,7 @@ class _ConflictDraftCard extends StatelessWidget {
                     key: Key('conflict_save_new_${draft.draftId}'),
                     label: '另存为新记录',
                     isLoading: busy,
-                    onPressed: onSaveAsNew,
+                    onPressed: anyBusy ? null : onSaveAsNew,
                   ),
                 ),
               ],
@@ -720,7 +569,7 @@ class _ConflictDraftCard extends StatelessWidget {
                 Expanded(
                   child: OutlinedButton(
                     key: Key('conflict_keep_server_${draft.draftId}'),
-                    onPressed: busy ? null : onKeepServer,
+                    onPressed: anyBusy ? null : onKeepServer,
                     child: const Text('保留服务端'),
                   ),
                 ),
@@ -730,7 +579,7 @@ class _ConflictDraftCard extends StatelessWidget {
                     key: Key('conflict_keep_local_${draft.draftId}'),
                     label: '保留本地',
                     isLoading: busy,
-                    onPressed: onKeepLocal,
+                    onPressed: anyBusy ? null : onKeepLocal,
                   ),
                 ),
               ],
@@ -741,7 +590,7 @@ class _ConflictDraftCard extends StatelessWidget {
                 Expanded(
                   child: OutlinedButton(
                     key: Key('conflict_discard_${draft.draftId}'),
-                    onPressed: busy ? null : onDiscard,
+                    onPressed: anyBusy ? null : onDiscard,
                     child: const Text('放弃'),
                   ),
                 ),
@@ -751,13 +600,191 @@ class _ConflictDraftCard extends StatelessWidget {
                     key: Key('conflict_edit_retry_${draft.draftId}'),
                     label: '编辑重发',
                     isLoading: busy,
-                    onPressed: onEditAndRetry,
+                    onPressed: anyBusy ? null : onEditAndRetry,
                   ),
                 ),
               ],
             ),
         ],
       ),
+    );
+  }
+}
+
+class _ConflictEditDialog extends StatefulWidget {
+  const _ConflictEditDialog({
+    required this.draft,
+    required this.decoded,
+    required this.saveAsNew,
+    this.originalExpenseBizDate,
+  });
+
+  final SyncConflictDraft draft;
+  final Map<String, Object?> decoded;
+  final bool saveAsNew;
+  final String? originalExpenseBizDate;
+
+  @override
+  State<_ConflictEditDialog> createState() => _ConflictEditDialogState();
+}
+
+class _ConflictEditDialogState extends State<_ConflictEditDialog> {
+  late final TextEditingController _noteCtrl;
+  late final TextEditingController _amountCtrl;
+  late final TextEditingController _bizDateCtrl;
+  String? _dialogError;
+
+  bool get _isAccount => widget.draft.entityType == 'account';
+  bool get _isTransaction => widget.draft.entityType == 'transaction';
+
+  @override
+  void initState() {
+    super.initState();
+    final d = widget.decoded;
+    _noteCtrl = TextEditingController(
+      text: (d['note'] ?? d['name'] ?? '').toString(),
+    );
+    final origCent = d['amount_cent'] is int
+        ? d['amount_cent'] as int
+        : int.tryParse('${d['amount_cent'] ?? ''}');
+    _amountCtrl = TextEditingController(
+      text: origCent != null
+          ? CashewMoneyFormat.formatCents(
+              origCent,
+              includeCurrencySymbol: false,
+              useGrouping: false,
+            )
+          : '',
+    );
+    _bizDateCtrl = TextEditingController(
+      text: (d['biz_date'] ?? '').toString(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _noteCtrl.dispose();
+    _amountCtrl.dispose();
+    _bizDateCtrl.dispose();
+    super.dispose();
+  }
+
+  void _confirm() {
+    if (_isTransaction) {
+      final rawAmt = _amountCtrl.text.trim();
+      final parsedAmt = rawAmt.isEmpty
+          ? null
+          : CashewMoneyFormat.parseInputCents(rawAmt);
+      if (rawAmt.isNotEmpty &&
+          (parsedAmt == null ||
+              parsedAmt <= 0 ||
+              parsedAmt > CashewMoneyFormat.maxSingleAmountCent)) {
+        setState(
+          () => _dialogError = '金额须在 ¥0.01 至 ¥999,999,999.99 之间',
+        );
+        return;
+      }
+      final d = _bizDateCtrl.text.trim();
+      if (d.isNotEmpty && !CashewClock.isValidRealIsoDate(d)) {
+        setState(() => _dialogError = '日期无效（须为真实公历日期 YYYY-MM-DD）');
+        return;
+      }
+      // Refund date must be >= original expense date (over-refund amount is allowed per Qianji semantics).
+      if (widget.originalExpenseBizDate != null &&
+          d.isNotEmpty &&
+          d.compareTo(widget.originalExpenseBizDate!) < 0) {
+        setState(
+          () => _dialogError =
+              '退款日期不能早于原支出日期（${widget.originalExpenseBizDate}）',
+        );
+        return;
+      }
+    }
+    final value = _noteCtrl.text.trim();
+    final edits = <String, Object?>{
+      if (_isAccount) 'name': value else 'note': value,
+    };
+    if (_isTransaction) {
+      final parsedAmt = CashewMoneyFormat.parseInputCents(
+        _amountCtrl.text.trim(),
+      );
+      if (parsedAmt != null && parsedAmt > 0) {
+        edits['amount_cent'] = parsedAmt;
+      }
+      final d = _bizDateCtrl.text.trim();
+      if (d.isNotEmpty) {
+        edits['biz_date'] = d;
+      }
+    }
+    Navigator.of(context).pop(edits);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    return AlertDialog(
+      backgroundColor: colors.surfaceCard,
+      title: Text(
+        widget.saveAsNew ? '修改并另存为新记录' : '编辑草稿并重发',
+        style: CashewTypography.drawerTitle(color: colors.ink),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_isTransaction) ...[
+              TextField(
+                key: const Key('conflict_edit_amount_field'),
+                controller: _amountCtrl,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(
+                  labelText: '金额（元）',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('conflict_edit_date_field'),
+                controller: _bizDateCtrl,
+                decoration: const InputDecoration(
+                  labelText: '业务日期（YYYY-MM-DD）',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            TextField(
+              key: const Key('conflict_edit_field'),
+              controller: _noteCtrl,
+              decoration: InputDecoration(
+                labelText: _isAccount ? '账户名称' : '备注',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            if (_dialogError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _dialogError!,
+                style: CashewTypography.caption(color: colors.expense),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('conflict_edit_confirm_btn'),
+          onPressed: _confirm,
+          child: const Text('确认重发'),
+        ),
+      ],
     );
   }
 }
@@ -977,6 +1004,7 @@ String _opLabel(String operation) => switch (operation) {
   'create' => '新建',
   'update' => '修改',
   'archive' => '归档',
+  'unarchive' => '恢复',
   'delete' => '删除',
   _ => operation,
 };

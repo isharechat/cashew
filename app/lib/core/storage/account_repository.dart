@@ -118,7 +118,7 @@ class AccountRepository {
     final debtBaselineState = accountGroup == AccountCatalog.groupCredit
         ? (openingBalanceCent < 0 ? 'pending_split' : 'confirmed')
         : null;
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final duplicate = await _existsActiveName(
@@ -224,7 +224,7 @@ class AccountRepository {
     final trimmedIcon = _normalizeRequired(iconKey, '图标', 64);
     final normalizedNote = _normalizeNote(note);
     _validateAmount(openingBalanceCent);
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
       final existing = await findAccount(instanceId, userId, accountId);
@@ -382,7 +382,7 @@ class AccountRepository {
     bool archiveBoundSavingPlans = false,
     String? nowIso,
   }) async {
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
     return _db.transaction(() async {
       final existing = await findAccount(instanceId, userId, accountId);
       if (existing == null) {
@@ -398,6 +398,23 @@ class AccountRepository {
         );
       }
 
+      final activeBoundPlans =
+          await (_db.select(_db.localSavingPlans)..where(
+                (t) =>
+                    t.instanceId.equals(instanceId) &
+                    t.userId.equals(userId) &
+                    t.accountId.equals(accountId) &
+                    t.status.equals('active') &
+                    t.deletedAt.isNull(),
+              ))
+              .get();
+      if (activeBoundPlans.isNotEmpty && !archiveBoundSavingPlans) {
+        throw const AccountStorageException(
+          errorCode: 'ENTITY_REFERENCED_ARCHIVE_ONLY',
+          message: '该账户存在进行中的绑定存钱计划，请确认一并归档',
+        );
+      }
+
       final accountDeps = await _latestPendingMutationIdsForEntity(
         instanceId,
         userId,
@@ -409,7 +426,17 @@ class AccountRepository {
             userId: userId,
             accountId: accountId,
           );
-      final dependsOn = <String>{...accountDeps, ...txDeps}.toList();
+      final recurringDeps = await _outbox
+          .findActiveRecurringTaskMutationsReferencingAccount(
+            instanceId: instanceId,
+            userId: userId,
+            accountId: accountId,
+          );
+      final dependsOn = <String>{
+        ...accountDeps,
+        ...txDeps,
+        ...recurringDeps,
+      }.toList();
       final archivedAt = existing.archivedAt ?? timestamp;
 
       await (_db.update(_db.localAccounts)..where(
@@ -426,40 +453,28 @@ class AccountRepository {
           );
 
       final boundPlanDeps = <String>[];
-      if (archiveBoundSavingPlans) {
-        final boundPlans =
-            await (_db.select(_db.localSavingPlans)..where(
-                  (t) =>
-                      t.instanceId.equals(instanceId) &
-                      t.userId.equals(userId) &
-                      t.accountId.equals(accountId) &
-                      t.status.equals('active') &
-                      t.deletedAt.isNull(),
-                ))
-                .get();
-        if (boundPlans.isNotEmpty) {
-          boundPlanDeps.addAll(
-            await _outbox.findActiveMutationIdsForEntities(
-              instanceId: instanceId,
-              userId: userId,
-              entityIds: [for (final p in boundPlans) p.id],
-            ),
-          );
-          await (_db.update(_db.localSavingPlans)..where(
-                (t) =>
-                    t.instanceId.equals(instanceId) &
-                    t.userId.equals(userId) &
-                    t.accountId.equals(accountId) &
-                    t.status.equals('active') &
-                    t.deletedAt.isNull(),
-              ))
-              .write(
-                LocalSavingPlansCompanion(
-                  status: const Value('archived'),
-                  updatedAt: Value(timestamp),
-                ),
-              );
-        }
+      if (archiveBoundSavingPlans && activeBoundPlans.isNotEmpty) {
+        boundPlanDeps.addAll(
+          await _outbox.findActiveMutationIdsForEntities(
+            instanceId: instanceId,
+            userId: userId,
+            entityIds: [for (final p in activeBoundPlans) p.id],
+          ),
+        );
+        await (_db.update(_db.localSavingPlans)..where(
+              (t) =>
+                  t.instanceId.equals(instanceId) &
+                  t.userId.equals(userId) &
+                  t.accountId.equals(accountId) &
+                  t.status.equals('active') &
+                  t.deletedAt.isNull(),
+            ))
+            .write(
+              LocalSavingPlansCompanion(
+                status: const Value('archived'),
+                updatedAt: Value(timestamp),
+              ),
+            );
       }
 
       final allDependsOn = <String>{...dependsOn, ...boundPlanDeps}.toList();
@@ -486,6 +501,69 @@ class AccountRepository {
     });
   }
 
+  /// Restores an archived account locally and atomically enqueues a personal-domain Outbox mutation.
+  Future<LocalAccount> restoreAccountOffline({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required String mutationId,
+    String? nowIso,
+  }) async {
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
+    return _db.transaction(() async {
+      final existing = await findAccount(instanceId, userId, accountId);
+      if (existing == null) {
+        throw const AccountStorageException(
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: '账户不存在',
+        );
+      }
+      if (existing.deletedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'TOMBSTONE_CONFLICT',
+          message: '账户已删除',
+        );
+      }
+      if (existing.archivedAt == null) return existing;
+
+      final dependsOn = await _latestPendingMutationIdsForEntity(
+        instanceId,
+        userId,
+        accountId,
+      );
+
+      await (_db.update(_db.localAccounts)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(accountId),
+          ))
+          .write(
+            LocalAccountsCompanion(
+              archivedAt: const Value(null),
+              updatedAt: Value(timestamp),
+            ),
+          );
+
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account',
+        operation: 'unarchive',
+        entityId: accountId,
+        baseSeq: existing.lastSeq,
+        dependsOn: dependsOn,
+        payload: {'base_seq': existing.lastSeq},
+        timestamp: timestamp,
+        allowCoalesce: false,
+      );
+
+      return (await findAccount(instanceId, userId, accountId))!;
+    });
+  }
+
   /// Soft-deletes an unreferenced account locally and atomically enqueues an Outbox mutation.
   /// Rejects with `ENTITY_REFERENCED_ARCHIVE_ONLY` when [hasReferences] is true.
   Future<LocalAccount> deleteAccountOffline({
@@ -496,7 +574,7 @@ class AccountRepository {
     required bool hasReferences,
     String? nowIso,
   }) async {
-    final timestamp = nowIso ?? DateTime.now().toIso8601String();
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
     return _db.transaction(() async {
       final existing = await findAccount(instanceId, userId, accountId);
       if (existing == null) {
@@ -522,7 +600,42 @@ class AccountRepository {
                 )
                 ..limit(1))
               .getSingleOrNull();
-      if (hasReferences || hasLocalTxRef != null) {
+      final hasLocalAdjRef =
+          await (_db.select(_db.localAccountAdjustments)
+                ..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      t.accountId.equals(accountId),
+                )
+                ..limit(1))
+              .getSingleOrNull();
+      final hasLocalPlanRef =
+          await (_db.select(_db.localSavingPlans)
+                ..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      t.accountId.equals(accountId),
+                )
+                ..limit(1))
+              .getSingleOrNull();
+      final hasLocalTaskRef =
+          await (_db.select(_db.localRecurringTasks)
+                ..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      (t.accountId.equals(accountId) |
+                          t.toAccountId.equals(accountId)),
+                )
+                ..limit(1))
+              .getSingleOrNull();
+      if (hasReferences ||
+          hasLocalTxRef != null ||
+          hasLocalAdjRef != null ||
+          hasLocalPlanRef != null ||
+          hasLocalTaskRef != null) {
         throw const AccountStorageException(
           errorCode: 'ENTITY_REFERENCED_ARCHIVE_ONLY',
           message: '该账户已被流水、对账调整、存钱计划或周期任务引用，仅可归档',
@@ -635,7 +748,7 @@ class AccountRepository {
     String userId,
     String entityId,
   ) async {
-    final pending =
+    final active =
         await (_db.select(_db.outboxMutations)
               ..where(
                 (t) =>
@@ -643,12 +756,12 @@ class AccountRepository {
                     t.userId.equals(userId) &
                     t.entityType.equals('account') &
                     t.entityId.equals(entityId) &
-                    t.status.equals('pending'),
+                    t.status.isIn(OutboxDependencyEngine.activeStatuses),
               )
               ..orderBy([(t) => OrderingTerm.desc(t.createdAt)])
               ..limit(1))
             .get();
-    return pending.map((m) => m.mutationId).toList(growable: false);
+    return active.map((m) => m.mutationId).toList(growable: false);
   }
 
   static String _normalizeRequired(String raw, String label, int maxLen) {

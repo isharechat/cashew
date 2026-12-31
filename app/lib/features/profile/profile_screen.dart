@@ -5,6 +5,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
 import '../ledgers/category_manage_screen.dart';
+import '../shell/pull_to_refresh_sync.dart';
 import '../ledgers/ledgers_screen.dart';
 import '../saving_plans/saving_plans_screen.dart';
 import 'account_security_screen.dart';
@@ -131,14 +132,23 @@ class ProfileScreen extends StatelessWidget {
                   .where((t) => t.deletedAt == null)
                   .length;
               final pendingCount = controller.pendingAttentionCount;
-              final unsentCount = controller.unsentDraftsCount;
-              final syncStatus = controller.syncStatusSummary;
-              final syncLabel = syncStatus.label;
-              final syncColor = switch (syncStatus.tone) {
-                'error' => colors.expense,
-                'pending' => colors.pending,
-                _ => colors.income,
-              };
+              final connectionStatus = controller.activeServerConnectionStatus;
+              final connectionTesting =
+                  controller.isTestingActiveServerConnection;
+              final connectionLabel = connectionTesting
+                  ? '检测中'
+                  : connectionStatus == null
+                  ? '未检测'
+                  : connectionStatus.ok
+                  ? '连接正常'
+                  : '连接异常';
+              final connectionColor = connectionTesting
+                  ? colors.pending
+                  : connectionStatus == null
+                  ? colors.ink3
+                  : connectionStatus.ok
+                  ? colors.income
+                  : colors.expense;
               final isDark = Theme.of(context).brightness == Brightness.dark;
               final cardBorder = isDark
                   ? Border.all(color: colors.borderHairline, width: 1)
@@ -158,439 +168,289 @@ class ProfileScreen extends StatelessWidget {
                     ),
                   ),
                   Expanded(
-                    child: ListView(
-                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
-                      children: [
-                        // Card 1: Electric Blue Profile Hero Card (informational only, no duplicate entry)
-                        CashewHeroCard(
-                          key: const Key('profile_user_card'),
-                          padding: const EdgeInsets.fromLTRB(18, 18, 18, 16),
-                          borderRadius: 20,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Container(
-                                    width: 54,
-                                    height: 54,
-                                    decoration: const BoxDecoration(
-                                      color: Colors.white,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Center(
-                                      child: Image.asset(
-                                        'assets/profile/cashew.png',
-                                        width: 38,
-                                        height: 38,
-                                        excludeFromSemantics: true,
+                    child: CashewPullToRefresh(
+                      controller: controller,
+                      child: ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+                        children: [
+                          // Card 1: Electric Blue Profile Hero Card (informational only, no duplicate entry)
+                          CashewHeroCard(
+                            key: const Key('profile_user_card'),
+                            padding: const EdgeInsets.fromLTRB(18, 18, 18, 16),
+                            borderRadius: 20,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    Container(
+                                      width: 54,
+                                      height: 54,
+                                      decoration: const BoxDecoration(
+                                        color: Colors.white,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Center(
+                                        child: Image.asset(
+                                          'assets/profile/cashew.png',
+                                          width: 38,
+                                          height: 38,
+                                          excludeFromSemantics: true,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  const SizedBox(width: 14),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            Flexible(
-                                              child: Text(
-                                                nickname,
-                                                key: const Key(
-                                                  'profile_nickname_text',
-                                                ),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: CashewTypography.cjk(
-                                                  fontSize: 20,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: Colors.white,
-                                                  height: 1.3,
-                                                ),
-                                              ),
-                                            ),
-                                            if (isAdmin) ...[
-                                              const SizedBox(width: 8),
-                                              Container(
-                                                key: const Key(
-                                                  'profile_admin_badge',
-                                                ),
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 8,
-                                                      vertical: 2,
-                                                    ),
-                                                decoration: BoxDecoration(
-                                                  color: const Color(
-                                                    0x4D001947,
-                                                  ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(
-                                                        999,
-                                                      ),
-                                                  border: Border.all(
-                                                    color: Colors.white
-                                                        .withValues(
-                                                          alpha: 0.35,
-                                                        ),
-                                                    width: 0.8,
-                                                  ),
-                                                ),
+                                    const SizedBox(width: 14),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Flexible(
                                                 child: Text(
-                                                  '管理员',
+                                                  nickname,
+                                                  key: const Key(
+                                                    'profile_nickname_text',
+                                                  ),
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
                                                   style: CashewTypography.cjk(
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w500,
+                                                    fontSize: 20,
+                                                    fontWeight: FontWeight.w600,
                                                     color: Colors.white,
+                                                    height: 1.3,
                                                   ),
                                                 ),
                                               ),
+                                              if (isAdmin) ...[
+                                                const SizedBox(width: 8),
+                                                Container(
+                                                  key: const Key(
+                                                    'profile_admin_badge',
+                                                  ),
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(
+                                                      0x4D001947,
+                                                    ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          999,
+                                                        ),
+                                                    border: Border.all(
+                                                      color: Colors.white
+                                                          .withValues(
+                                                            alpha: 0.35,
+                                                          ),
+                                                      width: 0.8,
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    '管理员',
+                                                    style: CashewTypography.cjk(
+                                                      fontSize: 11,
+                                                      fontWeight:
+                                                          FontWeight.w500,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
                                             ],
+                                          ),
+                                          if (email.isNotEmpty) ...[
+                                            const SizedBox(height: 3),
+                                            Text(
+                                              email,
+                                              key: const Key(
+                                                'profile_email_text',
+                                              ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: CashewTypography.numeric(
+                                                fontSize: 12.5,
+                                                fontWeight: FontWeight.w400,
+                                                color: Colors.white,
+                                              ),
+                                            ),
                                           ],
-                                        ),
-                                        if (email.isNotEmpty) ...[
-                                          const SizedBox(height: 3),
-                                          Text(
-                                            email,
-                                            key: const Key(
-                                              'profile_email_text',
-                                            ),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: CashewTypography.numeric(
-                                              fontSize: 12.5,
-                                              fontWeight: FontWeight.w400,
-                                              color: Colors.white,
-                                            ),
-                                          ),
                                         ],
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 14),
-                              Container(
-                                height: 1,
-                                color: Colors.white.withValues(alpha: 0.22),
-                              ),
-                              const SizedBox(height: 12),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: _HeroStatCell(
-                                      valueKey: const Key(
-                                        'profile_stat_used_days',
                                       ),
-                                      value: '$usedDays',
-                                      label: '使用天数',
                                     ),
-                                  ),
-                                  Container(
-                                    width: 1,
-                                    height: 24,
-                                    color: Colors.white.withValues(alpha: 0.2),
-                                  ),
-                                  Expanded(
-                                    child: _HeroStatCell(
-                                      valueKey: const Key(
-                                        'profile_stat_ledgers',
+                                  ],
+                                ),
+                                const SizedBox(height: 14),
+                                Container(
+                                  height: 1,
+                                  color: Colors.white.withValues(alpha: 0.22),
+                                ),
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: _HeroStatCell(
+                                        valueKey: const Key(
+                                          'profile_stat_used_days',
+                                        ),
+                                        value: '$usedDays',
+                                        label: '使用天数',
                                       ),
-                                      value: '$ledgerCount',
-                                      label: '账本数',
                                     ),
-                                  ),
-                                  Container(
-                                    width: 1,
-                                    height: 24,
-                                    color: Colors.white.withValues(alpha: 0.2),
-                                  ),
-                                  Expanded(
-                                    child: _HeroStatCell(
-                                      valueKey: const Key('profile_stat_txns'),
-                                      value: '$txCount',
-                                      label: '记账笔数',
+                                    Container(
+                                      width: 1,
+                                      height: 24,
+                                      color: Colors.white.withValues(
+                                        alpha: 0.2,
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-
-                        // Section: 常用功能
-                        const _ProfileSectionLabel('常用功能'),
-                        const SizedBox(height: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 14,
-                          ),
-                          decoration: BoxDecoration(
-                            color: colors.surfaceCard,
-                            borderRadius: BorderRadius.circular(
-                              CashewRadius.card,
+                                    Expanded(
+                                      child: _HeroStatCell(
+                                        valueKey: const Key(
+                                          'profile_stat_ledgers',
+                                        ),
+                                        value: '$ledgerCount',
+                                        label: '账本数',
+                                      ),
+                                    ),
+                                    Container(
+                                      width: 1,
+                                      height: 24,
+                                      color: Colors.white.withValues(
+                                        alpha: 0.2,
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: _HeroStatCell(
+                                        valueKey: const Key(
+                                          'profile_stat_txns',
+                                        ),
+                                        value: '$txCount',
+                                        label: '记账笔数',
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
                             ),
-                            border: cardBorder,
-                            boxShadow: [
-                              BoxShadow(
-                                color: colors.shadowAmbient,
-                                offset: const Offset(0, 4),
-                                blurRadius: 14,
-                              ),
-                            ],
                           ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: _QuickGridItem(
-                                  key: const Key('profile_entry_ledgers'),
-                                  icon: Icons.menu_book_outlined,
-                                  badgeBg: colors.brandSoftBg,
-                                  iconColor: colors.brandText,
-                                  label: '多账本',
-                                  onTap: () {
-                                    Navigator.of(context).push(
-                                      MaterialPageRoute<void>(
-                                        builder: (_) => CashewLedgersScreen(
-                                          controller: controller,
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-                              Expanded(
-                                child: _QuickGridItem(
-                                  key: const Key('profile_entry_categories'),
-                                  icon: Icons.grid_view_rounded,
-                                  badgeBg: colors.incomeSoftBg,
-                                  iconColor: colors.income,
-                                  label: '分类管理',
-                                  onTap: () {
-                                    final lid = controller.selectedLedger?.id;
-                                    if (lid == null) return;
-                                    Navigator.of(context).push(
-                                      MaterialPageRoute<void>(
-                                        builder: (_) =>
-                                            CashewCategoryManageScreen(
-                                              controller: controller,
-                                              ledgerId: lid,
-                                            ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-                              Expanded(
-                                child: _QuickGridItem(
-                                  key: const Key('profile_entry_saving_plans'),
-                                  icon: Icons.eco_outlined,
-                                  badgeBg: colors.pendingSoftBg,
-                                  iconColor: colors.pending,
-                                  label: '存钱计划',
-                                  onTap: () {
-                                    Navigator.of(context).push(
-                                      MaterialPageRoute<void>(
-                                        builder: (_) => SavingPlansScreen(
-                                          controller: controller,
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-                              Expanded(
-                                child: _QuickGridItem(
-                                  key: const Key('profile_entry_recurring'),
-                                  icon: Icons.repeat_rounded,
-                                  badgeBg: colors.transferSoftBg,
-                                  iconColor: colors.transfer,
-                                  label: '周期记账',
-                                  onTap: () {
-                                    Navigator.of(context).push(
-                                      MaterialPageRoute<void>(
-                                        builder: (_) => RecurringTasksScreen(
-                                          controller: controller,
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-
-                        // Section: 数据与同步
-                        const _ProfileSectionLabel('数据与同步'),
-                        const SizedBox(height: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          decoration: BoxDecoration(
-                            color: colors.surfaceCard,
-                            borderRadius: BorderRadius.circular(
-                              CashewRadius.card,
-                            ),
-                            border: cardBorder,
-                            boxShadow: [
-                              BoxShadow(
-                                color: colors.shadowAmbient,
-                                offset: const Offset(0, 4),
-                                blurRadius: 14,
-                              ),
-                            ],
-                          ),
-                          child: Column(
-                            children: [
-                              _ProfileMenuRow(
-                                key: const Key('profile_row_pending_sync'),
-                                iconBg: const Color(0xFFF59E0B),
-                                icon: Icons.cloud_outlined,
-                                title: '同步待处理',
-                                trailing: pendingCount > 0
-                                    ? Container(
-                                        key: const Key('profile_pending_badge'),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 9,
-                                          vertical: 3,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: colors.pendingSoftBg,
-                                          borderRadius: BorderRadius.circular(
-                                            999,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          '$pendingCount',
-                                          style: CashewTypography.numeric(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w700,
-                                            color: colors.pending,
-                                          ),
-                                        ),
-                                      )
-                                    : null,
-                                onTap: () {
-                                  Navigator.of(context).push(
-                                    MaterialPageRoute<void>(
-                                      builder: (_) => PendingSyncScreen(
-                                        controller: controller,
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
-                              Container(height: 1, color: colors.divider),
-                              _ProfileMenuRow(
-                                key: const Key('profile_row_csv'),
-                                iconBg: const Color(0xFF10B981),
-                                icon: Icons.description_outlined,
-                                title: 'CSV 导入导出',
-                                onTap: () {
-                                  Navigator.of(context).push(
-                                    MaterialPageRoute<void>(
-                                      builder: (_) => CsvImportExportScreen(
-                                        controller: controller,
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-
-                        // Section: 应用与账号
-                        const _ProfileSectionLabel('应用与账号'),
-                        const SizedBox(height: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          decoration: BoxDecoration(
-                            color: colors.surfaceCard,
-                            borderRadius: BorderRadius.circular(
-                              CashewRadius.card,
-                            ),
-                            border: cardBorder,
-                            boxShadow: [
-                              BoxShadow(
-                                color: colors.shadowAmbient,
-                                offset: const Offset(0, 4),
-                                blurRadius: 14,
-                              ),
-                            ],
-                          ),
-                          child: Column(
-                            children: [
-                              _ProfileMenuRow(
-                                key: const Key('profile_row_security'),
-                                iconBg: isDark
-                                    ? colors.brandGradientStart
-                                    : colors.brandText,
-                                icon: Icons.shield_outlined,
-                                title: '账号与安全',
-                                onTap: () {
-                                  Navigator.of(context).push(
-                                    MaterialPageRoute<void>(
-                                      builder: (_) => AccountSecurityScreen(
-                                        controller: controller,
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
-                              Container(height: 1, color: colors.divider),
-                              _ProfileMenuRow(
-                                key: const Key('profile_row_theme'),
-                                iconBg: const Color(0xFF6366F1),
-                                icon: Icons.contrast_rounded,
-                                title: '外观主题',
-                                trailing: Text(
-                                  controller.themePreference.label,
-                                  style: CashewTypography.body(
-                                    color: colors.ink3,
-                                  ),
-                                ),
-                                onTap: () => _openThemePicker(context),
-                              ),
-                              Container(height: 1, color: colors.divider),
-                              _ProfileMenuRow(
-                                key: const Key('profile_row_server'),
-                                iconBg: const Color(0xFF0EA5E9),
-                                icon: Icons.dns_outlined,
-                                title: '服务器设置',
-                                trailing: Text(
-                                  syncLabel,
-                                  style: CashewTypography.labelMedium(
-                                    color: syncColor,
-                                  ),
-                                ),
-                                onTap: () =>
-                                    ServerSettingsSheet.showForController(
-                                      context,
-                                      controller,
-                                    ),
-                              ),
-                              Container(height: 1, color: colors.divider),
-                              _ProfileMenuRow(
-                                key: const Key('profile_row_app_update'),
-                                iconBg: const Color(0xFF2563EB),
-                                icon: Icons.file_upload_outlined,
-                                title: '版本与更新',
-                                onTap: () =>
-                                    AppUpdateSheet.show(context, controller),
-                              ),
-                            ],
-                          ),
-                        ),
-                        if (isAdmin) ...[
                           const SizedBox(height: 16),
-                          const _ProfileSectionLabel('管理员'),
+
+                          // Section: 常用功能
+                          const _ProfileSectionLabel('常用功能'),
+                          const SizedBox(height: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 14,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colors.surfaceCard,
+                              borderRadius: BorderRadius.circular(
+                                CashewRadius.card,
+                              ),
+                              border: cardBorder,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: colors.shadowAmbient,
+                                  offset: const Offset(0, 4),
+                                  blurRadius: 14,
+                                ),
+                              ],
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: _QuickGridItem(
+                                    key: const Key('profile_entry_ledgers'),
+                                    icon: Icons.menu_book_outlined,
+                                    badgeBg: colors.brandSoftBg,
+                                    iconColor: colors.brandText,
+                                    label: '多账本',
+                                    onTap: () {
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) => CashewLedgersScreen(
+                                            controller: controller,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                Expanded(
+                                  child: _QuickGridItem(
+                                    key: const Key('profile_entry_categories'),
+                                    icon: Icons.grid_view_rounded,
+                                    badgeBg: colors.incomeSoftBg,
+                                    iconColor: colors.income,
+                                    label: '分类管理',
+                                    onTap: () {
+                                      final lid = controller.selectedLedger?.id;
+                                      if (lid == null) return;
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) =>
+                                              CashewCategoryManageScreen(
+                                                controller: controller,
+                                                ledgerId: lid,
+                                              ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                Expanded(
+                                  child: _QuickGridItem(
+                                    key: const Key(
+                                      'profile_entry_saving_plans',
+                                    ),
+                                    icon: Icons.eco_outlined,
+                                    badgeBg: colors.pendingSoftBg,
+                                    iconColor: colors.pending,
+                                    label: '存钱计划',
+                                    onTap: () {
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) => SavingPlansScreen(
+                                            controller: controller,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                Expanded(
+                                  child: _QuickGridItem(
+                                    key: const Key('profile_entry_recurring'),
+                                    icon: Icons.repeat_rounded,
+                                    badgeBg: colors.transferSoftBg,
+                                    iconColor: colors.transfer,
+                                    label: '周期记账',
+                                    onTap: () {
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) => RecurringTasksScreen(
+                                            controller: controller,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+
+                          // Section: 数据与同步
+                          const _ProfileSectionLabel('数据与同步'),
                           const SizedBox(height: 8),
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -608,90 +468,241 @@ class ProfileScreen extends StatelessWidget {
                                 ),
                               ],
                             ),
-                            child: _ProfileMenuRow(
-                              key: const Key(
-                                'profile_row_registration_invites',
+                            child: Column(
+                              children: [
+                                _ProfileMenuRow(
+                                  key: const Key('profile_row_pending_sync'),
+                                  iconBg: const Color(0xFFF59E0B),
+                                  icon: Icons.cloud_outlined,
+                                  title: '同步待处理',
+                                  trailing: pendingCount > 0
+                                      ? Container(
+                                          key: const Key(
+                                            'profile_pending_badge',
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 9,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: colors.pendingSoftBg,
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            '$pendingCount',
+                                            style: CashewTypography.numeric(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w700,
+                                              color: colors.pending,
+                                            ),
+                                          ),
+                                        )
+                                      : null,
+                                  onTap: () {
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => PendingSyncScreen(
+                                          controller: controller,
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                                Container(height: 1, color: colors.divider),
+                                _ProfileMenuRow(
+                                  key: const Key('profile_row_csv'),
+                                  iconBg: const Color(0xFF10B981),
+                                  icon: Icons.description_outlined,
+                                  title: 'CSV 导入导出',
+                                  onTap: () {
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => CsvImportExportScreen(
+                                          controller: controller,
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+
+                          // Section: 应用与账号
+                          const _ProfileSectionLabel('应用与账号'),
+                          const SizedBox(height: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            decoration: BoxDecoration(
+                              color: colors.surfaceCard,
+                              borderRadius: BorderRadius.circular(
+                                CashewRadius.card,
                               ),
-                              iconBg: const Color(0xFF7C3AED),
-                              icon: Icons.confirmation_number_outlined,
-                              title: '注册邀请码',
-                              onTap: () {
-                                Navigator.of(context).push(
-                                  MaterialPageRoute<void>(
-                                    builder: (_) => RegistrationInvitesScreen(
-                                      controller: controller,
+                              border: cardBorder,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: colors.shadowAmbient,
+                                  offset: const Offset(0, 4),
+                                  blurRadius: 14,
+                                ),
+                              ],
+                            ),
+                            child: Column(
+                              children: [
+                                _ProfileMenuRow(
+                                  key: const Key('profile_row_security'),
+                                  iconBg: isDark
+                                      ? colors.brandGradientStart
+                                      : colors.brandText,
+                                  icon: Icons.shield_outlined,
+                                  title: '账号与安全',
+                                  onTap: () {
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => AccountSecurityScreen(
+                                          controller: controller,
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                                Container(height: 1, color: colors.divider),
+                                _ProfileMenuRow(
+                                  key: const Key('profile_row_theme'),
+                                  iconBg: const Color(0xFF6366F1),
+                                  icon: Icons.contrast_rounded,
+                                  title: '外观主题',
+                                  trailing: Text(
+                                    controller.themePreference.label,
+                                    style: CashewTypography.body(
+                                      color: colors.ink3,
                                     ),
                                   ),
-                                );
-                              },
+                                  onTap: () => _openThemePicker(context),
+                                ),
+                                Container(height: 1, color: colors.divider),
+                                _ProfileMenuRow(
+                                  key: const Key('profile_row_server'),
+                                  iconBg: const Color(0xFF0EA5E9),
+                                  icon: Icons.dns_outlined,
+                                  title: '服务器设置',
+                                  trailing: Text(
+                                    connectionLabel,
+                                    key: const Key(
+                                      'profile_server_connection_status',
+                                    ),
+                                    style: CashewTypography.labelMedium(
+                                      color: connectionColor,
+                                    ),
+                                  ),
+                                  onTap: () =>
+                                      ServerSettingsSheet.showForController(
+                                        context,
+                                        controller,
+                                      ),
+                                ),
+                                Container(height: 1, color: colors.divider),
+                                _ProfileMenuRow(
+                                  key: const Key('profile_row_app_update'),
+                                  iconBg: const Color(0xFF2563EB),
+                                  icon: Icons.file_upload_outlined,
+                                  title: '版本与更新',
+                                  onTap: () =>
+                                      AppUpdateSheet.show(context, controller),
+                                ),
+                              ],
                             ),
                           ),
-                        ],
-                        const SizedBox(height: 20),
-                        Material(
-                          color: colors.surfaceCard,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(
-                              CashewRadius.card,
-                            ),
-                            side: BorderSide(
-                              color: isDark
-                                  ? const Color(0xFF5C252C)
-                                  : const Color(0xFFF5C2C7),
-                              width: 1,
-                            ),
-                          ),
-                          child: InkWell(
-                            key: const Key('profile_logout_btn'),
-                            borderRadius: BorderRadius.circular(
-                              CashewRadius.card,
-                            ),
-                            onTap: () => _confirmAndLogout(context),
-                            child: Container(
-                              constraints: const BoxConstraints(minHeight: 52),
+                          if (isAdmin) ...[
+                            const SizedBox(height: 16),
+                            const _ProfileSectionLabel('管理员'),
+                            const SizedBox(height: 8),
+                            Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 16,
-                                vertical: 12,
                               ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Text(
-                                    '退出登录',
-                                    style: CashewTypography.cjk(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w600,
-                                      color: colors.expense,
-                                    ),
+                              decoration: BoxDecoration(
+                                color: colors.surfaceCard,
+                                borderRadius: BorderRadius.circular(
+                                  CashewRadius.card,
+                                ),
+                                border: cardBorder,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: colors.shadowAmbient,
+                                    offset: const Offset(0, 4),
+                                    blurRadius: 14,
                                   ),
-                                  if (unsentCount > 0) ...[
-                                    const SizedBox(width: 8),
-                                    Container(
-                                      key: const Key('profile_unsent_badge'),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 8,
-                                        vertical: 2,
+                                ],
+                              ),
+                              child: _ProfileMenuRow(
+                                key: const Key(
+                                  'profile_row_registration_invites',
+                                ),
+                                iconBg: const Color(0xFF7C3AED),
+                                icon: Icons.confirmation_number_outlined,
+                                title: '注册邀请码',
+                                onTap: () {
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute<void>(
+                                      builder: (_) => RegistrationInvitesScreen(
+                                        controller: controller,
                                       ),
-                                      decoration: BoxDecoration(
-                                        color: colors.expenseSoftBg,
-                                        borderRadius: BorderRadius.circular(
-                                          CashewRadius.pill,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        '未发草稿 $unsentCount',
-                                        style: CashewTypography.captionMedium(
-                                          color: colors.expense,
-                                        ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 20),
+                          Material(
+                            color: colors.surfaceCard,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(
+                                CashewRadius.card,
+                              ),
+                              side: BorderSide(
+                                color: isDark
+                                    ? const Color(0xFF5C252C)
+                                    : const Color(0xFFF5C2C7),
+                                width: 1,
+                              ),
+                            ),
+                            child: InkWell(
+                              key: const Key('profile_logout_btn'),
+                              borderRadius: BorderRadius.circular(
+                                CashewRadius.card,
+                              ),
+                              onTap: () => _confirmAndLogout(context),
+                              child: Container(
+                                constraints: const BoxConstraints(
+                                  minHeight: 52,
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 12,
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Text(
+                                      '退出登录',
+                                      style: CashewTypography.cjk(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                        color: colors.expense,
                                       ),
                                     ),
                                   ],
-                                ],
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ],

@@ -1034,6 +1034,33 @@ paths:
         "409":
           $ref: "#/components/responses/ConflictError"
 
+  /api/v1/accounts/{account_id}/unarchive:
+    post:
+      tags: [Accounts]
+      operationId: unarchiveAccount
+      summary: Restore an archived personal account back to active state
+      parameters:
+        - $ref: "#/components/parameters/AccountIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArchiveEntityRequest"
+      responses:
+        "200":
+          description: Account restored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
   /api/v1/accounts/{account_id}/credit-card-split:
     post:
       tags: [Accounts]
@@ -2051,7 +2078,7 @@ components:
 
     SyncOperation:
       type: string
-      enum: ["create", "update", "archive", "delete"]
+      enum: ["create", "update", "archive", "unarchive", "delete"]
 
     SyncPushItemStatus:
       type: string
@@ -3103,6 +3130,7 @@ components:
           $ref: "#/components/schemas/Uint64String"
         known_ledger_ids:
           type: array
+          maxItems: 500
           items:
             $ref: "#/components/schemas/Uuid"
 
@@ -3330,8 +3358,19 @@ components:
           $ref: "#/components/schemas/Uint64String"
         ledger_ids:
           type: array
+          maxItems: 500
           items:
             $ref: "#/components/schemas/Uuid"
+        user_since_seq:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+        ledger_since_seqs:
+          oneOf:
+            - type: object
+              additionalProperties:
+                $ref: "#/components/schemas/Uint64String"
+            - type: "null"
 
     SyncRoundLedgerVector:
       type: object

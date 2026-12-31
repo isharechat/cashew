@@ -71,6 +71,7 @@ class _AutomaticSyncState extends State<AutomaticSync> {
     final session = ctrl.activeSession;
     if (!_foreground ||
         session == null ||
+        !ctrl.isAuthenticated ||
         ctrl.isInitializing ||
         ctrl.isLoggingOut) {
       if (_session != null) _stop();

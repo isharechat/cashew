@@ -1,4 +1,5 @@
 import '../storage/cashew_database.dart';
+import 'account_balance_engine.dart';
 
 /// Account cash flow is distinct from income/expense statistics: transfers and
 /// refunds contribute to the appropriate side, including personal history.
@@ -8,14 +9,18 @@ class AccountMonthActivity {
     required List<LocalTransaction> transactions,
     required String accountId,
   }) : transactions = List.unmodifiable(transactions),
-       inflowCent = transactions.fold(0, (sum, tx) {
-         final delta = AccountActivity.signedImpact(tx, accountId);
-         return sum + (delta > 0 ? delta : 0);
-       }),
-       outflowCent = transactions.fold(0, (sum, tx) {
-         final delta = AccountActivity.signedImpact(tx, accountId);
-         return sum + (delta < 0 ? -delta : 0);
-       });
+       inflowCent = AccountBalanceOverflow.checkedCents(
+         transactions.fold<BigInt>(BigInt.zero, (sum, tx) {
+           final delta = AccountActivity.signedImpact(tx, accountId);
+           return sum + (delta > 0 ? BigInt.from(delta) : BigInt.zero);
+         }),
+       ),
+       outflowCent = AccountBalanceOverflow.checkedCents(
+         transactions.fold<BigInt>(BigInt.zero, (sum, tx) {
+           final delta = AccountActivity.signedImpact(tx, accountId);
+           return sum + (delta < 0 ? BigInt.from(-delta) : BigInt.zero);
+         }),
+       );
 
   final String yearMonth;
   final List<LocalTransaction> transactions;
@@ -70,7 +75,11 @@ abstract final class AccountActivity {
     if (b.bizTime == null && a.bizTime != null) return -1;
     result = (b.bizTime ?? '').compareTo(a.bizTime ?? '');
     if (result != 0) return result;
-    result = DateTime.parse(b.createdAt).compareTo(DateTime.parse(a.createdAt));
+    final pa = DateTime.tryParse(a.createdAt);
+    final pb = DateTime.tryParse(b.createdAt);
+    result = (pa != null && pb != null)
+        ? pb.toUtc().compareTo(pa.toUtc())
+        : b.createdAt.compareTo(a.createdAt);
     return result != 0 ? result : b.id.compareTo(a.id);
   }
 }

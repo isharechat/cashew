@@ -21,13 +21,17 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -73,12 +77,25 @@ public class LedgerAccountService {
         return new LedgerBoundAccountListResponse(
                 ledgerId,
                 Uint64Strings.format(member.ledgerVersion()),
-                listBoundAccountsInternal(ledgerId)
+                listBoundAccountsInternal(ledgerId, actorId)
         );
     }
 
     @Transactional(readOnly = true)
     public List<LedgerBoundAccountDto> listBoundAccountsInternal(UUID ledgerId) {
+        return listBoundAccountsInternal(ledgerId, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<LedgerBoundAccountDto> listBoundAccountsInternal(UUID ledgerId, UUID viewerUserId) {
+        return listBoundAccountsInternal(db, ledgerId, viewerUserId);
+    }
+
+    /**
+     * Transaction-participating variant used by sync round materialization with a
+     * caller-owned connection/JdbcClient (no nested transaction proxy).
+     */
+    public List<LedgerBoundAccountDto> listBoundAccountsInternal(JdbcClient client, UUID ledgerId, UUID viewerUserId) {
         LocalDate today = LocalDate.ofInstant(clock.instant(), TimeFormatters.BIZ_ZONE);
         record BoundRow(
                 UUID ledgerId,
@@ -86,11 +103,23 @@ public class LedgerAccountService {
                 UUID ownerUserId,
                 String ownerNickname,
                 UUID boundByUserId,
-                Instant boundAt
+                Instant boundAt,
+                String accountGroup,
+                String subType,
+                String iconKey,
+                String name,
+                String note,
+                long openingBalanceCent,
+                LocalDate openingEffectiveDate,
+                Long creditLimitCent,
+                Instant archivedAt
         ) {}
-        List<BoundRow> rows = db.sql("""
+        List<BoundRow> rows = client.sql("""
                         SELECT la.ledger_id, la.account_id, a.user_id AS owner_user_id,
-                               u.nickname AS owner_nickname, la.bound_by_user_id, la.created_at
+                               u.nickname AS owner_nickname, la.bound_by_user_id, la.created_at,
+                               a.account_group, a.sub_type, a.icon_key, a.name, a.note,
+                               a.opening_balance_cent, a.opening_effective_date,
+                               a.credit_limit_cent, a.archived_at
                         FROM ledger_accounts la
                         JOIN accounts a ON a.id = la.account_id
                         JOIN users u ON u.id = a.user_id
@@ -103,33 +132,113 @@ public class LedgerAccountService {
                         ORDER BY la.created_at ASC, la.account_id ASC
                         """)
                 .param("ledgerId", ledgerId)
-                .query((rs, rowNum) -> new BoundRow(
-                        rs.getObject("ledger_id", UUID.class),
-                        rs.getObject("account_id", UUID.class),
-                        rs.getObject("owner_user_id", UUID.class),
-                        rs.getString("owner_nickname"),
-                        rs.getObject("bound_by_user_id", UUID.class),
-                        rs.getTimestamp("created_at").toInstant()
-                ))
+                .query((rs, rowNum) -> {
+                    Date effDate = rs.getDate("opening_effective_date");
+                    long creditLimitRaw = rs.getLong("credit_limit_cent");
+                    Long creditLimit = rs.wasNull() ? null : creditLimitRaw;
+                    Timestamp arch = rs.getTimestamp("archived_at");
+                    return new BoundRow(
+                            rs.getObject("ledger_id", UUID.class),
+                            rs.getObject("account_id", UUID.class),
+                            rs.getObject("owner_user_id", UUID.class),
+                            rs.getString("owner_nickname"),
+                            rs.getObject("bound_by_user_id", UUID.class),
+                            rs.getTimestamp("created_at").toInstant(),
+                            rs.getString("account_group"),
+                            rs.getString("sub_type"),
+                            rs.getString("icon_key"),
+                            rs.getString("name"),
+                            rs.getString("note"),
+                            rs.getLong("opening_balance_cent"),
+                            effDate == null ? null : effDate.toLocalDate(),
+                            creditLimit,
+                            arch == null ? null : arch.toInstant()
+                    );
+                })
                 .list();
 
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+
+        List<UUID> accountIds = rows.stream().map(BoundRow::accountId).toList();
+        Date sqlToday = Date.valueOf(today);
+
+        Map<UUID, BigDecimal> txDeltas = new HashMap<>();
+        client.sql("""
+                        SELECT a.id AS account_id,
+                               COALESCE(SUM(CASE
+                                   WHEN t.type = 'expense' AND t.account_id = a.id THEN -t.amount_cent
+                                   WHEN t.type IN ('income', 'refund') AND t.account_id = a.id THEN t.amount_cent
+                                   WHEN t.type = 'transfer' AND t.account_id = a.id THEN -t.amount_cent
+                                   WHEN t.type = 'transfer' AND t.to_account_id = a.id THEN t.amount_cent
+                                   ELSE 0
+                               END), 0) AS delta
+                        FROM accounts a
+                        LEFT JOIN transactions t
+                          ON t.deleted_at IS NULL
+                         AND t.author_detached = FALSE
+                         AND (t.account_id = a.id OR t.to_account_id = a.id)
+                         AND t.biz_date <= :asOf
+                         AND (a.opening_effective_date IS NULL OR t.biz_date >= a.opening_effective_date)
+                        WHERE a.id IN (:ids)
+                        GROUP BY a.id
+                        """)
+                .param("asOf", sqlToday)
+                .param("ids", accountIds)
+                .query((rs, rn) -> Map.entry(rs.getObject("account_id", UUID.class), rs.getBigDecimal("delta")))
+                .list()
+                .forEach(e -> txDeltas.put(e.getKey(), e.getValue()));
+
+        Map<UUID, BigDecimal> adjDeltas = new HashMap<>();
+        client.sql("""
+                        SELECT a.id AS account_id,
+                               COALESCE(SUM(adj.delta_cent), 0) AS delta
+                        FROM accounts a
+                        LEFT JOIN account_adjustments adj
+                          ON adj.deleted_at IS NULL
+                         AND adj.account_id = a.id
+                         AND adj.effective_date <= :asOf
+                         AND (a.opening_effective_date IS NULL OR adj.effective_date >= a.opening_effective_date)
+                        WHERE a.id IN (:ids)
+                        GROUP BY a.id
+                        """)
+                .param("asOf", sqlToday)
+                .param("ids", accountIds)
+                .query((rs, rn) -> Map.entry(rs.getObject("account_id", UUID.class), rs.getBigDecimal("delta")))
+                .list()
+                .forEach(e -> adjDeltas.put(e.getKey(), e.getValue()));
+
         return rows.stream().map(r -> {
-            AccountRecord acc = accountRepository.findById(r.accountId()).orElseThrow();
-            long balanceCent = balanceService.computeAccountBalanceAsOf(acc, today);
+            long balanceCent;
+            if (r.openingEffectiveDate() != null && today.isBefore(r.openingEffectiveDate())) {
+                balanceCent = 0L;
+            } else {
+                BigDecimal total = BigDecimal.valueOf(r.openingBalanceCent())
+                        .add(txDeltas.getOrDefault(r.accountId(), BigDecimal.ZERO))
+                        .add(adjDeltas.getOrDefault(r.accountId(), BigDecimal.ZERO));
+                try {
+                    balanceCent = total.longValueExact();
+                } catch (ArithmeticException ex) {
+                    throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.SUMMARY_OVERFLOW,
+                            "Account balance exceeds signed 64-bit range");
+                }
+            }
+            String visibleNote = (viewerUserId != null && viewerUserId.equals(r.ownerUserId())) ? r.note() : null;
             return new LedgerBoundAccountDto(
                     r.ledgerId(),
-                    acc.id(),
+                    r.accountId(),
                     r.ownerUserId(),
                     r.ownerNickname(),
                     r.boundByUserId(),
-                    acc.accountGroup(),
-                    acc.subType(),
-                    acc.iconKey(),
-                    acc.name(),
-                    acc.note(),
+                    r.accountGroup(),
+                    r.subType(),
+                    r.iconKey(),
+                    r.name(),
+                    visibleNote,
                     balanceCent,
-                    acc.creditLimitCent(),
-                    acc.archivedAt() == null ? null : TimeFormatters.toBizOffsetDateTime(acc.archivedAt()),
+                    r.creditLimitCent(),
+                    r.archivedAt() == null ? null : TimeFormatters.toBizOffsetDateTime(r.archivedAt()),
                     TimeFormatters.toBizOffsetDateTime(r.boundAt())
             );
         }).toList();
@@ -204,7 +313,7 @@ public class LedgerAccountService {
                             actorId, req.commandId(), hash, LedgerBoundAccountCommandResponse.class);
                     if (replay.isPresent()) {
                         return new LedgerBoundAccountCommandResponse(
-                                replay.get().commandId(), true, replay.get().ledger(), listBoundAccountsInternal(ledgerId));
+                                replay.get().commandId(), true, replay.get().ledger(), listBoundAccountsInternal(ledgerId, actorId));
                     }
                     if (!req.expectedLedgerVersion().equals(Long.toString(member.ledgerVersion()))) {
                         throw mismatch(ErrorCode.LEDGER_VERSION_MISMATCH);
@@ -239,7 +348,7 @@ public class LedgerAccountService {
                     locked.incrementLedgerSeq(ledgerId, now);
 
                     var summary = reads.summaries(actorId, ledgerId).getFirst();
-                    var boundList = listBoundAccountsInternal(ledgerId);
+                    var boundList = listBoundAccountsInternal(ledgerId, actorId);
                     var result = new LedgerBoundAccountCommandResponse(req.commandId(), false, summary.ledger(), boundList);
                     commands.save(actorId, req.commandId(), hash, result, now);
                     return result;
@@ -254,11 +363,17 @@ public class LedgerAccountService {
             UnbindLedgerAccountCommandRequest req
     ) {
         var hash = commands.computePayloadHash(List.of("unbind-ledger-account", ledgerId, accountId, req));
+        String accountIdStr = accountId.toString();
         return locks.execute(
                 () -> {
                     Set<UUID> users = new HashSet<>();
                     users.add(actorId);
-                    accountRepository.findById(accountId).ifPresent(a -> users.add(a.userId()));
+                    Set<UUID> accounts = new HashSet<>();
+                    // Only lock account & owner if the account is actually bound to this ledger (prevents cross-tenant lock probing)
+                    if (isAccountBoundToLedger(ledgerId, accountId)) {
+                        accounts.add(accountId);
+                        accountRepository.findById(accountId).ifPresent(a -> users.add(a.userId()));
+                    }
                     // Include users with active recurring tasks pointing to (ledgerId, accountId)
                     users.addAll(db.sql("""
                                     SELECT DISTINCT user_id
@@ -266,15 +381,15 @@ public class LedgerAccountService {
                                     WHERE ledger_id = :ledgerId
                                       AND deleted_at IS NULL
                                       AND enabled = TRUE
-                                      AND ((txn_template->>'account_id')::uuid = :accountId
-                                           OR (txn_template->>'to_account_id')::uuid = :accountId)
+                                      AND (txn_template->>'account_id' = :accountIdStr
+                                           OR txn_template->>'to_account_id' = :accountIdStr)
                                     """)
                             .param("ledgerId", ledgerId)
-                            .param("accountId", accountId)
+                            .param("accountIdStr", accountIdStr)
                             .query(UUID.class)
                             .list());
                     return WriteTransactionLockOrderer.LockPlan.of(
-                            List.of(accountId),
+                            accounts,
                             users,
                             List.of(ledgerId)
                     );
@@ -292,10 +407,19 @@ public class LedgerAccountService {
                             actorId, req.commandId(), hash, LedgerBoundAccountCommandResponse.class);
                     if (replay.isPresent()) {
                         return new LedgerBoundAccountCommandResponse(
-                                replay.get().commandId(), true, replay.get().ledger(), listBoundAccountsInternal(ledgerId));
+                                replay.get().commandId(), true, replay.get().ledger(), listBoundAccountsInternal(ledgerId, actorId));
                     }
                     if (!req.expectedLedgerVersion().equals(Long.toString(member.ledgerVersion()))) {
                         throw mismatch(ErrorCode.LEDGER_VERSION_MISMATCH);
+                    }
+
+                    // Verify binding BEFORE reading account details so non-bound foreign account IDs never leak existence/ownership
+                    if (!isAccountBoundToLedger(ledgerId, accountId)) {
+                        throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND,
+                                "Account is not bound to this ledger");
+                    }
+                    if (!locked.hasLockedAccount(accountId)) {
+                        throw new WriteTransactionLockOrderer.LockSetChangedException("Bound account missing from lock plan");
                     }
 
                     AccountRecord acc = locked.account(accountId);
@@ -321,11 +445,11 @@ public class LedgerAccountService {
                                     WHERE ledger_id = :ledgerId
                                       AND deleted_at IS NULL
                                       AND enabled = TRUE
-                                      AND ((txn_template->>'account_id')::uuid = :accountId
-                                           OR (txn_template->>'to_account_id')::uuid = :accountId)
+                                      AND (txn_template->>'account_id' = :accountIdStr
+                                           OR txn_template->>'to_account_id' = :accountIdStr)
                                     """)
                             .param("ledgerId", ledgerId)
-                            .param("accountId", accountId)
+                            .param("accountIdStr", accountIdStr)
                             .query((rs, rn) -> new TaskRef(rs.getObject("id", UUID.class), rs.getObject("user_id", UUID.class)))
                             .list();
                     for (TaskRef t : tasks) {
@@ -349,7 +473,7 @@ public class LedgerAccountService {
                     locked.incrementLedgerSeq(ledgerId, now);
 
                     var summary = reads.summaries(actorId, ledgerId).getFirst();
-                    var boundList = listBoundAccountsInternal(ledgerId);
+                    var boundList = listBoundAccountsInternal(ledgerId, actorId);
                     var result = new LedgerBoundAccountCommandResponse(req.commandId(), false, summary.ledger(), boundList);
                     commands.save(actorId, req.commandId(), hash, result, now);
                     return result;

@@ -20,6 +20,10 @@ services:
   server:
     image: ${CASHEW_SERVER_IMAGE:-ghcr.io/isharechat/cashew-server:v1.0.0-beta.1}
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -27,6 +31,7 @@ services:
       - "${CASHEW_BIND_HOST:-127.0.0.1}:${CASHEW_PORT:-8080}:8080"
     environment:
       TZ: Asia/Shanghai
+      JAVA_TOOL_OPTIONS: ${CASHEW_JAVA_TOOL_OPTIONS:--XX:MaxRAMPercentage=75.0}
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-cashew}
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-cashew}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-}
@@ -38,6 +43,8 @@ services:
       CASHEW_BOOTSTRAP_ADMIN_NICKNAME: ${CASHEW_BOOTSTRAP_ADMIN_NICKNAME:-管理员}
       CASHEW_ACCESS_TOKEN_TTL_SECONDS: ${CASHEW_ACCESS_TOKEN_TTL_SECONDS:-900}
       CASHEW_REFRESH_TOKEN_TTL_SECONDS: ${CASHEW_REFRESH_TOKEN_TTL_SECONDS:-2592000}
+      CASHEW_AUTH_RATE_LIMIT_ENABLED: ${CASHEW_AUTH_RATE_LIMIT_ENABLED:-true}
+      CASHEW_AUTH_RATE_LIMIT_MAX_PER_MINUTE: ${CASHEW_AUTH_RATE_LIMIT_MAX_PER_MINUTE:-30}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/v1/meta | grep -q '\"health\":\"ok\"'"]
       interval: 10s

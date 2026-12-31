@@ -26,7 +26,7 @@ public final class SyncDtos {
             @JsonProperty("client_protocol_version") @NotNull @Min(1) Integer clientProtocolVersion,
             @JsonProperty("client_version") @NotBlank String clientVersion,
             @JsonProperty("client_sync_epoch") @NotBlank String clientSyncEpoch,
-            @JsonProperty("known_ledger_ids") List<UUID> knownLedgerIds
+            @JsonProperty("known_ledger_ids") @Size(max = 500) List<UUID> knownLedgerIds
     ) {
     }
 
@@ -105,7 +105,9 @@ public final class SyncDtos {
     public record OpenSyncRoundRequest(
             @JsonProperty("instance_id") @NotNull UUID instanceId,
             @JsonProperty("sync_epoch") @NotBlank String syncEpoch,
-            @JsonProperty("ledger_ids") List<UUID> ledgerIds
+            @JsonProperty("ledger_ids") @Size(max = 500) List<UUID> ledgerIds,
+            @JsonProperty("user_since_seq") String userSinceSeq,
+            @JsonProperty("ledger_since_seqs") Map<UUID, String> ledgerSinceSeqs
     ) {
     }
 

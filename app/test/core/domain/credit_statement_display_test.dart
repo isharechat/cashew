@@ -56,19 +56,20 @@ void main() {
   });
 
   test(
-    'privacy hides statement amounts and warning starts three days before due',
+    'privacy hides statement amounts and warning starts seven days before due',
     () {
       expect(metrics().statementStatusText(maskAmounts: true), '06/25 应还 ****');
-      expect(metrics().isPaymentUrgent, isFalse);
-      expect(metrics(today: '2026-06-22').isPaymentUrgent, isTrue);
+      expect(metrics(today: '2026-06-17').isPaymentUrgent, isFalse);
+      expect(metrics(today: '2026-06-18').isPaymentUrgent, isTrue);
+      expect(metrics().isPaymentUrgent, isTrue);
       expect(metrics(today: '2026-06-26').isPaymentUrgent, isTrue);
     },
   );
 
   test(
-    'available limit includes overpayment and remains zero above the limit',
+    'available limit caps at credit limit on overpayment and remains zero above the limit',
     () {
-      expect(metrics(opening: 5000).availableCreditCent, 105000);
+      expect(metrics(opening: 5000).availableCreditCent, 100000);
       expect(metrics(opening: -150000).availableCreditCent, 0);
     },
   );

@@ -11,12 +11,14 @@ import com.cashew.meta.AppMetaRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -41,7 +43,7 @@ public class SyncHandshakeService {
         this.clock = clock;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public SyncDtos.SyncHandshakeResponse handshake(AuthenticatedUser actor, SyncDtos.SyncHandshakeRequest req) {
         AppMeta meta = appMetaRepository.getMeta();
         if (!meta.instanceId().equals(req.instanceId())) {
@@ -118,14 +120,15 @@ public class SyncHandshakeService {
             activeLedgerIds.add(entry.ledgerId());
         }
 
-        List<UUID> revokedLedgerIds = new ArrayList<>();
+        Set<UUID> revokedSet = new LinkedHashSet<>();
         if (req.knownLedgerIds() != null) {
             for (UUID knownId : req.knownLedgerIds()) {
-                if (knownId != null && !activeLedgerIds.contains(knownId) && !revokedLedgerIds.contains(knownId)) {
-                    revokedLedgerIds.add(knownId);
+                if (knownId != null && !activeLedgerIds.contains(knownId)) {
+                    revokedSet.add(knownId);
                 }
             }
         }
+        List<UUID> revokedLedgerIds = new ArrayList<>(revokedSet);
 
         return new SyncDtos.SyncHandshakeResponse(
                 meta.instanceId(),
@@ -142,23 +145,73 @@ public class SyncHandshakeService {
     }
 
     static boolean isClientVersionCompatible(String current, String minimum) {
-        int[] cur = parseSemver(current);
-        int[] min = parseSemver(minimum);
+        Semver cur = parseSemver(current);
+        Semver min = parseSemver(minimum);
         if (cur == null || min == null) {
             return false;
         }
-        for (int i = 0; i < 3; i++) {
-            if (cur[i] != min[i]) {
-                return cur[i] > min[i];
-            }
-        }
-        return true;
+        return cur.compareTo(min) >= 0;
     }
 
-    private static int[] parseSemver(String raw) {
+    private record Semver(int major, int minor, int patch, String[] prerelease) implements Comparable<Semver> {
+        @Override
+        public int compareTo(Semver o) {
+            if (major != o.major) return Integer.compare(major, o.major);
+            if (minor != o.minor) return Integer.compare(minor, o.minor);
+            if (patch != o.patch) return Integer.compare(patch, o.patch);
+            boolean thisPre = prerelease.length > 0;
+            boolean otherPre = o.prerelease.length > 0;
+            if (!thisPre && !otherPre) return 0;
+            if (!thisPre) return 1;  // 1.0.0 > 1.0.0-alpha
+            if (!otherPre) return -1; // 1.0.0-alpha < 1.0.0
+            int len = Math.min(prerelease.length, o.prerelease.length);
+            for (int i = 0; i < len; i++) {
+                String a = prerelease[i];
+                String b = o.prerelease[i];
+                if (a.equals(b)) continue;
+                boolean aNum = isDigits(a);
+                boolean bNum = isDigits(b);
+                if (aNum && bNum) {
+                    int cmp = Long.compare(Long.parseLong(a), Long.parseLong(b));
+                    if (cmp != 0) return cmp;
+                } else if (aNum != bNum) {
+                    return aNum ? -1 : 1; // numeric identifiers have lower precedence than non-numeric (SemVer 2.0)
+                } else {
+                    int cmp = a.compareTo(b);
+                    if (cmp != 0) return cmp;
+                }
+            }
+            return Integer.compare(prerelease.length, o.prerelease.length);
+        }
+    }
+
+    private static boolean isDigits(String s) {
+        if (s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return s.length() <= 18;
+    }
+
+    private static Semver parseSemver(String raw) {
         if (raw == null) return null;
-        String core = raw.trim().split("[-+]")[0];
-        String[] parts = core.split("\\.");
+        String trimmed = raw.trim();
+        int plusIdx = trimmed.indexOf('+');
+        if (plusIdx >= 0) trimmed = trimmed.substring(0, plusIdx);
+        String core = trimmed;
+        String[] prerelease = new String[0];
+        int dashIdx = trimmed.indexOf('-');
+        if (dashIdx >= 0) {
+            core = trimmed.substring(0, dashIdx);
+            String prePart = trimmed.substring(dashIdx + 1);
+            if (prePart.isEmpty()) return null;
+            prerelease = prePart.split("\\.", -1);
+            for (String id : prerelease) {
+                if (id.isEmpty()) return null;
+            }
+        }
+        String[] parts = core.split("\\.", -1);
         if (parts.length != 3) return null;
         int[] out = new int[3];
         for (int i = 0; i < 3; i++) {
@@ -169,7 +222,7 @@ public class SyncHandshakeService {
                 return null;
             }
         }
-        return out;
+        return new Semver(out[0], out[1], out[2], prerelease);
     }
 
     static long parseUint64(String raw, String fieldName) {

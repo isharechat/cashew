@@ -319,6 +319,16 @@ void main() {
       );
       expect(archived.archivedAt, isNotNull);
 
+      // 6b. Restore archived account -> clears archivedAt and enqueues unarchive outbox chained to archive
+      final restoredAccount = await repo1.restoreAccountOffline(
+        instanceId: instanceId,
+        userId: userId,
+        accountId: bankAcc.id,
+        mutationId: '33333333-3333-4333-8333-333333333310',
+        nowIso: '2026-03-10T09:06:30+08:00',
+      );
+      expect(restoredAccount.archivedAt, isNull);
+
       // 7. Unreferenced zeroAcc can be soft-deleted and its name reused
       await repo1.deleteAccountOffline(
         instanceId: instanceId,
@@ -354,7 +364,7 @@ void main() {
       expect(restored.map((a) => a.name), containsAll(['招行主卡', '零钱现金']));
 
       final outbox = await repo2.listPendingAccountOutbox(instanceId, userId);
-      expect(outbox, hasLength(7));
+      expect(outbox, hasLength(8));
       final updateOutbox = outbox.firstWhere(
         (m) => m.mutationId == '33333333-3333-4333-8333-333333333304',
       );
@@ -363,6 +373,14 @@ void main() {
       ]);
       expect(updateOutbox.scope, 'user');
       expect(updateOutbox.entityType, 'account');
+
+      final restoreOutbox = outbox.firstWhere(
+        (m) => m.mutationId == '33333333-3333-4333-8333-333333333310',
+      );
+      expect(restoreOutbox.operation, 'unarchive');
+      expect(jsonDecode(restoreOutbox.dependsOnJson), [
+        '33333333-3333-4333-8333-333333333307',
+      ]);
 
       expect(await db2.runForeignKeyCheck(), isEmpty);
       await db2.close();

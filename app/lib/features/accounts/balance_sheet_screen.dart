@@ -6,6 +6,7 @@ import '../../core/storage/storage.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
+import '../shell/pull_to_refresh_sync.dart';
 
 class BalanceSheetScreen extends StatefulWidget {
   const BalanceSheetScreen({super.key, required this.controller});
@@ -81,30 +82,34 @@ class _BalanceSheetScreenState extends State<BalanceSheetScreen> {
           tooltip: '筛选日期范围',
           onTap: () => _pickRange(start, end),
         ),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-          children: [
-            Center(
-              child: TextButton.icon(
-                key: const Key('balance_sheet_month'),
-                onPressed: () => _pickMonth(month),
-                icon: Icon(
-                  Icons.calendar_today_outlined,
-                  color: colors.ink2,
-                  size: 16,
-                ),
-                label: Text(
-                  _customRange == null
-                      ? '${month.year}年${month.month}月'
-                      : '$start 至 $end',
-                  textAlign: TextAlign.center,
-                  style: CashewTypography.body(color: colors.ink2),
+        child: CashewPullToRefresh(
+          controller: _controller,
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+            children: [
+              Center(
+                child: TextButton.icon(
+                  key: const Key('balance_sheet_month'),
+                  onPressed: () => _pickMonth(month),
+                  icon: Icon(
+                    Icons.calendar_today_outlined,
+                    color: colors.ink2,
+                    size: 16,
+                  ),
+                  label: Text(
+                    _customRange == null
+                        ? '${month.year}年${month.month}月'
+                        : '$start 至 $end',
+                    textAlign: TextAlign.center,
+                    style: CashewTypography.body(color: colors.ink2),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 8),
-            ..._report(context, start, end),
-          ],
+              const SizedBox(height: 8),
+              ..._report(context, start, end),
+            ],
+          ),
         ),
       );
     },

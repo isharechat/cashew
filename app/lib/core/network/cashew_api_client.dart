@@ -62,6 +62,8 @@ class CashewApiClient {
     }
   }
 
+  static String _seg(String raw) => Uri.encodeComponent(raw);
+
   /// Normalizes a user-supplied server URL (strips trailing slashes, enforces http/https).
   static String normalizeBaseUrl(String raw) {
     final trimmed = raw.trim();
@@ -75,16 +77,20 @@ class CashewApiClient {
     if (uri == null ||
         !uri.hasScheme ||
         (uri.scheme != 'http' && uri.scheme != 'https') ||
-        uri.host.isEmpty) {
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment) {
       throw const CashewApiException(
         kind: CashewApiErrorKind.invalidUrl,
-        message: '服务器地址格式无效，请使用 http:// 或 https:// 开头',
+        message: '服务器地址格式无效，请使用不含认证信息、查询参数或锚点的 http:// 或 https:// 地址',
       );
     }
     return trimmed.replaceFirst(RegExp(r'/+$'), '');
   }
 
-  /// Returns `true` when [current] >= [minimum] using semantic version tuples.
+  /// Returns `true` when [current] >= [minimum] using SemVer 2.0 ordering
+  /// (including prerelease identifiers such as `1.0.0-alpha.1 < 1.0.0`).
   static bool isClientVersionCompatible(String current, String minimum) {
     final cur = _parseSemver(current);
     final min = _parseSemver(minimum);
@@ -92,16 +98,38 @@ class CashewApiClient {
       return false;
     }
     for (var i = 0; i < 3; i++) {
-      if (cur[i] != min[i]) {
-        return cur[i] > min[i];
+      if (cur.core[i] != min.core[i]) {
+        return cur.core[i] > min.core[i];
       }
     }
-    return true;
+    if (cur.prerelease.isEmpty && min.prerelease.isEmpty) return true;
+    if (cur.prerelease.isEmpty) return true; // stable > prerelease
+    if (min.prerelease.isEmpty) return false; // prerelease < stable
+    final common = cur.prerelease.length < min.prerelease.length
+        ? cur.prerelease.length
+        : min.prerelease.length;
+    for (var i = 0; i < common; i++) {
+      final a = cur.prerelease[i];
+      final b = min.prerelease[i];
+      if (a == b) continue;
+      final aNum = int.tryParse(a);
+      final bNum = int.tryParse(b);
+      if (aNum != null && bNum != null) return aNum > bNum;
+      if (aNum != null) return false; // numeric < alphanumeric
+      if (bNum != null) return true;
+      return a.compareTo(b) > 0;
+    }
+    return cur.prerelease.length >= min.prerelease.length;
   }
 
-  static List<int>? _parseSemver(String raw) {
-    final core = raw.trim().split('-').first.split('+').first;
-    final parts = core.split('.');
+  static ({List<int> core, List<String> prerelease})? _parseSemver(String raw) {
+    final withoutBuild = raw.trim().split('+').first;
+    final dashIdx = withoutBuild.indexOf('-');
+    final coreStr = dashIdx >= 0
+        ? withoutBuild.substring(0, dashIdx)
+        : withoutBuild;
+    final preStr = dashIdx >= 0 ? withoutBuild.substring(dashIdx + 1) : '';
+    final parts = coreStr.split('.');
     if (parts.length != 3) return null;
     final nums = <int>[];
     for (final p in parts) {
@@ -109,7 +137,9 @@ class CashewApiClient {
       if (n == null || n < 0) return null;
       nums.add(n);
     }
-    return nums;
+    final pre = preStr.isEmpty ? const <String>[] : preStr.split('.');
+    if (pre.any((id) => id.isEmpty)) return null;
+    return (core: nums, prerelease: pre);
   }
 
   /// Calls `GET /api/v1/meta` and validates protocol + minimum client version compatibility.
@@ -303,7 +333,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'POST',
       uri: Uri.parse(
-        '$baseUrl/api/v1/admin/registration-invites/$inviteId/revoke',
+        '$baseUrl/api/v1/admin/registration-invites/${_seg(inviteId)}/revoke',
       ),
       accessToken: accessToken,
       body: const <String, dynamic>{},
@@ -341,7 +371,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'GET',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/categories'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/categories'),
       accessToken: accessToken,
     );
     return _parsePayload(() {
@@ -382,7 +412,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'PATCH',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}'),
       accessToken: accessToken,
       body: request.toJson(),
     );
@@ -399,7 +429,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/hide'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/hide'),
       accessToken: accessToken,
       body: request.toJson(),
     );
@@ -416,7 +446,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/categories'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/categories'),
       accessToken: accessToken,
       body: body,
     );
@@ -435,7 +465,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'PATCH',
       uri: Uri.parse(
-        '$baseUrl/api/v1/ledgers/$ledgerId/categories/$categoryId',
+        '$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/categories/${_seg(categoryId)}',
       ),
       accessToken: accessToken,
       body: body,
@@ -455,7 +485,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'DELETE',
       uri: Uri.parse(
-        '$baseUrl/api/v1/ledgers/$ledgerId/categories/$categoryId',
+        '$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/categories/${_seg(categoryId)}',
       ),
       accessToken: accessToken,
       body: body,
@@ -475,7 +505,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'POST',
       uri: Uri.parse(
-        '$baseUrl/api/v1/ledgers/$ledgerId/categories/$categoryId/archive',
+        '$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/categories/${_seg(categoryId)}/archive',
       ),
       accessToken: accessToken,
       body: body,
@@ -491,7 +521,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'GET',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/members'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/members'),
       accessToken: accessToken,
     );
     return _parsePayload(() => LedgerMemberListResponse.fromJson(json));
@@ -505,7 +535,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'GET',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/accounts'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/accounts'),
       accessToken: accessToken,
     );
     return _parsePayload(() => LedgerBoundAccountListResponse.fromJson(json));
@@ -520,7 +550,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/accounts'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/accounts'),
       accessToken: accessToken,
       body: req.toJson(),
     );
@@ -540,7 +570,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'POST',
       uri: Uri.parse(
-        '$baseUrl/api/v1/ledgers/$ledgerId/accounts/$accountId/unbind',
+        '$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/accounts/${_seg(accountId)}/unbind',
       ),
       accessToken: accessToken,
       body: req.toJson(),
@@ -558,7 +588,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'GET',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/invites'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/invites'),
       accessToken: accessToken,
     );
     return _parsePayload(() {
@@ -582,7 +612,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/invites'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/invites'),
       accessToken: accessToken,
       body: request.toJson(),
     );
@@ -600,7 +630,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'POST',
       uri: Uri.parse(
-        '$baseUrl/api/v1/ledgers/$ledgerId/invites/$inviteId/revoke',
+        '$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/invites/${_seg(inviteId)}/revoke',
       ),
       accessToken: accessToken,
       body: request.toJson(),
@@ -636,7 +666,13 @@ class CashewApiClient {
     String ledgerId,
     String userId,
     StandardLedgerCommandBase request,
-  ) => _exit(url, token, ledgerId, 'members/$userId/remove', request.toJson());
+  ) => _exit(
+    url,
+    token,
+    ledgerId,
+    'members/${_seg(userId)}/remove',
+    request.toJson(),
+  );
 
   Future<LedgerExitSummary> deleteLedger(
     String url,
@@ -655,7 +691,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'POST',
       uri: Uri.parse(
-        '${normalizeBaseUrl(url)}/api/v1/ledgers/$ledgerId/$action',
+        '${normalizeBaseUrl(url)}/api/v1/ledgers/${_seg(ledgerId)}/$action',
       ),
       accessToken: token,
       body: body,
@@ -675,7 +711,7 @@ class CashewApiClient {
     final json = await _sendJson(
       method: 'POST',
       uri: Uri.parse(
-        '${normalizeBaseUrl(url)}/api/v1/ledgers/$ledgerId/transfer-ownership',
+        '${normalizeBaseUrl(url)}/api/v1/ledgers/${_seg(ledgerId)}/transfer-ownership',
       ),
       accessToken: token,
       body: {...request.toJson(), 'new_owner_user_id': newOwnerId},
@@ -729,7 +765,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'PATCH',
-      uri: Uri.parse('$baseUrl/api/v1/accounts/$accountId'),
+      uri: Uri.parse('$baseUrl/api/v1/accounts/${_seg(accountId)}'),
       accessToken: accessToken,
       body: body,
     );
@@ -745,7 +781,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/accounts/$accountId/archive'),
+      uri: Uri.parse('$baseUrl/api/v1/accounts/${_seg(accountId)}/archive'),
       accessToken: accessToken,
       body: body,
     );
@@ -761,7 +797,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'DELETE',
-      uri: Uri.parse('$baseUrl/api/v1/accounts/$accountId'),
+      uri: Uri.parse('$baseUrl/api/v1/accounts/${_seg(accountId)}'),
       accessToken: accessToken,
       body: body,
     );
@@ -776,7 +812,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'GET',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/transactions'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/transactions'),
       accessToken: accessToken,
     );
     return _parsePayload(() {
@@ -820,7 +856,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'PATCH',
-      uri: Uri.parse('$baseUrl/api/v1/transactions/$transactionId'),
+      uri: Uri.parse('$baseUrl/api/v1/transactions/${_seg(transactionId)}'),
       accessToken: accessToken,
       body: body,
     );
@@ -841,7 +877,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'DELETE',
-      uri: Uri.parse('$baseUrl/api/v1/transactions/$transactionId'),
+      uri: Uri.parse('$baseUrl/api/v1/transactions/${_seg(transactionId)}'),
       accessToken: accessToken,
       body: body,
     );
@@ -904,6 +940,8 @@ class CashewApiClient {
     required String instanceId,
     required String syncEpoch,
     List<String>? ledgerIds,
+    String? userSinceSeq,
+    Map<String, String>? ledgerSinceSeqs,
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
@@ -914,6 +952,8 @@ class CashewApiClient {
         'instance_id': instanceId,
         'sync_epoch': syncEpoch,
         'ledger_ids': ?ledgerIds,
+        'user_since_seq': ?userSinceSeq,
+        'ledger_since_seqs': ?ledgerSinceSeqs,
       },
     );
     return _parsePayload(() => SyncRoundResponse.fromJson(json));
@@ -992,7 +1032,7 @@ class CashewApiClient {
     return _sendJson(
       method: 'POST',
       uri: Uri.parse(
-        '$baseUrl/api/v1/ledgers/$ledgerId/clear-transactions/preview',
+        '$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/clear-transactions/preview',
       ),
       accessToken: accessToken,
       body: const {},
@@ -1012,7 +1052,9 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     return _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/clear-transactions'),
+      uri: Uri.parse(
+        '$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/clear-transactions',
+      ),
       accessToken: accessToken,
       body: {
         'command_id': commandId,
@@ -1033,7 +1075,9 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     return _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$sourceLedgerId/migrate/preview'),
+      uri: Uri.parse(
+        '$baseUrl/api/v1/ledgers/${_seg(sourceLedgerId)}/migrate/preview',
+      ),
       accessToken: accessToken,
       body: {'target_ledger_id': targetLedgerId},
     );
@@ -1057,7 +1101,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     return _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/ledgers/$sourceLedgerId/migrate'),
+      uri: Uri.parse('$baseUrl/api/v1/ledgers/${_seg(sourceLedgerId)}/migrate'),
       accessToken: accessToken,
       body: {
         'command_id': commandId,
@@ -1089,7 +1133,9 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final json = await _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/accounts/$accountId/credit-card-split'),
+      uri: Uri.parse(
+        '$baseUrl/api/v1/accounts/${_seg(accountId)}/credit-card-split',
+      ),
       accessToken: accessToken,
       body: {
         'command_id': commandId,
@@ -1120,7 +1166,7 @@ class CashewApiClient {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     return _sendJson(
       method: 'POST',
-      uri: Uri.parse('$baseUrl/api/v1/accounts/$accountId/adjustments'),
+      uri: Uri.parse('$baseUrl/api/v1/accounts/${_seg(accountId)}/adjustments'),
       accessToken: accessToken,
       body: {
         'id': id,
@@ -1150,7 +1196,7 @@ class CashewApiClient {
     return _sendJson(
       method: 'DELETE',
       uri: Uri.parse(
-        '$baseUrl/api/v1/accounts/$accountId/adjustments/$adjustmentId',
+        '$baseUrl/api/v1/accounts/${_seg(accountId)}/adjustments/${_seg(adjustmentId)}',
       ),
       accessToken: accessToken,
       body: {
@@ -1170,7 +1216,7 @@ class CashewApiClient {
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final uri = ledgerId != null
-        ? Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/csv/precheck')
+        ? Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/csv/precheck')
         : Uri.parse('$baseUrl/api/v1/personal/transfers/csv/precheck');
     return _sendMultipartCsv(
       uri: uri,
@@ -1196,7 +1242,7 @@ class CashewApiClient {
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final uri = ledgerId != null
-        ? Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/csv/import')
+        ? Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/csv/import')
         : Uri.parse('$baseUrl/api/v1/personal/transfers/csv/import');
     return _sendMultipartCsv(
       uri: uri,
@@ -1233,18 +1279,17 @@ class CashewApiClient {
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final uri = ledgerId != null
-        ? Uri.parse('$baseUrl/api/v1/ledgers/$ledgerId/csv/export')
+        ? Uri.parse('$baseUrl/api/v1/ledgers/${_seg(ledgerId)}/csv/export')
         : Uri.parse('$baseUrl/api/v1/personal/transfers/csv/export');
-    final headers = <String, String>{
-      'accept': 'text/csv',
-      'authorization': 'Bearer $accessToken',
-    };
+    final request = http.Request('GET', uri)
+      ..followRedirects = false
+      ..headers['accept'] = 'text/csv'
+      ..headers['authorization'] = 'Bearer $accessToken';
 
     http.Response response;
     try {
-      response = await _httpClient
-          .get(uri, headers: headers)
-          .timeout(requestTimeout);
+      final streamed = await _httpClient.send(request).timeout(requestTimeout);
+      response = await http.Response.fromStream(streamed);
     } on TimeoutException {
       throw const CashewApiException(
         kind: CashewApiErrorKind.networkUnreachable,
@@ -1262,10 +1307,19 @@ class CashewApiClient {
       );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      final decodedText = utf8.decode(response.bodyBytes, allowMalformed: true);
+      ErrorResponse? parsedError;
+      try {
+        final map = jsonDecode(decodedText);
+        if (map is Map<dynamic, dynamic>) {
+          parsedError = ErrorResponse.fromJson(Map<String, dynamic>.from(map));
+        }
+      } catch (_) {}
       throw CashewApiException(
         kind: CashewApiErrorKind.httpError,
         statusCode: response.statusCode,
-        message: '服务端导出失败（HTTP ${response.statusCode}）',
+        errorResponse: parsedError,
+        message: parsedError?.message ?? '服务端导出失败（HTTP ${response.statusCode}）',
       );
     }
     return _parsePayload(() => utf8.decode(response.bodyBytes));
@@ -1278,6 +1332,7 @@ class CashewApiClient {
     Map<String, String> fields = const {},
   }) async {
     final req = http.MultipartRequest('POST', uri)
+      ..followRedirects = false
       ..headers['authorization'] = 'Bearer $accessToken'
       ..headers['accept'] = 'application/json'
       ..fields.addAll(fields)
@@ -1345,34 +1400,27 @@ class CashewApiClient {
     String? accessToken,
     Map<String, dynamic>? body,
   }) async {
-    final headers = <String, String>{
-      'accept': 'application/json',
-      if (body != null) 'content-type': 'application/json; charset=utf-8',
-      if (accessToken != null) 'authorization': 'Bearer $accessToken',
-    };
+    if (method != 'GET' &&
+        method != 'POST' &&
+        method != 'PATCH' &&
+        method != 'DELETE') {
+      throw UnsupportedError('Unsupported HTTP method: $method');
+    }
+    final request = http.Request(method, uri)
+      ..followRedirects = false
+      ..headers['accept'] = 'application/json';
+    if (accessToken != null) {
+      request.headers['authorization'] = 'Bearer $accessToken';
+    }
+    if (body != null) {
+      request.headers['content-type'] = 'application/json; charset=utf-8';
+      request.body = jsonEncode(body);
+    }
 
     http.Response response;
     try {
-      final future = switch (method) {
-        'GET' => _httpClient.get(uri, headers: headers),
-        'POST' => _httpClient.post(
-          uri,
-          headers: headers,
-          body: body == null ? null : jsonEncode(body),
-        ),
-        'PATCH' => _httpClient.patch(
-          uri,
-          headers: headers,
-          body: body == null ? null : jsonEncode(body),
-        ),
-        'DELETE' => _httpClient.delete(
-          uri,
-          headers: headers,
-          body: body == null ? null : jsonEncode(body),
-        ),
-        _ => throw UnsupportedError('Unsupported HTTP method: $method'),
-      };
-      response = await future.timeout(requestTimeout);
+      final streamed = await _httpClient.send(request).timeout(requestTimeout);
+      response = await http.Response.fromStream(streamed);
     } on TimeoutException {
       throw const CashewApiException(
         kind: CashewApiErrorKind.networkUnreachable,
