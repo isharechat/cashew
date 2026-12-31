@@ -88,6 +88,14 @@ public class LedgerAccountService {
 
     @Transactional(readOnly = true)
     public List<LedgerBoundAccountDto> listBoundAccountsInternal(UUID ledgerId, UUID viewerUserId) {
+        return listBoundAccountsInternal(db, ledgerId, viewerUserId);
+    }
+
+    /**
+     * Transaction-participating variant used by sync round materialization with a
+     * caller-owned connection/JdbcClient (no nested transaction proxy).
+     */
+    public List<LedgerBoundAccountDto> listBoundAccountsInternal(JdbcClient client, UUID ledgerId, UUID viewerUserId) {
         LocalDate today = LocalDate.ofInstant(clock.instant(), TimeFormatters.BIZ_ZONE);
         record BoundRow(
                 UUID ledgerId,
@@ -106,7 +114,7 @@ public class LedgerAccountService {
                 Long creditLimitCent,
                 Instant archivedAt
         ) {}
-        List<BoundRow> rows = db.sql("""
+        List<BoundRow> rows = client.sql("""
                         SELECT la.ledger_id, la.account_id, a.user_id AS owner_user_id,
                                u.nickname AS owner_nickname, la.bound_by_user_id, la.created_at,
                                a.account_group, a.sub_type, a.icon_key, a.name, a.note,
@@ -157,7 +165,7 @@ public class LedgerAccountService {
         Date sqlToday = Date.valueOf(today);
 
         Map<UUID, BigDecimal> txDeltas = new HashMap<>();
-        db.sql("""
+        client.sql("""
                         SELECT a.id AS account_id,
                                COALESCE(SUM(CASE
                                    WHEN t.type = 'expense' AND t.account_id = a.id THEN -t.amount_cent
@@ -183,7 +191,7 @@ public class LedgerAccountService {
                 .forEach(e -> txDeltas.put(e.getKey(), e.getValue()));
 
         Map<UUID, BigDecimal> adjDeltas = new HashMap<>();
-        db.sql("""
+        client.sql("""
                         SELECT a.id AS account_id,
                                COALESCE(SUM(adj.delta_cent), 0) AS delta
                         FROM accounts a
