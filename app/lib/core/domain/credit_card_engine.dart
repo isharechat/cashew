@@ -146,7 +146,7 @@ class CreditCardDerivedMetrics {
   String? get statusBadgeText => statementStatusText();
 
   String? statementStatusText({bool maskAmounts = false}) {
-    if (isPendingSplit) return '资料不足';
+    if (isPendingSplit) return '待确认本期已出账';
     if (!hasCycleConfig || dueDate == null || statementDueCent == null) {
       return isOverLimit ? '已超额' : (overpaymentCent > 0 ? '溢缴' : null);
     }

@@ -455,8 +455,17 @@ public class SyncPushService {
                             "Account name already exists: " + name);
                 }
 
-                String debtBaselineState = AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(accountGroup)
-                        ? (openingBalanceCent < 0L ? "pending_split" : "confirmed") : null;
+                AccountService.OpeningSplit requestedSplit = AccountService.requestedOpeningSplit(accountGroup,
+                        openingBalanceCent, optInt(p, "statement_day"),
+                        p.has("opening_billed_debt_cent") && !p.get("opening_billed_debt_cent").isNull()
+                                ? optLong(p, "opening_billed_debt_cent") : null,
+                        optLocalDate(p, "baseline_statement_date"),
+                        LocalDate.ofInstant(now, TimeFormatters.BIZ_ZONE));
+                AccountService.OpeningSplit split = requestedSplit != null ? requestedSplit
+                        : new AccountService.OpeningSplit(
+                                AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(accountGroup)
+                                        ? (openingBalanceCent < 0L ? "pending_split" : "confirmed") : null,
+                                null, null);
                 Integer reqSort = optInt(p, "sort");
                 int sort = reqSort != null ? reqSort : 0;
 
@@ -479,9 +488,7 @@ public class SyncPushService {
                         optDueRuleType(p),
                         optDueRuleValue(p),
                         exactToken(p, "statement_day_inclusion"),
-                        debtBaselineState,
-                        null,
-                        null,
+                        split.state(), split.date(), split.billedCent(),
                         null,
                         now,
                         now,
@@ -528,6 +535,23 @@ public class SyncPushService {
                     throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
                             "Archived account cannot modify opening balance or effective date");
                 }
+                // Before any bookkeeping record exists the opening amount is still initialization input; the
+                // balance version guard catches a concurrent first transaction (which never bumps last_seq).
+                if (p.has("initialization_only") && p.get("initialization_only").asBoolean(false)
+                        && (openingChanged || !Objects.equals(existing.openingEffectiveDate(), newEffDate))) {
+                    String expectedRaw = exactToken(p, "expected_account_balance_version");
+                    boolean blocked = referenceInspector.hasActiveBookkeepingRecords(existing.id())
+                            || (expectedRaw != null
+                                && SyncHandshakeService.parseUint64(expectedRaw, "expected_account_balance_version")
+                                    != existing.accountBalanceVersion());
+                    if (blocked) {
+                        throw new ConflictReceiptException(new SyncDtos.SyncPushReceiptItem(
+                                item.mutationId(), item.entityType(), item.entityId(), "conflict",
+                                null, null, ErrorCode.ACCOUNT_BALANCE_VERSION_MISMATCH,
+                                "Account already has bookkeeping records or its balance baseline changed",
+                                false, false, objectMapper.valueToTree(AccountService.toDto(existing))));
+                    }
+                }
                 if (newEffDate != null) {
                     Optional<LocalDate> earliest = referenceInspector.findEarliestActiveEffectiveDate(existing.id());
                     if (earliest.isPresent() && newEffDate.isAfter(earliest.get())) {
@@ -547,7 +571,14 @@ public class SyncPushService {
                 Integer statementDay = p.has("statement_day") ? optInt(p, "statement_day") : existing.statementDay();
                 String inclusion = p.has("statement_day_inclusion") ? exactToken(p, "statement_day_inclusion")
                         : existing.statementDayInclusion();
-                var split = AccountService.openingSplit(existing, newOpening, newEffDate, statementDay, inclusion);
+                AccountService.OpeningSplit requestedSplit = AccountService.requestedOpeningSplit(
+                        existing.accountGroup(), newOpening, statementDay,
+                        p.has("opening_billed_debt_cent") && !p.get("opening_billed_debt_cent").isNull()
+                                ? optLong(p, "opening_billed_debt_cent") : null,
+                        optLocalDate(p, "baseline_statement_date"),
+                        LocalDate.ofInstant(now, TimeFormatters.BIZ_ZONE));
+                var split = requestedSplit != null ? requestedSplit
+                        : AccountService.openingSplit(existing, newOpening, newEffDate, statementDay, inclusion);
                 Integer reqSort = optInt(p, "sort");
                 int sort = reqSort != null ? reqSort : existing.sort();
 

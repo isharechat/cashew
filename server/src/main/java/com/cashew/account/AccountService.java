@@ -117,10 +117,17 @@ public class AccountService {
                         effectiveDate = req.openingEffectiveDate() != null ? req.openingEffectiveDate() : serverToday;
                     }
 
-                    String debtBaselineState = null;
-                    if (AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(req.accountGroup())) {
-                        debtBaselineState = openingBalanceCent < 0L ? "pending_split" : "confirmed";
-                    }
+                    // §5.3: the first-statement billed portion is part of the account initialization facts, so it can be
+                    // supplied at creation instead of forcing a separate online split command.
+                    OpeningSplit requestedSplit = requestedOpeningSplit(req.accountGroup(), openingBalanceCent,
+                            req.statementDay(), req.openingBilledDebtCent(),
+                            req.baselineStatementDate(), serverToday);
+                    OpeningSplit split = requestedSplit != null ? requestedSplit
+                            : new OpeningSplit(
+                                    AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(req.accountGroup())
+                                            ? (openingBalanceCent < 0L ? "pending_split" : "confirmed")
+                                            : null,
+                                    null, null);
 
                     if (accountRepository.existsActiveName(userId, trimmedName, null)) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_NAME_CONFLICT,
@@ -146,9 +153,7 @@ public class AccountService {
                             req.dueDayRule() == null ? null : req.dueDayRule().ruleType(),
                             req.dueDayRule() == null ? null : req.dueDayRule().value(),
                             req.statementDayInclusion(),
-                            debtBaselineState,
-                            null,
-                            null,
+                            split.state(), split.date(), split.billedCent(),
                             null,
                             now,
                             now,
@@ -247,6 +252,22 @@ public class AccountService {
                                 "Archived account cannot modify opening balance or effective date");
                     }
 
+                    // Before any bookkeeping record exists, changing the opening amount is still an account
+                    // initialization edit. Guard it with the balance version because bookkeeping bumps
+                    // account_balance_version but not accounts.last_seq.
+                    Long expectedBalanceVersion = req.expectedAccountBalanceVersion() == null ? null
+                            : parseUint64(req.expectedAccountBalanceVersion(), "expected_account_balance_version");
+                    if (Boolean.TRUE.equals(req.initializationOnly())
+                            && (openingBalanceChanged || effectiveDateChanged)) {
+                        boolean blocked = referenceInspector.hasActiveBookkeepingRecords(accountId)
+                                || (expectedBalanceVersion != null
+                                    && expectedBalanceVersion != existing.accountBalanceVersion());
+                        if (blocked) {
+                            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_BALANCE_VERSION_MISMATCH,
+                                    "Account already has bookkeeping records or its balance baseline changed");
+                        }
+                    }
+
                     if (newEffectiveDate != null) {
                         Optional<LocalDate> earliest = referenceInspector.findEarliestActiveEffectiveDate(accountId);
                         if (earliest.isPresent() && newEffectiveDate.isAfter(earliest.get())) {
@@ -269,8 +290,13 @@ public class AccountService {
                             ? existing.accountBalanceVersion() + 1L
                             : existing.accountBalanceVersion();
 
-                    var split = openingSplit(existing, newOpeningBalanceCent, newEffectiveDate,
-                            req.statementDay(), req.statementDayInclusion());
+                    OpeningSplit requestedSplit = requestedOpeningSplit(existing.accountGroup(), newOpeningBalanceCent,
+                            req.statementDay(), req.openingBilledDebtCent(),
+                            req.baselineStatementDate(),
+                            LocalDate.ofInstant(clock.instant(), TimeFormatters.BIZ_ZONE));
+                    var split = requestedSplit != null ? requestedSplit
+                            : openingSplit(existing, newOpeningBalanceCent, newEffectiveDate,
+                                    req.statementDay(), req.statementDayInclusion());
 
                     AccountRecord updated = new AccountRecord(
                             existing.id(),
@@ -694,18 +720,84 @@ public class AccountService {
 
     public record OpeningSplit(String state, LocalDate date, Long billedCent) {}
 
+    /**
+     * Resolves an explicitly requested credit-card opening baseline (`opening_billed_debt_cent` / `baseline_statement_date`).
+     * Returns null when the caller did not supply a billed debt, so callers fall back to the derived split.
+     */
+    public static OpeningSplit requestedOpeningSplit(
+            String accountGroup,
+            long opening,
+            Integer statementDay,
+            Long requestedBilled,
+            LocalDate requestedBaseline,
+            LocalDate today
+    ) {
+        if (!AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(accountGroup)) {
+            if (requestedBilled != null || requestedBaseline != null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "opening_billed_debt_cent / baseline_statement_date are only allowed for credit accounts");
+            }
+            return null;
+        }
+        if (requestedBilled == null) {
+            if (requestedBaseline != null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "baseline_statement_date requires opening_billed_debt_cent");
+            }
+            return null;
+        }
+        long maxDebt = Math.max(0L, -opening);
+        if (requestedBilled < 0 || requestedBilled > maxDebt) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_OPENING_BILLED_DEBT,
+                    "opening_billed_debt_cent must be between 0 and " + maxDebt);
+        }
+        if (opening >= 0L) {
+            return new OpeningSplit("confirmed", null, null);
+        }
+        LocalDate baseline = requestedBaseline != null ? requestedBaseline
+                : (statementDay == null ? null : latestStatementDateOnOrBefore(today, statementDay));
+        if (statementDay != null && baseline != null) {
+            int expectedDay = Math.min(statementDay, baseline.lengthOfMonth());
+            if (baseline.getDayOfMonth() != expectedDay) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "baseline_statement_date day must match account statement_day (" + expectedDay + ")");
+            }
+        }
+        return new OpeningSplit("confirmed", baseline, requestedBilled);
+    }
+
+    /** Latest statement date on or before {@code asOf}; short months clamp to the month end. */
+    public static LocalDate latestStatementDateOnOrBefore(LocalDate asOf, int statementDay) {
+        LocalDate thisMonth = asOf.withDayOfMonth(Math.min(statementDay, asOf.lengthOfMonth()));
+        if (!thisMonth.isAfter(asOf)) {
+            return thisMonth;
+        }
+        LocalDate prevMonth = asOf.minusMonths(1);
+        return prevMonth.withDayOfMonth(Math.min(statementDay, prevMonth.lengthOfMonth()));
+    }
+
     /** A split is valid only for the opening facts and statement boundary reviewed by the user. */
     public static OpeningSplit openingSplit(AccountRecord old, long opening, LocalDate effective,
                                              Integer statementDay, String inclusion) {
         if (!AccountGroupSubTypeCatalog.GROUP_CREDIT.equals(old.accountGroup())) {
             return new OpeningSplit(null, null, null);
         }
-        if (opening != old.openingBalanceCent() || !Objects.equals(effective, old.openingEffectiveDate())
+        boolean boundaryChanged = !Objects.equals(effective, old.openingEffectiveDate())
                 || !Objects.equals(statementDay, old.statementDay())
-                || !Objects.equals(inclusion, old.statementDayInclusion())) {
+                || !Objects.equals(inclusion, old.statementDayInclusion());
+        if (boundaryChanged) {
             return new OpeningSplit(opening < 0 ? "pending_split" : "confirmed", null, null);
         }
-        return new OpeningSplit(old.debtBaselineState(), old.baselineStatementDate(), old.openingBilledDebtCent());
+        if (opening == old.openingBalanceCent()) {
+            return new OpeningSplit(old.debtBaselineState(), old.baselineStatementDate(), old.openingBilledDebtCent());
+        }
+        // Only the opening amount moved: keep the confirmed first-statement baseline while the new debt still covers it.
+        if ("confirmed".equals(old.debtBaselineState())
+                && old.openingBilledDebtCent() != null
+                && old.openingBilledDebtCent() <= Math.max(0L, -opening)) {
+            return new OpeningSplit("confirmed", old.baselineStatementDate(), old.openingBilledDebtCent());
+        }
+        return new OpeningSplit(opening < 0 ? "pending_split" : "confirmed", null, null);
     }
 
     public static void validateCreditCardFields(AccountRecord account) {

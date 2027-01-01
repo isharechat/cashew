@@ -4482,6 +4482,15 @@ components:
           oneOf:
             - $ref: "#/components/schemas/StatementDayInclusion"
             - type: "null"
+        opening_billed_debt_cent:
+          oneOf:
+            - $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+            - type: "null"
+          description: Optional credit-card first-statement billed debt; 0..max(0, -opening_balance_cent)
+        baseline_statement_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
 
     UpdateAccountRequest:
       type: object
@@ -4542,6 +4551,23 @@ components:
           oneOf:
             - $ref: "#/components/schemas/StatementDayInclusion"
             - type: "null"
+        opening_billed_debt_cent:
+          oneOf:
+            - $ref: "#/components/schemas/NonNegativeSingleAmountCent"
+            - type: "null"
+          description: Optional credit-card first-statement billed debt; 0..max(0, -opening_balance_cent)
+        baseline_statement_date:
+          oneOf:
+            - $ref: "#/components/schemas/BizDate"
+            - type: "null"
+        initialization_only:
+          type: ["boolean", "null"]
+          description: True when the caller edits an account that has no bookkeeping record yet
+        expected_account_balance_version:
+          oneOf:
+            - $ref: "#/components/schemas/Uint64String"
+            - type: "null"
+          description: Balance version observed before the initialization edit
 
     ConfirmCreditCardSplitRequest:
       type: object

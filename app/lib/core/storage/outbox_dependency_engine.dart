@@ -283,6 +283,13 @@ class OutboxDependencyEngine {
           // Preserve `create` semantics (no base_seq needed for a coalesced create).
           if (existingPending.operation == 'create') {
             mergedPayload.remove('base_seq');
+            mergedPayload.remove('initialization_only');
+            mergedPayload.remove('expected_account_balance_version');
+          } else if (prevMap is Map &&
+              prevMap.containsKey('expected_account_balance_version')) {
+            // The local balance version bumps on every edit; keep the first synced baseline.
+            mergedPayload['expected_account_balance_version'] =
+                prevMap['expected_account_balance_version'];
           }
 
           final mergedDeps = <String>{
