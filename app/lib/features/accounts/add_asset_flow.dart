@@ -243,9 +243,7 @@ class _AddAssetSelectBankSheetState extends State<AddAssetSelectBankSheet> {
       for (final category in AccountCatalog.bankCategories)
         (
           category,
-          banks
-              .where((b) => b.category == category)
-              .toList(growable: false),
+          banks.where((b) => b.category == category).toList(growable: false),
         ),
     ].where((g) => g.$2.isNotEmpty).toList(growable: false);
     final maxH = MediaQuery.sizeOf(context).height * 0.86;
@@ -433,8 +431,9 @@ class _AddAssetSelectPlatformSheetState
     final colors = context.cashewColors;
     final platforms = AccountCatalog.searchPlatforms(widget.subType, _query);
     final grouped = [
-      for (final category
-          in AccountCatalog.platformCategoriesForSubType(widget.subType))
+      for (final category in AccountCatalog.platformCategoriesForSubType(
+        widget.subType,
+      ))
         (
           category,
           platforms
@@ -788,9 +787,7 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
       creditIsOverflow: _creditIsOverflow,
       baseBalanceCent: _baseBalanceCent,
       initialCent: initialCent,
-      titleOverride: _isInvestment
-          ? (_isEdit ? '修改当前市值' : '设置初始市值')
-          : null,
+      titleOverride: _isInvestment ? (_isEdit ? '修改当前市值' : '设置初始市值') : null,
     );
     if (picked == null || !mounted) return;
     setState(() {
@@ -857,7 +854,7 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
           description: '填写总额度后，输入银行显示的可用额度，系统会自动推算当前欠款或溢缴款。',
         ),
         CashewHelpItem(
-          icon: Icons.sync_alt_rounded,
+          iconWidget: CashewSyncIcon(size: 16),
           title: '记录平账记录',
           description: '关闭开关直接调整余额，不计入收支统计；开启后将跳转记一笔记录差额。',
         ),
@@ -1025,8 +1022,9 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
           note: _noteCtrl.text,
           includeInNetWorth: _includeInNetWorth,
           openingBalanceCent: openingCent,
-          openingEffectiveDate:
-              openingCent == 0 ? null : fresh.openingEffectiveDate,
+          openingEffectiveDate: openingCent == 0
+              ? null
+              : fresh.openingEffectiveDate,
           sort: fresh.sort,
           creditLimitCent: _isCredit ? limitCent : null,
           statementDay: _isCredit ? stmtDay : null,
@@ -1049,10 +1047,7 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
             accountId: fresh.id,
             targetBalanceCent: _targetBalanceCent,
             effectiveDate: widget.controller.todayBizDate,
-            reason: _buildReconcileNote(
-              _baseBalanceCent,
-              _targetBalanceCent,
-            ),
+            reason: _buildReconcileNote(_baseBalanceCent, _targetBalanceCent),
           );
         } else {
           // Run online target-balance reconciliation FIRST before putting any
@@ -1742,7 +1737,9 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
                                   ),
                                   child: Text(
                                     '差额 ${CashewMoneyFormat.formatCents(_targetBalanceCent - _baseBalanceCent, showPlusSign: true)} · 将记一笔市值重估（可离线，不计入收支）',
-                                    key: const Key('account_form_valuation_hint'),
+                                    key: const Key(
+                                      'account_form_valuation_hint',
+                                    ),
                                     style: CashewTypography.caption(
                                       color: colors.ink3,
                                     ),
@@ -2371,9 +2368,9 @@ class _CreditLimitSheetState extends State<_CreditLimitSheet> {
                 if (widget.initialCent != null)
                   TextButton(
                     key: const Key('credit_limit_clear_button'),
-                    onPressed: () => Navigator.of(
-                      context,
-                    ).pop(const CreditPickerChoice<int>(null)),
+                    onPressed: () =>
+                        Navigator.of(context)
+                            .pop(const CreditPickerChoice<int>(null)),
                     child: const Text('清除'),
                   ),
                 CashewHeaderIconButton.close(
@@ -2387,76 +2384,74 @@ class _CreditLimitSheetState extends State<_CreditLimitSheet> {
           ),
           const SizedBox(height: 16),
           InkWell(
-              key: Key(widget.inputKey),
-              borderRadius: BorderRadius.circular(14),
-              onTap: _pickAmount,
-              child: Container(
-                height: 48,
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                decoration: BoxDecoration(
-                  color: colors.inputFill,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: _error != null
-                        ? colors.expense
-                        : colors.borderSubtle,
+            key: Key(widget.inputKey),
+            borderRadius: BorderRadius.circular(14),
+            onTap: _pickAmount,
+            child: Container(
+              height: 48,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                color: colors.inputFill,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _error != null ? colors.expense : colors.borderSubtle,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Text(
+                    '¥',
+                    style: CashewTypography.numeric(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: colors.ink2,
+                    ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    Text(
-                      '¥',
-                      style: CashewTypography.numeric(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: colors.ink2,
-                      ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _creditLimitCent == null
+                          ? '点击使用自定义键盘输入'
+                          : CashewMoneyFormat.formatCents(
+                              _creditLimitCent!,
+                              includeCurrencySymbol: false,
+                            ),
+                      style: _creditLimitCent == null
+                          ? CashewTypography.numeric(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w400,
+                              color: colors.inputPlaceholderOnWhite,
+                            )
+                          : CashewTypography.numeric(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w500,
+                              color: colors.ink,
+                            ),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _creditLimitCent == null
-                            ? '点击使用自定义键盘输入'
-                            : CashewMoneyFormat.formatCents(
-                                _creditLimitCent!,
-                                includeCurrencySymbol: false,
-                              ),
-                        style: _creditLimitCent == null
-                            ? CashewTypography.numeric(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w400,
-                                color: colors.inputPlaceholderOnWhite,
-                              )
-                            : CashewTypography.numeric(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w500,
-                                color: colors.ink,
-                              ),
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
-            if (_error != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                _error!,
-                key: const Key('credit_keypad_error'),
-                style: CashewTypography.captionMedium(color: colors.expense),
-              ),
-            ],
-            const SizedBox(height: 16),
-            CashewPrimaryButton(
-              key: Key(widget.confirmKey),
-              label: '确定',
-              fullWidth: true,
-              borderRadius: 14,
-              minHeight: 46,
-              onPressed: _confirm,
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _error!,
+              key: const Key('credit_keypad_error'),
+              style: CashewTypography.captionMedium(color: colors.expense),
             ),
           ],
-        ),
+          const SizedBox(height: 16),
+          CashewPrimaryButton(
+            key: Key(widget.confirmKey),
+            label: '确定',
+            fullWidth: true,
+            borderRadius: 14,
+            minHeight: 46,
+            onPressed: _confirm,
+          ),
+        ],
+      ),
     );
   }
 }

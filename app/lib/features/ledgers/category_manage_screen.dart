@@ -478,20 +478,16 @@ class _CashewCategoryManageScreenState
       if (!mounted) return;
       final paused = outcome.pausedRecurringTaskIds.length;
       final cascaded = outcome.cascadedChildIds.length;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已归档「${outcome.category.name}」'
+      showCashewToast(
+        context,
+        '已归档「${outcome.category.name}」'
             '${cascaded > 0 ? '，联动归档 $cascaded 个二级分类' : ''}'
             '${paused > 0 ? '，暂停 $paused 个周期任务' : ''}',
-          ),
-        ),
+        tone: CashewToastTone.success,
       );
     } on CategoryStorageException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(categoryStorageErrorMessage(e))));
+      showCashewToast(context, categoryStorageErrorMessage(e));
     }
   }
 
@@ -511,13 +507,14 @@ class _CashewCategoryManageScreenState
       );
       await _syncLedgerCategories();
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('已删除「$name」')));
+      showCashewToast(
+          context,
+          '已删除「$name」',
+          tone: CashewToastTone.success,
+        );
     } on CategoryStorageException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(categoryStorageErrorMessage(e))));
+      showCashewToast(context, categoryStorageErrorMessage(e));
     }
   }
 }

@@ -169,9 +169,7 @@ class _StatisticsFilterScreenState extends State<StatisticsFilterScreen> {
         _customStartDate != null &&
         _customEndDate != null &&
         _customStartDate!.compareTo(_customEndDate!) > 0) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('开始日期不能晚于截止日期')));
+      showCashewToast(context, '开始日期不能晚于截止日期', tone: CashewToastTone.error);
       return;
     }
     Navigator.of(context).pop(
@@ -542,7 +540,8 @@ class _StatisticsFilterScreenState extends State<StatisticsFilterScreen> {
                           ),
                           const SizedBox(height: 10),
                           for (var i = 0; i < ctrl.ledgers.length; i++) ...[
-                            if (i > 0) Divider(height: 1, color: colors.divider),
+                            if (i > 0)
+                              Divider(height: 1, color: colors.divider),
                             _buildLedgerRow(context, ctrl.ledgers[i]),
                           ],
                         ],

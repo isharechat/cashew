@@ -296,7 +296,7 @@ public class TransactionService {
                     }
 
                     AccountRecord account = validateLedgerAccountAccess(
-                            locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), true);
+                            locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), true, false);
 
                     validateRefundOriginalAndHeadroom(
                             req.ledgerId(),
@@ -1239,7 +1239,7 @@ public class TransactionService {
                     // Lock-time revalidation of account binding, ownership, archive state, and opening_effective_date
                     boolean allowMemberInflow = "income".equals(req.type());
                     AccountRecord account = validateLedgerAccountAccess(
-                            locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), allowMemberInflow);
+                            locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), allowMemberInflow, false);
                     if (req.savingPlanId() != null) {
                         if (!account.userId().equals(actor.user().id())) {
                             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.SAVING_PLAN_BINDING_MISMATCH,
@@ -1398,10 +1398,10 @@ public class TransactionService {
 
                     AccountRecord fromAccount = req.ledgerId() == null
                             ? validateOwnedActiveAccount(locked.account(req.accountId()), actor.user().id(), req.bizDate())
-                            : validateLedgerAccountAccess(locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
+                            : validateLedgerAccountAccess(locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false, true);
                     AccountRecord toAccount = req.ledgerId() == null
                             ? validateOwnedActiveAccount(locked.account(req.toAccountId()), actor.user().id(), req.bizDate())
-                            : validateLedgerAccountAccess(locked.account(req.toAccountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
+                            : validateLedgerAccountAccess(locked.account(req.toAccountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false, true);
 
                     if (req.savingPlanId() != null) {
                         savingPlanService.validateTransactionSavingPlanLink(
@@ -1528,9 +1528,9 @@ public class TransactionService {
                     }
 
                     AccountRecord fromAccount = validateLedgerAccountAccess(
-                            locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false);
+                            locked.account(req.accountId()), req.ledgerId(), actor.user().id(), req.bizDate(), false, true);
                     AccountRecord toAccount = validateLedgerAccountAccess(
-                            locked.account(req.toAccountId()), req.ledgerId(), actor.user().id(), req.bizDate(), true);
+                            locked.account(req.toAccountId()), req.ledgerId(), actor.user().id(), req.bizDate(), true, true);
                     if (toAccount.userId().equals(actor.user().id())) {
                         throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                                 "Ledger-scope transfer requires a destination account belonging to another member");
@@ -1665,14 +1665,16 @@ public class TransactionService {
             UUID ledgerId,
             UUID actorUserId,
             LocalDate bizDate,
-            boolean allowMemberInflow
+            boolean allowMemberInflow,
+            boolean allowInvestment
     ) {
         if (account == null || account.deletedAt() != null) {
             throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
         }
-        if (com.cashew.account.AccountGroupSubTypeCatalog.GROUP_INVESTMENT.equals(account.accountGroup())) {
+        if (!allowInvestment
+                && com.cashew.account.AccountGroupSubTypeCatalog.GROUP_INVESTMENT.equals(account.accountGroup())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
-                    "Investment accounts do not accept ledger transactions");
+                    "Investment accounts do not accept ledger expense/income/refund transactions");
         }
         boolean isOwn = account.userId().equals(actorUserId);
         boolean ledgerHasBindings = ledgerAccountService.hasAnyBoundAccounts(ledgerId);

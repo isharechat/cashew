@@ -88,8 +88,7 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
         CashewHelpItem(
           icon: Icons.link_rounded,
           title: '绑定账户',
-          description:
-              '点击右上角「＋」选择本人未归档的账户。一个账户可绑定多个账本；没有可选账户时，可先到资产页添加。绑定与解绑需要联网。',
+          description: '点击右上角「＋」选择本人未归档的账户（含投资理财账户）。一个账户可绑定多个账本；没有可选账户时，可先到资产页添加。绑定与解绑需要联网。',
         ),
         CashewHelpItem(
           icon: Icons.edit_note_rounded,
@@ -120,8 +119,6 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
           (a) =>
               a.archivedAt == null &&
               a.deletedAt == null &&
-              // 投资理财账户不可绑定到账本（docs/design.md §5.3）。
-              a.accountGroup != 'investment' &&
               !boundIds.contains(a.id),
         )
         .toList(growable: false);
@@ -189,19 +186,23 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
         accountId: picked.id,
       );
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('已绑定「${picked.name}」')));
+        showCashewToast(
+          context,
+          '已绑定「${picked.name}」',
+          tone: CashewToastTone.success,
+        );
       }
     } on CashewApiException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.errorResponse?.message ?? '绑定失败，请联网重试')),
+        showCashewToast(
+          context,
+          e.errorResponse?.message ?? '绑定失败，请联网重试',
+          tone: CashewToastTone.error,
         );
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('绑定失败：$e')));
+        showCashewToast(context, '绑定失败：$e', tone: CashewToastTone.error);
       }
     } finally {
       if (mounted) setState(() => _mutating = false);
@@ -226,19 +227,23 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
         accountId: bound.accountId,
       );
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('已解绑「${bound.name}」')));
+        showCashewToast(
+          context,
+          '已解绑「${bound.name}」',
+          tone: CashewToastTone.success,
+        );
       }
     } on CashewApiException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.errorResponse?.message ?? '解绑失败，请联网重试')),
+        showCashewToast(
+          context,
+          e.errorResponse?.message ?? '解绑失败，请联网重试',
+          tone: CashewToastTone.error,
         );
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('解绑失败：$e')));
+        showCashewToast(context, '解绑失败：$e', tone: CashewToastTone.error);
       }
     } finally {
       if (mounted) setState(() => _mutating = false);

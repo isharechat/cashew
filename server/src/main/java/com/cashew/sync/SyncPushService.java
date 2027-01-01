@@ -895,10 +895,10 @@ public class SyncPushService {
 
                 AccountRecord fromAcc = linkedLedgerId == null
                         ? validateOwnedActiveAccount(locked.account(fromId), actor.user().id(), bizDate)
-                        : transactionService.validateLedgerAccountAccess(locked.account(fromId), linkedLedgerId, actor.user().id(), bizDate, false);
+                        : transactionService.validateLedgerAccountAccess(locked.account(fromId), linkedLedgerId, actor.user().id(), bizDate, false, true);
                 AccountRecord toAcc = linkedLedgerId == null
                         ? validateOwnedActiveAccount(locked.account(toId), actor.user().id(), bizDate)
-                        : transactionService.validateLedgerAccountAccess(locked.account(toId), linkedLedgerId, actor.user().id(), bizDate, false);
+                        : transactionService.validateLedgerAccountAccess(locked.account(toId), linkedLedgerId, actor.user().id(), bizDate, false, true);
                 UUID savingPlanId = optUuid(p, "saving_plan_id");
                 if (savingPlanId != null) {
                     savingPlanService.validateTransactionSavingPlanLink(
@@ -1129,7 +1129,8 @@ public class SyncPushService {
 
                 boolean allowMemberInflow = "income".equals(type) || "refund".equals(type);
                 AccountRecord account = transactionService.validateLedgerAccountAccess(
-                        locked.account(accountId), item.ledgerId(), actor.user().id(), bizDate, allowMemberInflow);
+                        locked.account(accountId), item.ledgerId(), actor.user().id(), bizDate, allowMemberInflow,
+                        "transfer".equals(type));
 
                 UUID toAccountId = null;
                 AccountRecord toAccount = null;
@@ -1156,7 +1157,7 @@ public class SyncPushService {
                                 "Transfer source and destination accounts must be different");
                     }
                     toAccount = transactionService.validateLedgerAccountAccess(
-                            locked.account(toAccountId), item.ledgerId(), actor.user().id(), bizDate, true);
+                            locked.account(toAccountId), item.ledgerId(), actor.user().id(), bizDate, true, true);
                     if (toAccount.userId().equals(actor.user().id())) {
                         throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                                 "Ledger-scope transfer requires a destination account belonging to another member");

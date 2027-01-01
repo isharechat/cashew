@@ -10,9 +10,13 @@ class CashewHelpItem {
     required this.title,
     required this.description,
     this.icon,
+    this.iconWidget,
   });
 
   final IconData? icon;
+
+  /// 自绘图标（如 `CashewSyncIcon`），优先于 [icon] 渲染并继承品牌色。
+  final Widget? iconWidget;
   final String title;
   final String description;
 }
@@ -132,7 +136,7 @@ class _CashewHelpItemRow extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (item.icon != null) ...[
+          if (item.iconWidget != null || item.icon != null) ...[
             Container(
               width: 32,
               height: 32,
@@ -140,7 +144,10 @@ class _CashewHelpItemRow extends StatelessWidget {
                 color: colors.brandSoftBg,
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: Icon(item.icon, size: 16, color: colors.brandText),
+              alignment: Alignment.center,
+              child:
+                  item.iconWidget ??
+                  Icon(item.icon, size: 16, color: colors.brandText),
             ),
             const SizedBox(width: 12),
           ],

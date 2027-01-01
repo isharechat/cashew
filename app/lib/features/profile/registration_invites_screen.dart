@@ -112,8 +112,7 @@ class _RegistrationInvitesScreenState extends State<RegistrationInvitesScreen> {
   Future<void> _copyCode(String code) async {
     await Clipboard.setData(ClipboardData(text: code));
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('已复制邀请码')));
+    showCashewToast(context, '已复制邀请码', tone: CashewToastTone.success);
   }
 
   @override
@@ -289,11 +288,9 @@ class _RegistrationInvitesScreenState extends State<RegistrationInvitesScreen> {
                                       ),
                                       TextButton(
                                         key: Key('invite_revoke_${inv.id}'),
-                                        onPressed:
-                                            _revokingIds.contains(inv.id)
+                                        onPressed: _revokingIds.contains(inv.id)
                                             ? null
-                                            : () =>
-                                                  _handleRevokeInvite(inv.id),
+                                            : () => _handleRevokeInvite(inv.id),
                                         child: Text(
                                           _revokingIds.contains(inv.id)
                                               ? '撤销中...'

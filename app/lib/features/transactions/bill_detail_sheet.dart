@@ -113,8 +113,10 @@ class BillDetailSheet extends StatefulWidget {
     );
     if (hasOtherMemberRefund) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('该支出存在其他成员创建的退款记录，请先由对方删除')),
+        showCashewToast(
+          context,
+          '该支出存在其他成员创建的退款记录，请先由对方删除',
+          tone: CashewToastTone.error,
         );
       }
       return false;
@@ -135,8 +137,7 @@ class BillDetailSheet extends StatefulWidget {
       return true;
     } on TransactionStorageException catch (e) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(e.message)));
+        showCashewToast(context, e.message);
       }
       return false;
     }
@@ -170,8 +171,7 @@ class BillDetailSheet extends StatefulWidget {
           saved = true;
         } on TransactionStorageException catch (e) {
           if (context.mounted) {
-            ScaffoldMessenger.of(context)
-                .showSnackBar(SnackBar(content: Text(e.message)));
+            showCashewToast(context, e.message);
           }
         }
       }

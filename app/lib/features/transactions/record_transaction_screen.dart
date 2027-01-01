@@ -527,16 +527,8 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
             message: '请选择转入账户',
           );
         }
-        // Investment accounts can never bind a ledger, so any transfer touching
-        // one stays a pure personal transfer without a linked ledger.
-        final involvesInvestment =
-            widget.controller.accounts.any(
-              (a) =>
-                  (a.id == _selectedAccountId ||
-                      a.id == _selectedToAccountId) &&
-                  a.accountGroup == AccountCatalog.groupInvestment,
-            );
-        final effectiveLedgerId = involvesInvestment ? null : _selectedLedgerId;
+        // 投资理财账户可绑定账本并参与账本内转账（买入/卖出），沿用所选账本。
+        final effectiveLedgerId = _selectedLedgerId;
         if (effectiveLedgerId != null &&
             !widget.controller.isOwnAccount(_selectedToAccountId!)) {
           await widget.controller.createLedgerTransferOffline(

@@ -53,10 +53,11 @@ class _CashewLedgersScreenState extends State<CashewLedgersScreen> {
 
   Future<void> _openHiddenLedgersSheet() async {
     final ctrl = widget.controller;
-    final action = await showCashewBottomSheet<({String type, String? ledgerId})>(
-      context: context,
-      builder: (sheetContext) => _HiddenLedgersSheet(controller: ctrl),
-    );
+    final action =
+        await showCashewBottomSheet<({String type, String? ledgerId})>(
+          context: context,
+          builder: (sheetContext) => _HiddenLedgersSheet(controller: ctrl),
+        );
     if (!mounted || action == null) return;
     if (action.type == 'join') {
       await _openJoinSheet();
@@ -521,9 +522,8 @@ class _HiddenLedgersSheet extends StatelessWidget {
                           hidden: false,
                         );
                         if (context.mounted) {
-                          Navigator.of(
-                            context,
-                          ).pop((type: 'detail', ledgerId: ledger.id));
+                          Navigator.of(context)
+                              .pop((type: 'detail', ledgerId: ledger.id));
                         }
                       },
                     ),
@@ -575,9 +575,11 @@ class _JoinLedgerSheetState extends State<_JoinLedgerSheet> {
       );
       if (!mounted) return;
       Navigator.of(context).pop();
-      ScaffoldMessenger.of(
+      showCashewToast(
         context,
-      ).showSnackBar(SnackBar(content: Text('已加入「${response.ledger.name}」')));
+        '已加入「${response.ledger.name}」',
+        tone: CashewToastTone.success,
+      );
     } on CashewApiException catch (e) {
       if (!mounted) return;
       setState(() {

@@ -50,9 +50,7 @@ class _RecurringTasksScreenState extends State<RecurringTasksScreen> {
       await controller.toggleRecurringTask(task.id, value);
     } on AccountStorageException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(e.message)));
+        showCashewToast(context, e.message);
       }
     } finally {
       if (mounted) {

@@ -86,8 +86,11 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       if (!mounted) return;
       setState(() => _togglingHidden = false);
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('操作失败，请稍后重试')));
+        showCashewToast(
+          context,
+          '操作失败，请稍后重试',
+          tone: CashewToastTone.error,
+        );
       }
     }
   }
@@ -113,16 +116,15 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
     try {
       final summary = await ctrl.deleteLedgerCommand(ledgerId: widget.ledgerId);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('已删除账本（归档流水 ${summary.archivedTransactionCount} 笔）'),
-        ),
+      showCashewToast(
+        context,
+        '已删除账本（归档流水 ${summary.archivedTransactionCount} 笔）',
+        tone: CashewToastTone.success,
       );
       Navigator.of(context).maybePop();
     } on CashewApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(_deleteErrorMessage(e))));
+      showCashewToast(context, _deleteErrorMessage(e));
     } finally {
       if (mounted) setState(() => _commandBusy = false);
     }
@@ -145,15 +147,15 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
     try {
       await widget.controller.leaveLedgerCommand(ledgerId: widget.ledgerId);
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('已退出「${ledger.name}」')));
+      showCashewToast(
+          context,
+          '已退出「${ledger.name}」',
+          tone: CashewToastTone.success,
+        );
       Navigator.of(context).maybePop();
     } on CashewApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      showCashewToast(context, e.message);
     } finally {
       if (mounted) setState(() => _commandBusy = false);
     }
@@ -178,14 +180,14 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       if (!mounted) return;
       await _loadMembers();
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('已移除成员「${member.nickname}」')));
+      showCashewToast(
+          context,
+          '已移除成员「${member.nickname}」',
+          tone: CashewToastTone.success,
+        );
     } on CashewApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      showCashewToast(context, e.message);
     } finally {
       if (mounted) setState(() => _commandBusy = false);
     }
@@ -210,14 +212,14 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       if (!mounted) return;
       await _loadMembers();
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('已将创建者权限移交给「${member.nickname}」')));
+      showCashewToast(
+          context,
+          '已将创建者权限移交给「${member.nickname}」',
+          tone: CashewToastTone.success,
+        );
     } on CashewApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      showCashewToast(context, e.message);
     } finally {
       if (mounted) setState(() => _commandBusy = false);
     }
@@ -265,14 +267,12 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       await _loadMembers();
     } on CashewApiException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            e.errorResponse?.errorCode == CashewErrorCode.authForbidden
+      showCashewToast(
+        context,
+        e.errorResponse?.errorCode == CashewErrorCode.authForbidden
                 ? '仅创建者可邀请成员'
                 : '生成邀请码失败，请稍后重试',
-          ),
-        ),
+        tone: CashewToastTone.error,
       );
     } finally {
       if (mounted) setState(() => _commandBusy = false);
@@ -288,8 +288,11 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
         .where((l) => l.id != widget.ledgerId && l.role == 'owner')
         .toList();
     if (targets.isEmpty) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('请先新建另一个本人拥有的账本作为迁移目标')));
+      showCashewToast(
+          context,
+          '请先新建另一个本人拥有的账本作为迁移目标',
+          tone: CashewToastTone.error,
+        );
       return;
     }
     var selectedTargetId = targets.first.id;
@@ -309,8 +312,11 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
         );
       } catch (e) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('获取迁移预览失败：$e')));
+        showCashewToast(
+          context,
+          '获取迁移预览失败：$e',
+          tone: CashewToastTone.error,
+        );
         return;
       }
     }
@@ -393,11 +399,10 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       final msg = outcome.localSynced
           ? '服务端已提交并同步本机：迁移 ${outcome.count} 笔流水，个人账户余额不变'
           : '服务端已提交迁移 ${outcome.count} 笔流水，但本机同步暂未完成（${outcome.syncErrorMessage ?? '请稍后重试同步'}）';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      showCashewToast(context, msg);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(e.toString())));
+      showCashewToast(context, e.toString());
     } finally {
       if (mounted) setState(() => _commandBusy = false);
     }
@@ -421,8 +426,11 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
         preview = await ctrl.previewClearLedger(widget.ledgerId);
       } catch (e) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('获取清除预览失败：$e')));
+        showCashewToast(
+          context,
+          '获取清除预览失败：$e',
+          tone: CashewToastTone.error,
+        );
         return;
       }
       commandId = const Uuid().v4();
@@ -459,11 +467,10 @@ class _LedgerDetailScreenState extends State<LedgerDetailScreen> {
       final msg = outcome.localSynced
           ? '服务端已提交并同步本机：已清除 ${outcome.count} 笔账单'
           : '服务端已提交清除 ${outcome.count} 笔账单，但本机同步暂未完成（${outcome.syncErrorMessage ?? '请稍后重试同步'}）';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      showCashewToast(context, msg);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(e.toString())));
+      showCashewToast(context, e.toString());
     } finally {
       if (mounted) setState(() => _commandBusy = false);
     }
@@ -1098,9 +1105,7 @@ class _InviteCodeSheet extends StatelessWidget {
                   onPressed: () async {
                     await Clipboard.setData(ClipboardData(text: code));
                     if (context.mounted) {
-                      ScaffoldMessenger.of(
-                        context,
-                      ).showSnackBar(const SnackBar(content: Text('邀请码已复制')));
+                      showCashewToast(context, '邀请码已复制');
                     }
                   },
                   icon: const Icon(Icons.copy_rounded, size: 20),

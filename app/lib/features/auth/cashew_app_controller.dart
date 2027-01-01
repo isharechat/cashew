@@ -607,12 +607,18 @@ class CashewAppController extends ChangeNotifier {
     String? endDate,
   }) {
     final Set<String> targetIds;
-    // Investment accounts can never bind a ledger (§5.3), so a ledger filter
-    // must not empty the investment summary; only an explicit account filter
-    // narrows the scope.
-    targetIds = accountIds.isNotEmpty
-        ? accountIds
-        : {for (final a in _accounts) a.id};
+    // 与「账户余额变动」一致：显式账户筛选优先；否则按所选账本下本人已绑定账户；
+    // 均为空时取全部本人未软删账户（投资理财账户可绑定账本，见 §5.3）。
+    if (accountIds.isNotEmpty) {
+      targetIds = accountIds;
+    } else if (ledgerIds.isNotEmpty) {
+      targetIds = <String>{
+        for (final lid in ledgerIds)
+          for (final b in boundAccountsForLedger(lid)) b.accountId,
+      };
+    } else {
+      targetIds = {for (final a in _accounts) a.id};
+    }
 
     final scopedAccounts = _accounts
         .where((a) => a.deletedAt == null && targetIds.contains(a.id))

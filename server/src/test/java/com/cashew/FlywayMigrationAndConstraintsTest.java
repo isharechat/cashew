@@ -274,7 +274,7 @@ class FlywayMigrationAndConstraintsTest extends AbstractIntegrationTest {
                     .locations("classpath:db/migration", "classpath:db/test_upgrade_migration")
                     .load();
             MigrateResult upgradeResult = upgradeFlyway.migrate();
-            assertThat(upgradeResult.migrationsExecuted).isEqualTo(8);
+            assertThat(upgradeResult.migrationsExecuted).isEqualTo(9);
             String nullable = jdbcClient.sql("SELECT is_nullable FROM information_schema.columns " +
                             "WHERE table_schema = :schema AND table_name = 'recurring_occurrence_log' " +
                             "AND column_name = 'current_transaction_id'")

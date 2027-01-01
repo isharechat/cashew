@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
@@ -6,6 +7,7 @@ import '../../core/domain/cashew_clock.dart';
 import '../../core/domain/money_format.dart';
 import '../../core/network/network.dart';
 import '../../core/storage/storage.dart';
+import '../../core/sync/sync.dart';
 import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
@@ -34,10 +36,77 @@ class PendingSyncScreen extends StatefulWidget {
   State<PendingSyncScreen> createState() => _PendingSyncScreenState();
 }
 
-class _PendingSyncScreenState extends State<PendingSyncScreen> {
+enum _SyncOutcome { success, failure }
+
+class _PendingSyncScreenState extends State<PendingSyncScreen>
+    with SingleTickerProviderStateMixin {
   PendingSyncCategory _selectedCategory = PendingSyncCategory.businessConflict;
   String? _busyKey;
   String? _feedback;
+
+  bool _syncBusy = false;
+  _SyncOutcome? _syncOutcome;
+  Timer? _syncOutcomeTimer;
+  late final AnimationController _spin;
+
+  @override
+  void initState() {
+    super.initState();
+    _spin = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
+  }
+
+  @override
+  void dispose() {
+    _syncOutcomeTimer?.cancel();
+    _spin.dispose();
+    super.dispose();
+  }
+
+  Future<void> _triggerSync() async {
+    if (_syncBusy) return;
+    _syncOutcomeTimer?.cancel();
+    setState(() {
+      _syncBusy = true;
+      _syncOutcome = null;
+    });
+    _spin.repeat();
+    SyncResult result;
+    try {
+      result = await widget.controller.syncNow();
+    } catch (e) {
+      result = SyncResult(
+        succeeded: false,
+        phase: SyncPhase.error,
+        errorMessage: '$e',
+      );
+    }
+    if (!mounted) return;
+    _spin.stop();
+    _spin.value = 0;
+    final succeeded = result.succeeded;
+    setState(() {
+      _syncBusy = false;
+      _syncOutcome = succeeded ? _SyncOutcome.success : _SyncOutcome.failure;
+    });
+    showCashewToast(
+      context,
+      succeeded ? '同步成功' : _syncFailureMessage(result),
+      tone: succeeded ? CashewToastTone.success : CashewToastTone.error,
+    );
+    _syncOutcomeTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _syncOutcome = null);
+    });
+  }
+
+  String _syncFailureMessage(SyncResult result) {
+    if (result.phase == SyncPhase.authRequired) return '同步失败：登录已失效，请重新登录';
+    final detail = result.errorMessage?.trim();
+    if (detail == null || detail.isEmpty) return '同步失败';
+    return '同步失败：$detail';
+  }
 
   Future<void> _runAction(String key, Future<void> Function() action) async {
     if (_busyKey != null) return;
@@ -133,20 +202,14 @@ class _PendingSyncScreenState extends State<PendingSyncScreen> {
                       title: '同步待处理',
                       titleStyle: CashewTypography.pageTitle(color: colors.ink),
                       onBack: () => Navigator.of(context).maybePop(),
-                      trailing: TextButton.icon(
+                      trailing: _SyncActionButton(
                         key: const Key('pending_sync_retry_all_btn'),
-                        onPressed: ctrl.isSyncing ? null : ctrl.syncNow,
-                        icon: Icon(
-                          Icons.sync_rounded,
-                          size: 21,
-                          color: colors.brandText,
-                        ),
-                        label: Text(
-                          ctrl.isSyncing ? '同步中' : '立即同步',
-                          style: CashewTypography.captionMedium(
-                            color: colors.brandText,
-                          ),
-                        ),
+                        busy: _syncBusy || ctrl.isSyncing,
+                        outcome: _syncOutcome,
+                        spin: _spin,
+                        onTap: (_syncBusy || ctrl.isSyncing)
+                            ? null
+                            : _triggerSync,
                       ),
                     ),
                   ),
@@ -682,9 +745,7 @@ class _ConflictEditDialogState extends State<_ConflictEditDialog> {
       if (amountCent != null &&
           (amountCent <= 0 ||
               amountCent > CashewMoneyFormat.maxSingleAmountCent)) {
-        setState(
-          () => _dialogError = '金额须在 ¥0.01 至 ¥999,999,999.99 之间',
-        );
+        setState(() => _dialogError = '金额须在 ¥0.01 至 ¥999,999,999.99 之间');
         return;
       }
       final d = _bizDateCtrl.text.trim();
@@ -697,8 +758,8 @@ class _ConflictEditDialogState extends State<_ConflictEditDialog> {
           d.isNotEmpty &&
           d.compareTo(widget.originalExpenseBizDate!) < 0) {
         setState(
-          () => _dialogError =
-              '退款日期不能早于原支出日期（${widget.originalExpenseBizDate}）',
+          () =>
+              _dialogError = '退款日期不能早于原支出日期（${widget.originalExpenseBizDate}）',
         );
         return;
       }
@@ -791,6 +852,55 @@ class _ConflictEditDialogState extends State<_ConflictEditDialog> {
           child: const Text('确认重发'),
         ),
       ],
+    );
+  }
+}
+
+/// 白色圆形同步按钮：无文字，使用自绘同步图标；同步中旋转，完成后短暂展示成功/失败结果。
+class _SyncActionButton extends StatelessWidget {
+  const _SyncActionButton({
+    super.key,
+    required this.busy,
+    required this.outcome,
+    required this.spin,
+    required this.onTap,
+  });
+
+  final bool busy;
+  final _SyncOutcome? outcome;
+  final Animation<double> spin;
+  final VoidCallback? onTap;
+
+  static const Color _brandBlue = Color(0xFF0066F0);
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    final Widget glyph;
+    if (busy) {
+      glyph = RotationTransition(
+        turns: spin,
+        child: const CashewSyncIcon(size: 20, color: _brandBlue),
+      );
+    } else if (outcome == _SyncOutcome.success) {
+      glyph = Icon(Icons.check_rounded, size: 22, color: colors.income);
+    } else if (outcome == _SyncOutcome.failure) {
+      glyph = Icon(Icons.close_rounded, size: 22, color: colors.expense);
+    } else {
+      glyph = const CashewSyncIcon(size: 20, color: _brandBlue);
+    }
+
+    return Semantics(
+      button: true,
+      enabled: onTap != null,
+      label: busy ? '正在同步' : '立即同步',
+      child: CashewHeaderIconButton.custom(
+        size: 42,
+        backgroundColor: Colors.white,
+        tooltip: busy ? '正在同步' : '立即同步',
+        onTap: onTap,
+        child: glyph,
+      ),
     );
   }
 }

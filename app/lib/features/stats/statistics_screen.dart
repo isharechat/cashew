@@ -342,7 +342,7 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
         CashewHelpItem(
           icon: Icons.account_balance_wallet_outlined,
           title: '统计范围：仅本人投资理财账户',
-          description: '仅统计账户分组为「投资理财」的本人账户（股票、基金、黄金、其他理财），含已归档与不计入总资产账户。选择具体分类时自动隐藏本卡片。',
+          description: '仅统计账户分组为「投资理财」的本人账户（股票、基金、黄金、其他理财），含已归档与不计入总资产账户。账本/账户筛选范围与「账户余额变动」一致；选择具体分类时自动隐藏本卡片。',
         ),
         CashewHelpItem(
           icon: Icons.swap_horiz_rounded,

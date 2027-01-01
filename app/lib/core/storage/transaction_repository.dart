@@ -491,6 +491,7 @@ class TransactionRepository {
         accountId: fromAccountId,
         bizDate: bizDate,
         allowMemberInflow: false,
+        allowInvestment: true,
       );
       await _resolveLedgerWritableAccount(
         instanceId: instanceId,
@@ -499,6 +500,7 @@ class TransactionRepository {
         accountId: toAccountId,
         bizDate: bizDate,
         allowMemberInflow: true,
+        allowInvestment: true,
       );
 
       final dependsOn = await _outbox.findActiveMutationIdsForEntities(
@@ -2026,6 +2028,7 @@ class TransactionRepository {
     required String accountId,
     required String bizDate,
     required bool allowMemberInflow,
+    bool allowInvestment = false,
   }) async {
     final boundRows =
         await (_db.select(_db.localLedgerBoundAccounts)..where(
@@ -2046,10 +2049,12 @@ class TransactionRepository {
 
     final owned = await _findOwnedAccountOrNull(instanceId, userId, accountId);
     if (owned != null) {
-      if (owned.accountGroup == 'investment') {
+      // 投资理财账户可绑定账本并参与账本内转账（买入/卖出），
+      // 但不可记入账本的支出/收入/退款流水（docs/design.md §5.3）。
+      if (!allowInvestment && owned.accountGroup == 'investment') {
         throw const TransactionStorageException(
           errorCode: 'VALIDATION_FAILED',
-          message: '投资理财账户不可记入账本流水或绑定账本',
+          message: '投资理财账户不可记入账本收支流水',
         );
       }
       if (ledgerHasBindings && matchedBound == null) {

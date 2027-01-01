@@ -305,9 +305,9 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
           res.ledgerIds,
           res.includePersonal,
         ).map((a) => a.id).toSet();
-        final availableCategories = _categoriesInScope(
-          res.ledgerIds,
-        ).map((c) => c.id).toSet();
+        final availableCategories = _categoriesInScope(res.ledgerIds)
+            .map((c) => c.id)
+            .toSet();
         _filter = _filter.copyWith(
           accountIds: _filter.accountIds.intersection(availableAccounts),
           categoryIds: _filter.categoryIds.intersection(availableCategories),
@@ -773,8 +773,10 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
                           _draftCustomStart != null &&
                           _draftCustomEnd != null &&
                           _draftCustomStart!.compareTo(_draftCustomEnd!) > 0) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('开始日期不能晚于截止日期')),
+                        showCashewToast(
+                          context,
+                          '开始日期不能晚于截止日期',
+                          tone: CashewToastTone.error,
                         );
                         return;
                       }
@@ -884,8 +886,7 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
                     title: '最小金额',
                     hint: '最小金额',
                     cents: _draftMinAmountCent,
-                    onPicked: (v) =>
-                        setState(() => _draftMinAmountCent = v),
+                    onPicked: (v) => setState(() => _draftMinAmountCent = v),
                   ),
                 ),
                 Padding(
@@ -899,8 +900,7 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
                     title: '最大金额',
                     hint: '最大金额',
                     cents: _draftMaxAmountCent,
-                    onPicked: (v) =>
-                        setState(() => _draftMaxAmountCent = v),
+                    onPicked: (v) => setState(() => _draftMaxAmountCent = v),
                   ),
                 ),
               ],
@@ -979,8 +979,10 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
                       final minAmt = _draftMinAmountCent;
                       final maxAmt = _draftMaxAmountCent;
                       if (minAmt != null && maxAmt != null && minAmt > maxAmt) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('最小金额不能大于最大金额')),
+                        showCashewToast(
+                          context,
+                          '最小金额不能大于最大金额',
+                          tone: CashewToastTone.error,
                         );
                         return;
                       }
@@ -1175,7 +1177,7 @@ class _SearchTxSlice extends StatelessWidget {
   final Map<String, LocalCategory> catById;
   final Map<String, LocalAccount> accById;
   final String? Function(String? accountId, {String? ledgerId})
-      resolveAccountName;
+  resolveAccountName;
   final Map<String, LocalTransaction> txById;
   final int refundedCent;
   final VoidCallback onTap;

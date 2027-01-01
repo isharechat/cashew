@@ -267,9 +267,7 @@ class _CreditStatementCard extends StatelessWidget {
       ),
     );
     if (confirmed == true && context.mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('已确认本期已出账欠款基线')));
+      showCashewToast(context, '已确认本期已出账欠款基线', tone: CashewToastTone.success);
     }
   }
 
@@ -748,7 +746,9 @@ class _CreditOpeningSplitSheetState extends State<_CreditOpeningSplitSheet> {
                   color: colors.inputFill,
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(
-                    color: _error != null ? colors.expense : colors.borderSubtle,
+                    color: _error != null
+                        ? colors.expense
+                        : colors.borderSubtle,
                   ),
                 ),
                 child: Row(

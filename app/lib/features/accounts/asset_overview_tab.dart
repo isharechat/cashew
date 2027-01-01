@@ -171,8 +171,7 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
     LocalAccount acc,
   ) async {
     if (acc.archivedAt != null) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('该账户已被引用，无法删除')));
+      showCashewToast(context, '该账户已被引用，无法删除', tone: CashewToastTone.error);
       return;
     }
     final activeBoundPlans = controller.savingPlans
@@ -207,14 +206,11 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
         await controller.archiveAccountOffline(acc.id);
       }
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              hasPlans
-                  ? '已归档「${acc.name}」及 ${activeBoundPlans.length} 个关联存钱计划'
-                  : '已归档「${acc.name}」',
-            ),
-          ),
+        showCashewToast(
+          context,
+          hasPlans
+              ? '已归档「${acc.name}」及 ${activeBoundPlans.length} 个关联存钱计划'
+              : '已归档「${acc.name}」',
         );
       }
     } on AccountStorageException catch (e) {
@@ -234,15 +230,16 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
             archiveBoundPlans: true,
           );
           if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('已归档「${acc.name}」及关联存钱计划')),
+            showCashewToast(
+              context,
+              '已归档「${acc.name}」及关联存钱计划',
+              tone: CashewToastTone.success,
             );
           }
         }
         return;
       }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(e.message)));
+      showCashewToast(context, e.message);
     }
   }
 
@@ -262,16 +259,18 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
     try {
       await controller.deleteAccountOffline(acc.id, hasReferences: false);
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('已删除「${acc.name}」')));
+        showCashewToast(
+          context,
+          '已删除「${acc.name}」',
+          tone: CashewToastTone.success,
+        );
       }
     } on AccountStorageException catch (e) {
       if (!context.mounted) return;
       if (e.errorCode == 'ENTITY_REFERENCED_ARCHIVE_ONLY') {
         await _offerArchiveInstead(context, acc);
       } else {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(e.message)));
+        showCashewToast(context, e.message);
       }
     }
   }
@@ -280,13 +279,15 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
     try {
       await controller.restoreAccountOffline(acc.id);
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('已恢复「${acc.name}」')));
+        showCashewToast(
+          context,
+          '已恢复「${acc.name}」',
+          tone: CashewToastTone.success,
+        );
       }
     } on AccountStorageException catch (e) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(e.message)));
+        showCashewToast(context, e.message);
       }
     }
   }
@@ -715,8 +716,8 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
                     child: _StandardAccountRow(
                       account: investmentAccounts[i],
                       balanceText: _mask(
-                        overview.balanceCentByAccountId[
-                                investmentAccounts[i].id] ??
+                        overview.balanceCentByAccountId[investmentAccounts[i]
+                                .id] ??
                             investmentAccounts[i].openingBalanceCent,
                       ),
                       padding: EdgeInsets.fromLTRB(
@@ -725,8 +726,7 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
                         16,
                         i == investmentAccounts.length - 1 ? 14 : 9,
                       ),
-                      onTap: () =>
-                          _openDetail(context, investmentAccounts[i]),
+                      onTap: () => _openDetail(context, investmentAccounts[i]),
                     ),
                   ),
               ],

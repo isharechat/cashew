@@ -183,7 +183,8 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
 
   void _setImportCsv(String csv, {int? precomputedRowCount}) {
     _importCsv = csv;
-    _importRowCount = precomputedRowCount ?? (csv.isEmpty ? 0 : _dataRowCount(csv));
+    _importRowCount =
+        precomputedRowCount ?? (csv.isEmpty ? 0 : _dataRowCount(csv));
   }
 
   Future<void> _runExport() async {
@@ -455,8 +456,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
   Future<void> _copyText(String text, {String message = '已复制'}) async {
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+    showCashewToast(context, message);
   }
 
   String get _exportFileName {
@@ -476,12 +476,14 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
         mimeType: 'text/csv',
       );
       if (!mounted || location == null) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('已保存 CSV：${location.path}')));
+      showCashewToast(
+        context,
+        '已保存 CSV：${location.path}',
+        tone: CashewToastTone.success,
+      );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('保存 CSV 失败：$e')));
+      showCashewToast(context, '保存 CSV 失败：$e', tone: CashewToastTone.error);
     }
   }
 
@@ -571,7 +573,7 @@ class _CsvImportExportScreenState extends State<CsvImportExportScreen> {
       ),
       items: const [
         CashewHelpItem(
-          icon: Icons.sync_rounded,
+          iconWidget: CashewSyncIcon(size: 16),
           title: '往返幂等防重',
           description: 'import_source_id 用于唯一标识；无标识行需要确认按内容指纹去重。',
         ),
