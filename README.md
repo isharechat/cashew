@@ -64,7 +64,7 @@
 
 ### 1. Docker Compose 自部署服务端
 
-Compose 默认使用预构建镜像 `ghcr.io/isharechat/cashew-server:v1.0.0-beta.3`，支持 Linux `amd64` 和 `arm64`。私有镜像需先用有仓库访问权限的 GitHub 账号和具备 `read:packages` 权限的个人访问令牌执行 `docker login ghcr.io`。
+Compose 默认使用预构建镜像 `ghcr.io/isharechat/cashew-server:v1.1.0-beta.1`，支持 Linux `amd64` 和 `arm64`。私有镜像需先用有仓库访问权限的 GitHub 账号和具备 `read:packages` 权限的个人访问令牌执行 `docker login ghcr.io`。
 
 在项目根目录准备环境变量并启动 `postgres` 与 `cashew-server`：
 
