@@ -590,4 +590,185 @@ class AccountLifecycleTest extends AbstractIntegrationTest {
                     .isEqualTo("ENTITY_REFERENCED_ARCHIVE_ONLY");
         }
     }
+
+    @Test
+    void creditOpeningBilledDebtIsInitializationInputAndGuardedAgainstConcurrentBookkeeping() throws Exception {
+        mutableClock.freezeAt(Instant.parse("2026-03-12T02:00:00Z"));
+        RegisteredUser alice = registerUser("alice_init@example.com", "Alice");
+        UUID cardId = UUID.randomUUID();
+
+        // 1. Opening billed debt is accepted at creation -> confirmed first-statement baseline (2026-03-05)
+        HttpResponse<String> createRes = postJson("/api/v1/accounts", bodyMap(
+                "id", cardId.toString(),
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "account_group", "credit",
+                "sub_type", "credit_card",
+                "icon_key", "bank_cmb",
+                "name", "建户确认卡",
+                "include_in_net_worth", true,
+                "opening_balance_cent", -100000L,
+                "opening_effective_date", "2026-03-06",
+                "statement_day", 5,
+                "due_day_rule", Map.of("rule_type", "fixed_day", "value", 25),
+                "statement_day_inclusion", "previous_cycle",
+                "opening_billed_debt_cent", 80000L,
+                "sort", 0
+        ), alice.accessToken());
+        assertThat(createRes.statusCode()).isEqualTo(201);
+        JsonNode created = validateResponse(createRes, "AccountDto");
+        assertThat(created.get("debt_baseline_state").asText()).isEqualTo("confirmed");
+        assertThat(created.get("baseline_statement_date").asText()).isEqualTo("2026-03-05");
+        assertThat(created.get("opening_billed_debt_cent").asLong()).isEqualTo(80000L);
+
+        // 2. Billed debt above total opening debt is rejected
+        HttpResponse<String> overBilled = postJson("/api/v1/accounts", bodyMap(
+                "id", UUID.randomUUID().toString(),
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "account_group", "credit",
+                "sub_type", "credit_card",
+                "icon_key", "bank_cmb",
+                "name", "超额已出账卡",
+                "include_in_net_worth", true,
+                "opening_balance_cent", -10000L,
+                "opening_effective_date", "2026-03-06",
+                "opening_billed_debt_cent", 20000L
+        ), alice.accessToken());
+        assertThat(overBilled.statusCode()).isEqualTo(400);
+        assertThat(validateResponse(overBilled, "ErrorResponse").get("error_code").asText())
+                .isEqualTo("INVALID_OPENING_BILLED_DEBT");
+
+        // 3. Pre-bookkeeping opening edit is an initialization edit guarded by balance version
+        HttpResponse<String> raise = patchJson("/api/v1/accounts/" + cardId, bodyMap(
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "base_seq", "1",
+                "name", "建户确认卡",
+                "icon_key", "bank_cmb",
+                "include_in_net_worth", true,
+                "opening_balance_cent", -120000L,
+                "sort", 0,
+                "statement_day", 5,
+                "due_day_rule", Map.of("rule_type", "fixed_day", "value", 25),
+                "statement_day_inclusion", "previous_cycle",
+                "initialization_only", true,
+                "expected_account_balance_version", "1"
+        ), alice.accessToken());
+        assertThat(raise.statusCode()).isEqualTo(200);
+        JsonNode afterRaise = validateResponse(raise, "AccountDto");
+        assertThat(afterRaise.get("opening_balance_cent").asLong()).isEqualTo(-120000L);
+        assertThat(afterRaise.get("debt_baseline_state").asText()).isEqualTo("confirmed");
+        assertThat(afterRaise.get("opening_billed_debt_cent").asLong()).isEqualTo(80000L);
+        assertThat(afterRaise.get("baseline_statement_date").asText()).isEqualTo("2026-03-05");
+        assertThat(afterRaise.get("account_balance_version").asText()).isEqualTo("2");
+
+        // 4. Stale expected version is rejected even before any bookkeeping record exists
+        HttpResponse<String> stale = patchJson("/api/v1/accounts/" + cardId, bodyMap(
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "base_seq", "2",
+                "name", "建户确认卡",
+                "icon_key", "bank_cmb",
+                "include_in_net_worth", true,
+                "opening_balance_cent", -110000L,
+                "sort", 0,
+                "statement_day", 5,
+                "due_day_rule", Map.of("rule_type", "fixed_day", "value", 25),
+                "statement_day_inclusion", "previous_cycle",
+                "initialization_only", true,
+                "expected_account_balance_version", "1"
+        ), alice.accessToken());
+        assertThat(stale.statusCode()).isEqualTo(409);
+        assertThat(validateResponse(stale, "ErrorResponse").get("error_code").asText())
+                .isEqualTo("ACCOUNT_BALANCE_VERSION_MISMATCH");
+
+        // 5. Shrinking debt below the confirmed billed amount resets the split to pending
+        HttpResponse<String> shrink = patchJson("/api/v1/accounts/" + cardId, bodyMap(
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "base_seq", "2",
+                "name", "建户确认卡",
+                "icon_key", "bank_cmb",
+                "include_in_net_worth", true,
+                "opening_balance_cent", -60000L,
+                "sort", 0,
+                "statement_day", 5,
+                "due_day_rule", Map.of("rule_type", "fixed_day", "value", 25),
+                "statement_day_inclusion", "previous_cycle",
+                "initialization_only", true,
+                "expected_account_balance_version", "2"
+        ), alice.accessToken());
+        assertThat(shrink.statusCode()).isEqualTo(200);
+        JsonNode afterShrink = validateResponse(shrink, "AccountDto");
+        assertThat(afterShrink.get("debt_baseline_state").asText()).isEqualTo("pending_split");
+        assertThat(afterShrink.get("opening_billed_debt_cent").isNull()).isTrue();
+        assertThat(afterShrink.get("baseline_statement_date").isNull()).isTrue();
+
+        // 6. A real bookkeeping record blocks initialization-only edits
+        UUID ledgerId = jdbcClient.sql("""
+                SELECT ledger_id FROM ledger_members WHERE user_id = :uid AND status = 'active' LIMIT 1
+                """).param("uid", UUID.fromString(alice.userId())).query(UUID.class).single();
+        UUID expCatId = jdbcClient.sql("""
+                SELECT id FROM categories WHERE ledger_id = :lid AND kind = 'expense' LIMIT 1
+                """).param("lid", ledgerId).query(UUID.class).single();
+        jdbcClient.sql("""
+                INSERT INTO transactions (
+                    id, scope, owner_user_id, ledger_id, author_detached, type, amount_cent,
+                    account_id, category_id, source, biz_date, created_by, last_seq
+                ) VALUES (
+                    :txId, 'ledger', :uid, :lid, false, 'expense', 3500,
+                    :accId, :catId, 'manual', DATE '2026-03-10', :uid, 1
+                )
+                """)
+                .param("txId", UUID.randomUUID())
+                .param("uid", UUID.fromString(alice.userId()))
+                .param("lid", ledgerId)
+                .param("accId", cardId)
+                .param("catId", expCatId)
+                .update();
+        HttpResponse<String> blocked = patchJson("/api/v1/accounts/" + cardId, bodyMap(
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "base_seq", "3",
+                "name", "建户确认卡",
+                "icon_key", "bank_cmb",
+                "include_in_net_worth", true,
+                "opening_balance_cent", -50000L,
+                "sort", 0,
+                "statement_day", 5,
+                "due_day_rule", Map.of("rule_type", "fixed_day", "value", 25),
+                "statement_day_inclusion", "previous_cycle",
+                "initialization_only", true,
+                "expected_account_balance_version", "3"
+        ), alice.accessToken());
+        assertThat(blocked.statusCode()).isEqualTo(409);
+        assertThat(validateResponse(blocked, "ErrorResponse").get("error_code").asText())
+                .isEqualTo("ACCOUNT_BALANCE_VERSION_MISMATCH");
+
+        // 7. Booked accounts still allow historical opening shifts when the guard flag is absent
+        HttpResponse<String> legacy = patchJson("/api/v1/accounts/" + cardId, bodyMap(
+                "mutation_id", UUID.randomUUID().toString(),
+                "instance_id", alice.instanceId(),
+                "sync_epoch", alice.syncEpoch(),
+                "base_seq", "3",
+                "name", "建户确认卡",
+                "icon_key", "bank_cmb",
+                "include_in_net_worth", true,
+                "opening_balance_cent", -50000L,
+                "sort", 0,
+                "statement_day", 5,
+                "due_day_rule", Map.of("rule_type", "fixed_day", "value", 25),
+                "statement_day_inclusion", "previous_cycle"
+        ), alice.accessToken());
+        assertThat(legacy.statusCode()).isEqualTo(200);
+        assertThat(validateResponse(legacy, "AccountDto").get("opening_balance_cent").asLong())
+                .isEqualTo(-50000L);
+    }
 }

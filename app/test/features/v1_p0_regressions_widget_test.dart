@@ -1194,14 +1194,15 @@ void main() {
         await tester.tap(find.byKey(const Key('balance_keypad_confirm_btn')));
         await tester.pumpAndSettle();
 
-        // Set 总额度 via bottom sheet
+        // Set 总额度 via the app's custom keypad bottom sheet
         await tester.tap(find.byKey(const Key('credit_limit_row')));
         await tester.pumpAndSettle();
         expect(find.text('设置总额度'), findsOneWidget);
-        await tester.enterText(
-          find.byKey(const Key('credit_limit_input')),
-          '30000',
-        );
+        expect(find.byKey(const Key('keypad_key_1')), findsOneWidget);
+        for (final ch in '30000'.split('')) {
+          await tester.tap(find.byKey(Key('keypad_key_$ch')));
+          await tester.pump();
+        }
         await tester.tap(find.byKey(const Key('credit_limit_confirm_button')));
         await tester.pumpAndSettle();
         expect(find.text('30,000.00'), findsOneWidget);

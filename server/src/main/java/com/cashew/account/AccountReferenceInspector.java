@@ -72,6 +72,38 @@ public class AccountReferenceInspector {
         return false;
     }
 
+    /**
+     * True when the account already carries bookkeeping records (active transactions or adjustments).
+     * Soft-deleted rows are ignored, so an account whose only records were deleted can still be re-initialized.
+     */
+    public boolean hasActiveBookkeepingRecords(UUID accountId) {
+        if (tableExists("transactions")) {
+            Boolean found = jdbcClient.sql("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM transactions
+                        WHERE deleted_at IS NULL
+                          AND (account_id = :accountId OR to_account_id = :accountId)
+                    )
+                    """).param("accountId", accountId).query(Boolean.class).single();
+            if (Boolean.TRUE.equals(found)) {
+                return true;
+            }
+        }
+        if (tableExists("account_adjustments")) {
+            Boolean found = jdbcClient.sql("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM account_adjustments
+                        WHERE deleted_at IS NULL
+                          AND account_id = :accountId
+                    )
+                    """).param("accountId", accountId).query(Boolean.class).single();
+            if (Boolean.TRUE.equals(found)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public Optional<LocalDate> findEarliestActiveEffectiveDate(UUID accountId) {
         LocalDate earliest = null;
         if (tableExists("transactions")) {

@@ -237,7 +237,7 @@
       "pending_split_expected": {
         "debt_baseline_state": "pending_split",
         "statement_due_status": "insufficient_data",
-        "display_label": "资料不足"
+        "display_label": "待确认本期已出账"
       },
       "valid_splits": [
         {

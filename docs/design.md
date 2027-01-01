@@ -174,7 +174,8 @@
   - `due_day_rule`：固定日 | 出账日后 N 天（互斥参数，`N ∈ [1, 28]`；需与 `statement_day` 成对配置）
   - `statement_day_inclusion`：出账日当天账单算上一期/下一期开关，统一适用于消费、还款、退款及对账调整
   - `debt_baseline_state`：`pending_split | confirmed`
-  - `baseline_statement_date`（DATE，可空）与 `opening_billed_debt_cent`（BIGINT，约束 `0 ≤ opening_billed_debt_cent ≤ max(0, −opening_balance_cent)`，可空）：记录开卡时用户确认的首期已出账基准日与已出账欠款事实（未出账欠款由期初总欠款减去 `opening_billed_debt_cent` 派生）；开卡有负期初欠款但尚未确认分拆时置 `pending_split`（首期「本期应还」显示「资料不足」），确认分拆并写入上述两字段后置 `confirmed`，保证任意重装均可无损重建首期应还
+  - `baseline_statement_date`（DATE，可空）与 `opening_billed_debt_cent`（BIGINT，约束 `0 ≤ opening_billed_debt_cent ≤ max(0, −opening_balance_cent)`，可空）：记录开卡时用户确认的首期已出账基准日与已出账欠款事实（未出账欠款由期初总欠款减去 `opening_billed_debt_cent` 派生）；开卡有负期初欠款但尚未确认分拆时置 `pending_split`（首期「本期应还」显示「待确认本期已出账」）。这两个事实可在建户或未记账前的初始化修改时直接随 `account:create` / `account:update` 提交（不再强制走在线命令），确认后置 `confirmed`，保证任意重装均可无损重建首期应还；已记账后确认分拆仍走在线 `/credit-card-split` 命令。
+  - **初始化修改口径**：账户尚无任何有效流水或有效 `account_adjustment` 时，修改余额/期初生效日/信用卡初始化字段都属于「初始化改动」，直接更新期初事实（不生成 `account_adjustment`、不生成平账流水）；客户端在 `account:update` 携带 `initialization_only: true` 与 `expected_account_balance_version`，服务端在锁内校验无有效记账且版本未变，否则以 `ACCOUNT_BALANCE_VERSION_MISMATCH` 冲突返回。已有有效记账（含软删除不计）后，改余额恢复为对账调整/平账流程。历史补录前移生效日与 CSV 导入不传该守卫，仍按既有规则允许调整期初。
   - **不存「欠款总数」可写字段**——欠款与可用额度永远由流水与调整重算（§8）
   - v1 不做共享额度
 
@@ -386,8 +387,8 @@
 - 记 `B(t)` = 期初 + 生效日 `≤ t` 的对账调整与流水（跨全部账本、个人转账与归档，按 `statement_day_inclusion` 开关归属）的净余额，仅含满足有效日期 `≥ opening_effective_date`（非空时）的记录
 - **可用额度**（`credit_limit_cent` 非空时）= `max(0, credit_limit_cent − max(0, −B(当前)))`；额度使用进度条在 `credit_limit_cent = 0` 时不除零（按 0% 处理），超额消费时进度条封顶 100% 并标注「已超额」，溢缴时进度条为 0% 并标注溢缴金额
 - **首期已出账基线**：若当前账期出账日 `T_s` 等于 `baseline_statement_date`（或开卡时已有未分拆总欠款），则：
-  - `debt_baseline_state = pending_split`：首期「本期应还」显示「资料不足」并引导进入卡片详情确认分拆（跨过下一个自然出账日后，新账期由全量流水自然覆盖 `T_s` 自动转正常计算）
-  - `debt_baseline_state = confirmed`：首期 `T_s` 的本期应还以 `opening_billed_debt_cent` 为基准（加上 `≤ T_s` 的后续补录与调整），确保不同分拆方案重装后精确重建；修改账单日、归属开关或期初余额后若仍处于首期则提示重新核对分拆
+  - `debt_baseline_state = pending_split`：首期「本期应还」显示「待确认本期已出账」并引导进入卡片详情确认分拆（跨过下一个自然出账日后，新账期由全量流水自然覆盖 `T_s` 自动转正常计算）
+  - `debt_baseline_state = confirmed`：首期 `T_s` 的本期应还以 `opening_billed_debt_cent` 为基准（加上 `≤ T_s` 的后续补录与调整），确保不同分拆方案重装后精确重建；修改期初欠款金额时若仍能覆盖原 `opening_billed_debt_cent` 则保留已确认基线，否则回到 `pending_split`；未同时提交已出账欠款时，修改账单日、归属开关或期初生效日会回到 `pending_split` 并在首期提示重新核对（初始化修改中显式提交的已出账欠款视为按新边界重新确认基线）
 - **常规本期应还** = `max(0, −B(出账日 T_s))`
 - **剩余应还与本期已还（按事件流逐步累计余额顺序重放，单调非增防旧账单复活）**：
   - 记出账日 `T_s` 结束时的账户有符号净余额为初值 `running_balance = B(T_s)`，本期未清初值 `rem = 本期应还`；初始抵扣分项：真实还款抵扣 `cash_repaid = 0`（还款 + 退至该卡退款）、收入抵扣 `income_offset = 0`（直接记入该信用卡的 `income`）、对账调减抵扣 `adj_reduced = 0`。

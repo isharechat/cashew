@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:cashew_app/core/network/network.dart';
 import 'package:cashew_app/core/storage/storage.dart';
 import 'package:cashew_app/core/theme/theme.dart';
@@ -170,6 +172,25 @@ Future<({CashewDatabase db, CashewAppController ctrl})> _seed() async {
           ),
         );
   }
+  // Unbooked credit card: no transactions/adjustments yet, so edits are initialization edits.
+  await db
+      .into(db.localAccounts)
+      .insert(
+        LocalAccountsCompanion.insert(
+          id: 'acc_credit_new',
+          instanceId: instanceId,
+          userId: userId,
+          accountGroup: 'credit',
+          subType: 'credit_card',
+          iconKey: 'bank_boc',
+          name: '新信用卡',
+          openingBalanceCent: const Value(-100000),
+          openingEffectiveDate: const Value('2026-12-01'),
+          lastSeq: const Value('1'),
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
   await db
       .into(db.localTransactions)
       .insert(
@@ -185,6 +206,49 @@ Future<({CashewDatabase db, CashewAppController ctrl})> _seed() async {
           accountId: const Value('acc_fund'),
           categoryId: const Value('cat_exp'),
           bizDate: '2026-12-10',
+          bizTime: const Value('12:00'),
+          createdBy: userId,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+  // Net-zero pair makes acc_credit already booked (balance stays -1,000.00).
+  await db
+      .into(db.localTransactions)
+      .insert(
+        LocalTransactionsCompanion.insert(
+          id: 'tx_credit_exp',
+          instanceId: instanceId,
+          userId: userId,
+          scope: 'ledger',
+          ownerUserId: userId,
+          ledgerId: const Value(ledgerId),
+          type: 'expense',
+          amountCent: 5000,
+          accountId: const Value('acc_credit'),
+          categoryId: const Value('cat_exp'),
+          bizDate: '2026-12-12',
+          bizTime: const Value('12:00'),
+          createdBy: userId,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+  await db
+      .into(db.localTransactions)
+      .insert(
+        LocalTransactionsCompanion.insert(
+          id: 'tx_credit_inc',
+          instanceId: instanceId,
+          userId: userId,
+          scope: 'ledger',
+          ownerUserId: userId,
+          ledgerId: const Value(ledgerId),
+          type: 'income',
+          amountCent: 5000,
+          accountId: const Value('acc_credit'),
+          categoryId: const Value('cat_inc'),
+          bizDate: '2026-12-13',
           bizTime: const Value('12:00'),
           createdBy: userId,
           createdAt: now,
@@ -369,6 +433,95 @@ void main() {
       await tester.tap(find.byKey(const Key('account_form_save_button')));
       await tester.pumpAndSettle();
       expect(find.text('平账：欠款 ¥1,000.00 → 溢缴 ¥800.00'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'unbooked account balance edit updates opening facts offline without reconcile or adjustment',
+    (tester) async {
+      final (:db, :ctrl) = await _seed();
+      addTearDown(db.close);
+      final credit = ctrl.accounts.firstWhere((a) => a.id == 'acc_credit_new');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: CashewTheme.light(),
+          home: AddEditAccountScreen(
+            controller: ctrl,
+            accountGroup: credit.accountGroup,
+            subType: credit.subType,
+            initialIconKey: credit.iconKey,
+            existing: credit,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Unbooked credit card exposes the first-statement billed debt row.
+      expect(find.byKey(const Key('credit_billed_debt_row')), findsOneWidget);
+      expect(find.text('待确认'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('credit_billed_debt_row')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('keypad_key_1')), findsOneWidget);
+      for (final ch in '300'.split('')) {
+        await tester.tap(find.byKey(Key('keypad_key_$ch')));
+        await tester.pump();
+      }
+      await tester.tap(
+        find.byKey(const Key('credit_billed_debt_confirm_button')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('¥300.00'), findsOneWidget);
+
+      // Change debt 1,000.00 -> 800.00 via keypad.
+      await tester.tap(find.byKey(const Key('account_form_balance_input')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('balance_keypad_secondary_btn')));
+      await tester.pumpAndSettle();
+      for (final ch in '800'.split('')) {
+        await tester.tap(find.byKey(Key('keypad_key_$ch')));
+      }
+      await tester.tap(find.byKey(const Key('balance_keypad_confirm_btn')));
+      await tester.pumpAndSettle();
+
+      // No reconcile switch; initialization hint instead.
+      expect(
+        find.byKey(const Key('account_form_reconcile_switch')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('account_form_initialization_hint')),
+        findsOneWidget,
+      );
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('account_form_save_button')),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.byKey(const Key('account_form_save_button')));
+      await tester.pumpAndSettle();
+
+      final updated = ctrl.accounts.firstWhere(
+        (a) => a.id == 'acc_credit_new',
+      );
+      expect(updated.openingBalanceCent, -80000);
+      expect(updated.accountBalanceVersion, '2');
+      expect(updated.debtBaselineState, 'confirmed');
+      expect(updated.openingBilledDebtCent, 30000);
+      expect(ctrl.accountAdjustments, isEmpty);
+
+      final outbox = await ctrl.accountRepository.listPendingAccountOutbox(
+        '11111111-1111-4111-8111-111111111111',
+        '22222222-2222-4222-8222-222222222222',
+      );
+      final payload =
+          jsonDecode(outbox.single.payloadJson) as Map<String, dynamic>;
+      expect(payload['initialization_only'], isTrue);
+      expect(payload['expected_account_balance_version'], '1');
+      expect(payload['opening_billed_debt_cent'], 30000);
+      expect(payload['opening_balance_cent'], -80000);
     },
   );
 

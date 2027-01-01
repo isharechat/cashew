@@ -881,6 +881,135 @@ class DualDomainSyncIntegrationTest extends AbstractIntegrationTest {
         assertThat(postMigSpend).isEqualTo(10000L);
     }
 
+    @Test
+    void syncPushAcceptsCreditInitializationSplitAndBlocksStaleInitializationUpdate() throws Exception {
+        mutableClock.freezeAt(Instant.parse("2026-03-15T04:00:00Z"));
+        SyncActor actor = registerAndPrepare("init_push@example.com", "InitPush");
+        UUID cardId = UUID.randomUUID();
+
+        // 1. Sync-created credit account can confirm its first-statement billed debt at creation
+        HttpResponse<String> createRes = postJson("/api/v1/sync/push", bodyMap(
+                "instance_id", actor.instanceId(), "sync_epoch", actor.syncEpoch(),
+                "mutations", List.of(bodyMap(
+                        "mutation_id", UUID.randomUUID(), "scope", "user", "entity_type", "account",
+                        "operation", "create", "entity_id", cardId,
+                        "payload", bodyMap(
+                                "account_group", "credit", "sub_type", "credit_card",
+                                "icon_key", "bank_cmb", "name", "同步建户卡",
+                                "include_in_net_worth", true,
+                                "opening_balance_cent", -100000L,
+                                "opening_effective_date", "2026-03-06",
+                                "statement_day", 5,
+                                "due_day_rule", bodyMap("rule_type", "fixed_day", "value", 25),
+                                "statement_day_inclusion", "previous_cycle",
+                                "opening_billed_debt_cent", 80000L
+                        )
+                ))
+        ), actor.token());
+        assertThat(createRes.statusCode()).isEqualTo(200);
+        assertThat(validateResponse(createRes, "SyncPushResponse").get("results").get(0).get("status").asText())
+                .isEqualTo("accepted");
+        assertThat(jdbcClient.sql("SELECT debt_baseline_state FROM accounts WHERE id = :id")
+                .param("id", cardId).query(String.class).single()).isEqualTo("confirmed");
+        assertThat(jdbcClient.sql("SELECT opening_billed_debt_cent FROM accounts WHERE id = :id")
+                .param("id", cardId).query(Long.class).single()).isEqualTo(80000L);
+        assertThat(jdbcClient.sql("SELECT baseline_statement_date::text FROM accounts WHERE id = :id")
+                .param("id", cardId).query(String.class).single()).isEqualTo("2026-03-05");
+
+        // 2. Pre-bookkeeping opening edit carrying the guard is accepted and bumps balance version
+        HttpResponse<String> initUpdate = postJson("/api/v1/sync/push", bodyMap(
+                "instance_id", actor.instanceId(), "sync_epoch", actor.syncEpoch(),
+                "mutations", List.of(bodyMap(
+                        "mutation_id", UUID.randomUUID(), "scope", "user", "entity_type", "account",
+                        "operation", "update", "entity_id", cardId, "base_seq", "1",
+                        "payload", bodyMap(
+                                "name", "同步建户卡", "icon_key", "bank_cmb",
+                                "opening_balance_cent", -120000L,
+                                "opening_effective_date", "2026-03-06",
+                                "initialization_only", true,
+                                "expected_account_balance_version", "1"
+                        )
+                ))
+        ), actor.token());
+        assertThat(initUpdate.statusCode()).isEqualTo(200);
+        JsonNode initResult = validateResponse(initUpdate, "SyncPushResponse").get("results").get(0);
+        assertThat(initResult.get("status").asText()).isEqualTo("accepted");
+        assertThat(initResult.get("account_balance_versions").get(cardId.toString()).asText()).isEqualTo("2");
+        assertThat(jdbcClient.sql("SELECT debt_baseline_state FROM accounts WHERE id = :id")
+                .param("id", cardId).query(String.class).single()).isEqualTo("confirmed");
+        assertThat(jdbcClient.sql("SELECT opening_billed_debt_cent FROM accounts WHERE id = :id")
+                .param("id", cardId).query(Long.class).single()).isEqualTo(80000L);
+
+        // 3. A first bookkeeping transaction only bumps account_balance_version (not accounts.last_seq)
+        HttpResponse<String> txPush = postJson("/api/v1/sync/push", bodyMap(
+                "instance_id", actor.instanceId(), "sync_epoch", actor.syncEpoch(),
+                "mutations", List.of(bodyMap(
+                        "mutation_id", UUID.randomUUID(), "scope", "ledger", "entity_type", "transaction",
+                        "operation", "create", "entity_id", UUID.randomUUID(),
+                        "ledger_id", actor.dailyLedgerId(),
+                        "membership_epoch", actor.dailyMembershipEpoch(),
+                        "content_epoch", actor.dailyContentEpoch(),
+                        "payload", bodyMap(
+                                "type", "expense",
+                                "amount_cent", 12500L,
+                                "account_id", cardId,
+                                "category_id", actor.expenseCategoryId(),
+                                "biz_date", "2026-03-10",
+                                "biz_time", "12:30"
+                        )
+                ))
+        ), actor.token());
+        assertThat(txPush.statusCode()).isEqualTo(200);
+        assertThat(validateResponse(txPush, "SyncPushResponse").get("results").get(0).get("status").asText())
+                .isEqualTo("accepted");
+        assertThat(jdbcClient.sql("SELECT last_seq FROM accounts WHERE id = :id")
+                .param("id", cardId).query(Long.class).single()).isEqualTo(2L);
+        assertThat(jdbcClient.sql("SELECT account_balance_version FROM accounts WHERE id = :id")
+                .param("id", cardId).query(Long.class).single()).isEqualTo(3L);
+
+        // 4. Later initialization-only update from a stale client conflicts instead of overwriting
+        HttpResponse<String> stalePush = postJson("/api/v1/sync/push", bodyMap(
+                "instance_id", actor.instanceId(), "sync_epoch", actor.syncEpoch(),
+                "mutations", List.of(bodyMap(
+                        "mutation_id", UUID.randomUUID(), "scope", "user", "entity_type", "account",
+                        "operation", "update", "entity_id", cardId, "base_seq", "2",
+                        "payload", bodyMap(
+                                "name", "同步建户卡", "icon_key", "bank_cmb",
+                                "opening_balance_cent", -90000L,
+                                "opening_effective_date", "2026-03-06",
+                                "initialization_only", true,
+                                "expected_account_balance_version", "2"
+                        )
+                ))
+        ), actor.token());
+        assertThat(stalePush.statusCode()).isEqualTo(200);
+        JsonNode staleResult = validateResponse(stalePush, "SyncPushResponse").get("results").get(0);
+        assertThat(staleResult.get("status").asText()).isEqualTo("conflict");
+        assertThat(staleResult.get("error_code").asText()).isEqualTo("ACCOUNT_BALANCE_VERSION_MISMATCH");
+        assertThat(staleResult.get("server_record").get("opening_balance_cent").asLong()).isEqualTo(-120000L);
+        assertThat(jdbcClient.sql("SELECT opening_balance_cent FROM accounts WHERE id = :id")
+                .param("id", cardId).query(Long.class).single()).isEqualTo(-120000L);
+
+        // 5. Without the guard flag (historical补录 / CSV import), opening edits still apply
+        HttpResponse<String> legacyPush = postJson("/api/v1/sync/push", bodyMap(
+                "instance_id", actor.instanceId(), "sync_epoch", actor.syncEpoch(),
+                "mutations", List.of(bodyMap(
+                        "mutation_id", UUID.randomUUID(), "scope", "user", "entity_type", "account",
+                        "operation", "update", "entity_id", cardId, "base_seq", "2",
+                        "payload", bodyMap(
+                                "name", "同步建户卡", "icon_key", "bank_cmb",
+                                "opening_balance_cent", -90000L,
+                                "opening_effective_date", "2026-03-06"
+                        )
+                ))
+        ), actor.token());
+        assertThat(legacyPush.statusCode()).isEqualTo(200);
+        assertThat(validateResponse(legacyPush, "SyncPushResponse").get("results").get(0).get("status").asText())
+                .isEqualTo("accepted");
+        assertThat(jdbcClient.sql("SELECT opening_balance_cent FROM accounts WHERE id = :id")
+                .param("id", cardId).query(Long.class).single()).isEqualTo(-90000L);
+    }
+
     private long sumActiveExpenseInPull(SyncActor actor, String roundId, UUID ledgerId) throws Exception {
         HttpResponse<String> res = postJson("/api/v1/sync/pull/ledger", bodyMap(
                 "instance_id", actor.instanceId(),

@@ -98,6 +98,7 @@ class AccountRepository {
     int? statementDay,
     CreditCardDueDayRule? dueDayRule,
     String? statementDayInclusion,
+    int? openingBilledDebtCent,
     String? nowIso,
     bool coalescePending = false,
   }) async {
@@ -115,9 +116,16 @@ class AccountRepository {
     }
 
     final effectiveDate = openingBalanceCent == 0 ? null : clientCreatedBizDate;
-    final debtBaselineState = accountGroup == AccountCatalog.groupCredit
-        ? (openingBalanceCent < 0 ? 'pending_split' : 'confirmed')
-        : null;
+    final split = accountGroup == AccountCatalog.groupCredit
+        ? _requestedOpeningSplit(
+            openingBalanceCent: openingBalanceCent,
+            statementDay: statementDay,
+            billedCent: openingBilledDebtCent,
+            baselineDate: null,
+            today: clientCreatedBizDate,
+          )
+        : (state: null, date: null, billed: null);
+    final debtBaselineState = split.state;
     final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
 
     return _db.transaction(() async {
@@ -157,6 +165,8 @@ class AccountRepository {
               dueDayRuleValue: Value(dueDayRule?.value),
               statementDayInclusion: Value(statementDayInclusion),
               debtBaselineState: Value(debtBaselineState),
+              baselineStatementDate: Value(split.date),
+              openingBilledDebtCent: Value(split.billed),
               createdAt: timestamp,
               updatedAt: timestamp,
               lastSeq: const Value('0'),
@@ -177,6 +187,10 @@ class AccountRepository {
         'statement_day': statementDay,
         'due_day_rule': dueDayRule?.toJson(),
         'statement_day_inclusion': statementDayInclusion,
+        if (accountGroup == AccountCatalog.groupCredit) ...{
+          'opening_billed_debt_cent': split.billed,
+          'baseline_statement_date': split.date,
+        },
       };
 
       await _outbox.enqueueOrCoalesce(
@@ -217,6 +231,9 @@ class AccountRepository {
     int? statementDay,
     CreditCardDueDayRule? dueDayRule,
     String? statementDayInclusion,
+    int? openingBilledDebtCent,
+    bool updateOpeningSplit = false,
+    bool initializationOnly = false,
     String? nowIso,
     bool coalescePending = false,
   }) async {
@@ -295,8 +312,33 @@ class AccountRepository {
         }
       }
 
-      final resetSplit = existing.accountGroup == 'credit' && (openingChanged || effectiveDateChanged ||
-          existing.statementDay != statementDay || existing.statementDayInclusion != statementDayInclusion);
+      final isCredit = existing.accountGroup == AccountCatalog.groupCredit;
+      final split = isCredit && updateOpeningSplit && openingBilledDebtCent != null
+          ? _requestedOpeningSplit(
+              openingBalanceCent: openingBalanceCent,
+              statementDay: statementDay,
+              billedCent: openingBilledDebtCent,
+              baselineDate: existing.debtBaselineState == 'confirmed' &&
+                      existing.openingBilledDebtCent == openingBilledDebtCent &&
+                      existing.statementDay == statementDay
+                  ? existing.baselineStatementDate
+                  : null,
+              today: clientBizDateFallback ?? timestamp.substring(0, 10),
+            )
+          : _derivedOpeningSplit(
+              isCredit: isCredit,
+              oldState: existing.debtBaselineState,
+              oldDate: existing.baselineStatementDate,
+              oldBilled: existing.openingBilledDebtCent,
+              oldOpening: existing.openingBalanceCent,
+              oldEffectiveDate: existing.openingEffectiveDate,
+              newOpening: openingBalanceCent,
+              newEffectiveDate: nextEffectiveDate,
+              oldStatementDay: existing.statementDay,
+              newStatementDay: statementDay,
+              oldInclusion: existing.statementDayInclusion,
+              newInclusion: statementDayInclusion,
+            );
       final nextBalanceVersion = openingChanged || effectiveDateChanged
           ? (BigInt.parse(existing.accountBalanceVersion) + BigInt.one)
                 .toString()
@@ -323,9 +365,9 @@ class AccountRepository {
               openingBalanceCent: Value(openingBalanceCent),
               openingEffectiveDate: Value(nextEffectiveDate),
               accountBalanceVersion: Value(nextBalanceVersion),
-              debtBaselineState: resetSplit ? Value(openingBalanceCent < 0 ? 'pending_split' : 'confirmed') : const Value.absent(),
-              baselineStatementDate: resetSplit ? const Value(null) : const Value.absent(),
-              openingBilledDebtCent: resetSplit ? const Value(null) : const Value.absent(),
+              debtBaselineState: Value(split.state),
+              baselineStatementDate: Value(split.date),
+              openingBilledDebtCent: Value(split.billed),
               sort: Value(sort),
               creditLimitCent: Value(creditLimitCent),
               statementDay: Value(statementDay),
@@ -349,6 +391,14 @@ class AccountRepository {
         'statement_day': statementDay,
         'due_day_rule': dueDayRule?.toJson(),
         'statement_day_inclusion': statementDayInclusion,
+        if (isCredit && updateOpeningSplit && openingBilledDebtCent != null) ...{
+          'opening_billed_debt_cent': split.billed,
+          'baseline_statement_date': split.date,
+        },
+        if (initializationOnly && (openingChanged || effectiveDateChanged)) ...{
+          'initialization_only': true,
+          'expected_account_balance_version': existing.accountBalanceVersion,
+        },
       };
 
       await _outbox.enqueueOrCoalesce(
@@ -762,6 +812,148 @@ class AccountRepository {
               ..limit(1))
             .get();
     return active.map((m) => m.mutationId).toList(growable: false);
+  }
+
+  /// Mirrors server `AccountService.requestedOpeningSplit`: an explicitly supplied billed debt
+  /// confirms the first-statement baseline, null keeps the account pending.
+  static ({String? state, String? date, int? billed}) _requestedOpeningSplit({
+    required int openingBalanceCent,
+    required int? statementDay,
+    required int? billedCent,
+    required String? baselineDate,
+    required String today,
+  }) {
+    if (billedCent == null) {
+      return (
+        state: openingBalanceCent < 0 ? 'pending_split' : 'confirmed',
+        date: null,
+        billed: null,
+      );
+    }
+    final maxDebt = openingBalanceCent < 0 ? -openingBalanceCent : 0;
+    if (billedCent < 0 || billedCent > maxDebt) {
+      throw const AccountStorageException(
+        errorCode: 'INVALID_OPENING_BILLED_DEBT',
+        message: '已出账欠款须在 ¥0.00 与开卡总欠款之间',
+      );
+    }
+    if (openingBalanceCent >= 0) {
+      return (state: 'confirmed', date: null, billed: null);
+    }
+    final baseline = baselineDate ??
+        (statementDay == null
+            ? null
+            : latestStatementDateOnOrBefore(today, statementDay));
+    if (statementDay != null && baseline != null) {
+      final parts = baseline.split('-');
+      final year = int.parse(parts[0]);
+      final month = int.parse(parts[1]);
+      final expected = statementDay < _lastDayOfMonth(year, month)
+          ? statementDay
+          : _lastDayOfMonth(year, month);
+      if (int.parse(parts[2]) != expected) {
+        throw AccountStorageException(
+          errorCode: 'VALIDATION_FAILED',
+          message: '期初账单日须与出账日一致（每月$expected 日）',
+        );
+      }
+    }
+    return (state: 'confirmed', date: baseline, billed: billedCent);
+  }
+
+  /// Mirrors server `AccountService.openingSplit`: only the opening amount may move while keeping
+  /// a confirmed first-statement baseline, and only while the new debt still covers it.
+  static ({String? state, String? date, int? billed}) _derivedOpeningSplit({
+    required bool isCredit,
+    required String? oldState,
+    required String? oldDate,
+    required int? oldBilled,
+    required int oldOpening,
+    required String? oldEffectiveDate,
+    required int newOpening,
+    required String? newEffectiveDate,
+    required int? oldStatementDay,
+    required int? newStatementDay,
+    required String? oldInclusion,
+    required String? newInclusion,
+  }) {
+    if (!isCredit) return (state: null, date: null, billed: null);
+    final boundaryChanged = newEffectiveDate != oldEffectiveDate ||
+        newStatementDay != oldStatementDay ||
+        newInclusion != oldInclusion;
+    if (boundaryChanged) {
+      return (
+        state: newOpening < 0 ? 'pending_split' : 'confirmed',
+        date: null,
+        billed: null,
+      );
+    }
+    if (newOpening == oldOpening) {
+      return (state: oldState, date: oldDate, billed: oldBilled);
+    }
+    final maxDebt = newOpening < 0 ? -newOpening : 0;
+    if (oldState == 'confirmed' && oldBilled != null && oldBilled <= maxDebt) {
+      return (state: 'confirmed', date: oldDate, billed: oldBilled);
+    }
+    return (
+      state: newOpening < 0 ? 'pending_split' : 'confirmed',
+      date: null,
+      billed: null,
+    );
+  }
+
+  static int _lastDayOfMonth(int year, int month) =>
+      DateTime.utc(year, month + 1, 0).day;
+
+  /// Latest statement date on or before [asOf] (`YYYY-MM-DD`); short months clamp to month end.
+  static String latestStatementDateOnOrBefore(String asOf, int statementDay) {
+    final parts = asOf.split('-');
+    final year = int.parse(parts[0]);
+    final month = int.parse(parts[1]);
+    final day = int.parse(parts[2]);
+    String fmt(int y, int m, int d) =>
+        '${y.toString().padLeft(4, '0')}-${m.toString().padLeft(2, '0')}-${d.toString().padLeft(2, '0')}';
+    final thisDay = statementDay < _lastDayOfMonth(year, month)
+        ? statementDay
+        : _lastDayOfMonth(year, month);
+    if (thisDay <= day) return fmt(year, month, thisDay);
+    final prevMonth = month == 1 ? 12 : month - 1;
+    final prevYear = month == 1 ? year - 1 : year;
+    final prevDay = statementDay < _lastDayOfMonth(prevYear, prevMonth)
+        ? statementDay
+        : _lastDayOfMonth(prevYear, prevMonth);
+    return fmt(prevYear, prevMonth, prevDay);
+  }
+
+  /// True when the account already carries bookkeeping records (active transactions or adjustments).
+  Future<bool> hasActiveBookkeepingRecords({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+  }) async {
+    final tx = await (_db.select(_db.localTransactions)
+          ..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.deletedAt.isNull() &
+                (t.accountId.equals(accountId) |
+                    t.toAccountId.equals(accountId)),
+          )
+          ..limit(1))
+        .getSingleOrNull();
+    if (tx != null) return true;
+    final adj = await (_db.select(_db.localAccountAdjustments)
+          ..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.deletedAt.isNull() &
+                t.accountId.equals(accountId),
+          )
+          ..limit(1))
+        .getSingleOrNull();
+    return adj != null;
   }
 
   static String _normalizeRequired(String raw, String label, int maxLen) {
