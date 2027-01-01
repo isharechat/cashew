@@ -175,7 +175,8 @@
   - `due_day_rule`：固定日 | 出账日后 N 天（互斥参数，`N ∈ [1, 28]`；需与 `statement_day` 成对配置）
   - `statement_day_inclusion`：出账日当天账单算上一期/下一期开关，统一适用于消费、还款、退款及对账调整
   - `debt_baseline_state`：`pending_split | confirmed`
-  - `baseline_statement_date`（DATE，可空）与 `opening_billed_debt_cent`（BIGINT，约束 `0 ≤ opening_billed_debt_cent ≤ max(0, −opening_balance_cent)`，可空）：记录开卡时用户确认的首期已出账基准日与已出账欠款事实（未出账欠款由期初总欠款减去 `opening_billed_debt_cent` 派生）；开卡有负期初欠款但尚未确认分拆时置 `pending_split`（首期「本期应还」显示「资料不足」），确认分拆并写入上述两字段后置 `confirmed`，保证任意重装均可无损重建首期应还
+  - `baseline_statement_date`（DATE，可空）与 `opening_billed_debt_cent`（BIGINT，约束 `0 ≤ opening_billed_debt_cent ≤ max(0, −opening_balance_cent)`，可空）：记录开卡时用户确认的首期已出账基准日与已出账欠款事实（未出账欠款由期初总欠款减去 `opening_billed_debt_cent` 派生）；开卡有负期初欠款但尚未确认分拆时置 `pending_split`（首期「本期应还」显示「待确认本期已出账」）。这两个事实可在建户或未记账前的初始化修改时直接随 `account:create` / `account:update` 提交（不再强制走在线命令），确认后置 `confirmed`，保证任意重装均可无损重建首期应还；已记账后确认分拆仍走在线 `/credit-card-split` 命令。
+  - **初始化修改口径**：账户尚无任何有效流水或有效 `account_adjustment` 时，修改余额/期初生效日/信用卡初始化字段都属于「初始化改动」，直接更新期初事实（不生成 `account_adjustment`、不生成平账流水）；客户端在 `account:update` 携带 `initialization_only: true` 与 `expected_account_balance_version`，服务端在锁内校验无有效记账且版本未变，否则以 `ACCOUNT_BALANCE_VERSION_MISMATCH` 冲突返回。已有有效记账（含软删除不计）后，改余额恢复为对账调整/平账流程。历史补录前移生效日与 CSV 导入不传该守卫，仍按既有规则允许调整期初。
   - **不存「欠款总数」可写字段**——欠款与可用额度永远由流水与调整重算（§8）
   - v1 不做共享额度
 - **投资理财账户边界规则**（仅 `account_group = investment`）：
@@ -233,7 +234,7 @@
 | 每月 | 几号 | 最多 `28` 号（`1–28`），避免部分月份缺失 29/30/31 日 |
 | 每年 | 月-日 | 月 `1–12`，日最多 `28` 号（`1–28`） |
 
-- 触发时刻：固定业务时区当日 `00:00`；服务端维护执行位置，客户端上传的旧任务配置不能回退执行位置
+- 触发时刻：`rule.execution_time`（`HH:mm`，业务时区 Asia/Shanghai，缺省 `00:00`），到达计划执行日该时刻即生成该期流水并写入 `biz_time = rule.execution_time`；服务端维护执行位置，客户端上传的旧任务配置不能回退执行位置
 - 自动暂停条件（写 `paused_reason`）：关联账户归档、关联账户从目标账本解绑（`account_unbound`）、目标分类归档、目标账本被删除/被迁移或本人成员资格失效。暂停后由本人修正配置并手动重新启用，按 §9 重开规则推进
 
 ### 5.7 saving_plan（存钱计划 · 个人域）
@@ -401,8 +402,8 @@
 - 记 `B(t)` = 期初 + 生效日 `≤ t` 的对账调整与流水（跨全部账本、个人转账与归档，按 `statement_day_inclusion` 开关归属）的净余额，仅含满足有效日期 `≥ opening_effective_date`（非空时）的记录
 - **可用额度**（`credit_limit_cent` 非空时）= `max(0, credit_limit_cent − max(0, −B(当前)))`；额度使用进度条在 `credit_limit_cent = 0` 时不除零（按 0% 处理），超额消费时进度条封顶 100% 并标注「已超额」，溢缴时进度条为 0% 并标注溢缴金额
 - **首期已出账基线**：若当前账期出账日 `T_s` 等于 `baseline_statement_date`（或开卡时已有未分拆总欠款），则：
-  - `debt_baseline_state = pending_split`：首期「本期应还」显示「资料不足」并引导进入卡片详情确认分拆（跨过下一个自然出账日后，新账期由全量流水自然覆盖 `T_s` 自动转正常计算）
-  - `debt_baseline_state = confirmed`：首期 `T_s` 的本期应还以 `opening_billed_debt_cent` 为基准（加上 `≤ T_s` 的后续补录与调整），确保不同分拆方案重装后精确重建；修改账单日、归属开关或期初余额后若仍处于首期则提示重新核对分拆
+  - `debt_baseline_state = pending_split`：首期「本期应还」显示「待确认本期已出账」并引导进入卡片详情确认分拆（跨过下一个自然出账日后，新账期由全量流水自然覆盖 `T_s` 自动转正常计算）
+  - `debt_baseline_state = confirmed`：首期 `T_s` 的本期应还以 `opening_billed_debt_cent` 为基准（加上 `≤ T_s` 的后续补录与调整），确保不同分拆方案重装后精确重建；修改期初欠款金额时若仍能覆盖原 `opening_billed_debt_cent` 则保留已确认基线，否则回到 `pending_split`；未同时提交已出账欠款时，修改账单日、归属开关或期初生效日会回到 `pending_split` 并在首期提示重新核对（初始化修改中显式提交的已出账欠款视为按新边界重新确认基线）
 - **常规本期应还** = `max(0, −B(出账日 T_s))`
 - **剩余应还与本期已还（按事件流逐步累计余额顺序重放，单调非增防旧账单复活）**：
   - 记出账日 `T_s` 结束时的账户有符号净余额为初值 `running_balance = B(T_s)`，本期未清初值 `rem = 本期应还`；初始抵扣分项：真实还款抵扣 `cash_repaid = 0`（还款 + 退至该卡退款）、收入抵扣 `income_offset = 0`（直接记入该信用卡的 `income`）、对账调减抵扣 `adj_reduced = 0`。
@@ -438,12 +439,12 @@
 
 ## 9. 周期记账（服务端唯一生成）
 
-- 列表与新建、编辑页按 Figma 29–29G，账户和起止日期复用 07C、07D，账本和分类为单选抽屉。重复周期选每日、每周、每月或每年，执行日通过星期、日期或月日滚轮设置。
+- 列表与新建、编辑页按 Figma 29–29G，账户和起止日期复用 07C、07D，账本和分类为单选抽屉。重复周期选每日、每周、每月或每年，执行日通过星期、日期或月日滚轮设置，执行时间通过时、分滚轮设置（`HH:mm`，默认 `00:00`）；金额输入使用自定义计算器键盘。
 
 - 归属个人域；服务端 cron 生成下一期流水，唯一事实来源；客户端仅管理配置与展示状态
-- 触发：每日按固定业务时区 `00:00` 扫描；调度与审计用绝对时间
+- 触发：服务端每分钟按业务时区扫描，到达「计划执行日 + `rule.execution_time`（缺省 `00:00`）」的到期任务即生成；调度与审计用绝对时间
 - 规则与边界见 §5.6 频率枚举表；`(recurring_task_id, planned_occurrence)` 永久唯一约束落于 `recurring_occurrence_log`（软删流水或账本迁移后仍占位防重）
-- **生成事务**：按 §6.1 锁序锁定涉及账户、个人域与目标账本域计数器 → 校验启用状态、账户未归档、目标账本有效且本人仍为成员、分类未归档 → 写入 `recurring_occurrence_log` 占位 → 生成流水（`expense`/`income` 写目标账本域，`transfer` 写个人域，携带任务 ID 与期次，`biz_time = 00:00`）+ 递增 `account_balance_version` + 签发同步版本 + 推进 `next_run_at`，同一事务提交
+- **生成事务**：按 §6.1 锁序锁定涉及账户、个人域与目标账本域计数器 → 校验启用状态、账户未归档、目标账本有效且本人仍为成员、分类未归档 → 写入 `recurring_occurrence_log` 占位 → 生成流水（`expense`/`income` 写目标账本域，`transfer` 写个人域，携带任务 ID 与期次，`biz_time = rule.execution_time`（缺省 `00:00`））+ 递增 `account_balance_version` + 签发同步版本 + 推进 `next_run_at`，同一事务提交
 - 停机恢复：按期分批补齐，单次 ≤ 31 期（超 31 期分多轮连续批次补完）；暂停期间跳过
 - 暂停后重开：`next_run_at` 推进至启用当日（或之后）的下一有效计划发生期，不补跑暂停区间内的历史期次
 - 改规则只影响未来；客户端上传的旧任务配置不能回退执行位置

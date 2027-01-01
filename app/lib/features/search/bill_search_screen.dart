@@ -42,8 +42,8 @@ enum _SearchOverlay { none, time, filter }
 
 class _BillSearchScreenState extends State<BillSearchScreen> {
   final TextEditingController _keywordCtrl = TextEditingController();
-  final TextEditingController _minAmtCtrl = TextEditingController();
-  final TextEditingController _maxAmtCtrl = TextEditingController();
+  int? _draftMinAmountCent;
+  int? _draftMaxAmountCent;
 
   late BillSearchFilter _filter;
   _SearchOverlay _overlay = _SearchOverlay.none;
@@ -129,8 +129,6 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
   @override
   void dispose() {
     _keywordCtrl.dispose();
-    _minAmtCtrl.dispose();
-    _maxAmtCtrl.dispose();
     super.dispose();
   }
 
@@ -183,34 +181,56 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
         _draftAccountIds = {..._filter.accountIds};
         _draftCategoryIds = {..._filter.categoryIds};
         _draftBillType = _filter.billType;
-        _minAmtCtrl.text = _filter.minAmountCent != null
-            ? CashewMoneyFormat.formatCents(
-                _filter.minAmountCent!,
-                includeCurrencySymbol: false,
-                useGrouping: false,
-              )
-            : '';
-        _maxAmtCtrl.text = _filter.maxAmountCent != null
-            ? CashewMoneyFormat.formatCents(
-                _filter.maxAmountCent!,
-                includeCurrencySymbol: false,
-                useGrouping: false,
-              )
-            : '';
+        _draftMinAmountCent = _filter.minAmountCent;
+        _draftMaxAmountCent = _filter.maxAmountCent;
         _overlay = _SearchOverlay.filter;
       }
     });
   }
 
-  static int? _parseOptionalCents(String raw) {
-    final t = raw.trim().replaceAll(',', '');
-    if (t.isEmpty) return null;
-    final m = RegExp(r'^(\d+)(?:\.(\d{1,2}))?$').firstMatch(t);
-    if (m == null) return null;
-    final y = int.tryParse(m.group(1)!);
-    if (y == null) return null;
-    final f = int.parse((m.group(2) ?? '').padRight(2, '0'));
-    return y * 100 + f;
+  Widget _amountFilterField({
+    required Key fieldKey,
+    required Key sheetKey,
+    required String title,
+    required String hint,
+    required int? cents,
+    required ValueChanged<int?> onPicked,
+  }) {
+    final colors = context.cashewColors;
+    return InkWell(
+      key: fieldKey,
+      borderRadius: BorderRadius.circular(10),
+      onTap: () async {
+        FocusScope.of(context).unfocus();
+        final picked = await CashewAmountKeypadSheet.show(
+          context,
+          title: title,
+          initialCent: cents,
+          allowZero: true,
+          allowClear: true,
+          clearLabel: '清除',
+          sheetKey: sheetKey,
+        );
+        if (picked != null) onPicked(picked.cents);
+      },
+      child: Container(
+        height: 40,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: colors.surfaceSubtle,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        alignment: Alignment.center,
+        child: Text(
+          cents == null ? hint : CashewMoneyFormat.formatCents(cents),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: cents == null
+              ? CashewTypography.caption(color: colors.ink3)
+              : CashewTypography.body(color: colors.ink),
+        ),
+      ),
+    );
   }
 
   Future<void> _openWheelDatePicker({required bool isStart}) async {
@@ -858,29 +878,14 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
             Row(
               children: [
                 Expanded(
-                  child: Container(
-                    height: 40,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    alignment: Alignment.center,
-                    child: TextField(
-                      key: const Key('search_min_amount_input'),
-                      controller: _minAmtCtrl,
-                      textAlign: TextAlign.center,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      style: CashewTypography.body(color: colors.ink),
-                      decoration: InputDecoration(
-                        isDense: true,
-                        border: InputBorder.none,
-                        hintText: '最小金额',
-                        hintStyle: CashewTypography.caption(color: colors.ink3),
-                      ),
-                    ),
+                  child: _amountFilterField(
+                    fieldKey: const Key('search_min_amount_input'),
+                    sheetKey: const Key('search_min_amount_keypad_sheet'),
+                    title: '最小金额',
+                    hint: '最小金额',
+                    cents: _draftMinAmountCent,
+                    onPicked: (v) =>
+                        setState(() => _draftMinAmountCent = v),
                   ),
                 ),
                 Padding(
@@ -888,29 +893,14 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
                   child: Text('~', style: TextStyle(color: colors.ink3)),
                 ),
                 Expanded(
-                  child: Container(
-                    height: 40,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    alignment: Alignment.center,
-                    child: TextField(
-                      key: const Key('search_max_amount_input'),
-                      controller: _maxAmtCtrl,
-                      textAlign: TextAlign.center,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      style: CashewTypography.body(color: colors.ink),
-                      decoration: InputDecoration(
-                        isDense: true,
-                        border: InputBorder.none,
-                        hintText: '最大金额',
-                        hintStyle: CashewTypography.caption(color: colors.ink3),
-                      ),
-                    ),
+                  child: _amountFilterField(
+                    fieldKey: const Key('search_max_amount_input'),
+                    sheetKey: const Key('search_max_amount_keypad_sheet'),
+                    title: '最大金额',
+                    hint: '最大金额',
+                    cents: _draftMaxAmountCent,
+                    onPicked: (v) =>
+                        setState(() => _draftMaxAmountCent = v),
                   ),
                 ),
               ],
@@ -961,9 +951,9 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
                     minHeight: 44,
                     label: '重置',
                     onPressed: () {
-                      _minAmtCtrl.clear();
-                      _maxAmtCtrl.clear();
                       setState(() {
+                        _draftMinAmountCent = null;
+                        _draftMaxAmountCent = null;
                         _draftAccountIds = {};
                         _draftCategoryIds = {};
                         _draftBillType = SearchBillType.all;
@@ -986,22 +976,8 @@ class _BillSearchScreenState extends State<BillSearchScreen> {
                     label: '确定',
                     borderRadius: 14,
                     onPressed: () {
-                      final minAmt = _parseOptionalCents(_minAmtCtrl.text);
-                      final maxAmt = _parseOptionalCents(_maxAmtCtrl.text);
-                      if (_minAmtCtrl.text.trim().isNotEmpty &&
-                          minAmt == null) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('最小金额格式无效')),
-                        );
-                        return;
-                      }
-                      if (_maxAmtCtrl.text.trim().isNotEmpty &&
-                          maxAmt == null) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('最大金额格式无效')),
-                        );
-                        return;
-                      }
+                      final minAmt = _draftMinAmountCent;
+                      final maxAmt = _draftMaxAmountCent;
                       if (minAmt != null && maxAmt != null && minAmt > maxAmt) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(content: Text('最小金额不能大于最大金额')),

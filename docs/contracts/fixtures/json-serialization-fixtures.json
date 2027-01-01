@@ -637,7 +637,8 @@
           "day_of_week": null,
           "day_of_month": 28,
           "month_of_year": null,
-          "day_of_year_month": null
+          "day_of_year_month": null,
+          "execution_time": "09:00"
         },
         "start_date": "2026-01-28",
         "end_date": null,

@@ -13,8 +13,8 @@ class _SavingPlanForm extends StatefulWidget {
 
 class _SavingPlanFormState extends State<_SavingPlanForm> {
   late final TextEditingController _name;
-  late final TextEditingController _amount;
   late String _start;
+  int? _targetCent;
   String? _end;
   late String _icon;
   String? _accountId;
@@ -26,11 +26,7 @@ class _SavingPlanFormState extends State<_SavingPlanForm> {
     super.initState();
     final plan = widget.existing;
     _name = TextEditingController(text: plan?.name);
-    _amount = TextEditingController(
-      text: plan == null
-          ? ''
-          : CashewMoneyFormat.formatCents(plan.targetAmountCent),
-    );
+    _targetCent = plan?.targetAmountCent;
     _start = plan?.startDate ?? widget.controller.todayBizDate;
     _end = plan?.endDate;
     _icon = plan?.icon ?? 'compass';
@@ -40,11 +36,28 @@ class _SavingPlanFormState extends State<_SavingPlanForm> {
   @override
   void dispose() {
     _name.dispose();
-    _amount.dispose();
     super.dispose();
   }
 
-  int? get _cents => CashewMoneyFormat.parseInputCents(_amount.text);
+  Future<void> _pickAmount() async {
+    FocusScope.of(context).unfocus();
+    final picked = await CashewAmountKeypadSheet.show(
+      context,
+      sheetKey: const Key('plan_amount_keypad_sheet'),
+      closeKey: const Key('plan_amount_keypad_close_btn'),
+      displayKey: const Key('plan_amount_keypad_display'),
+      errorKey: const Key('plan_amount_keypad_error'),
+      confirmKey: const Key('plan_amount_keypad_confirm_btn'),
+      clearKey: const Key('plan_amount_keypad_clear_btn'),
+      initialCent: _targetCent,
+    );
+    if (mounted && picked != null) {
+      setState(() {
+        _targetCent = picked.cents;
+        _error = null;
+      });
+    }
+  }
 
   Future<void> _pickAccount() async {
     FocusScope.of(context).unfocus();
@@ -97,7 +110,7 @@ class _SavingPlanFormState extends State<_SavingPlanForm> {
       setState(() => _error = '请选择绑定账户');
       return;
     }
-    final target = _cents;
+    final target = _targetCent;
     if (target == null ||
         target <= 0 ||
         target > CashewMoneyFormat.maxSingleAmountCent) {
@@ -268,10 +281,15 @@ class _SavingPlanFormState extends State<_SavingPlanForm> {
                     ),
                   ),
                   CashewFormRow(
+                    key: const Key('plan_form_target_input'),
                     label: '目标金额（元）',
-                    child: CashewTaskAmountField(
-                      controller: _amount,
-                      fieldKey: const Key('plan_form_target_input'),
+                    onTap: _pickAmount,
+                    child: Text(
+                      _targetCent == null
+                          ? '请输入金额'
+                          : CashewMoneyFormat.formatCents(_targetCent!),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ),
                 ],

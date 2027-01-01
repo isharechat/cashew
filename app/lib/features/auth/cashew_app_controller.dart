@@ -1231,6 +1231,7 @@ class CashewAppController extends ChangeNotifier {
     int? statementDay,
     CreditCardDueDayRule? dueDayRule,
     String? statementDayInclusion,
+    int? openingBilledDebtCent,
   }) async {
     final session = _activeSession;
     if (session == null) {
@@ -1259,6 +1260,7 @@ class CashewAppController extends ChangeNotifier {
       statementDay: statementDay,
       dueDayRule: dueDayRule,
       statementDayInclusion: statementDayInclusion,
+      openingBilledDebtCent: openingBilledDebtCent,
     );
     await _reloadLocalAccounts();
     notifyListeners();
@@ -1278,6 +1280,9 @@ class CashewAppController extends ChangeNotifier {
     int? statementDay,
     CreditCardDueDayRule? dueDayRule,
     String? statementDayInclusion,
+    int? openingBilledDebtCent,
+    bool updateOpeningSplit = false,
+    bool initializationOnly = false,
   }) async {
     final session = _activeSession;
     if (session == null) {
@@ -1303,11 +1308,23 @@ class CashewAppController extends ChangeNotifier {
       statementDay: statementDay,
       dueDayRule: dueDayRule,
       statementDayInclusion: statementDayInclusion,
+      openingBilledDebtCent: openingBilledDebtCent,
+      updateOpeningSplit: updateOpeningSplit,
+      initializationOnly: initializationOnly,
       clientBizDateFallback: today,
     );
     await _reloadLocalAccounts();
     notifyListeners();
     return updated;
+  }
+
+  /// True when the account already carries active transactions or adjustments.
+  /// Both in-memory lists are loaded with `deleted_at IS NULL` (§5.3/§8.2).
+  bool hasActiveBookkeepingRecords(String accountId) {
+    return _allTransactions.any(
+          (t) => t.accountId == accountId || t.toAccountId == accountId,
+        ) ||
+        _accountAdjustments.any((a) => a.accountId == accountId);
   }
 
   Future<LocalAccount> archiveAccountOffline(String accountId) async {
@@ -3337,6 +3354,35 @@ class CashewAppController extends ChangeNotifier {
         message: '已出账欠款须在 ¥0.00 与开卡总欠款之间',
       );
     }
+    // Before any bookkeeping record exists, confirming the billed debt is still an account
+    // initialization edit and works offline through the shared account update pipeline.
+    if (!hasActiveBookkeepingRecords(accountId)) {
+      CreditCardDueDayRule? dueRule;
+      if (acc.dueDayRuleType != null && acc.dueDayRuleValue != null) {
+        dueRule = CreditCardDueDayRule(
+          ruleType: acc.dueDayRuleType!,
+          value: acc.dueDayRuleValue!,
+        );
+      }
+      await updateAccountOffline(
+        accountId: acc.id,
+        name: acc.name,
+        iconKey: acc.iconKey,
+        note: acc.note,
+        includeInNetWorth: acc.includeInNetWorth,
+        openingBalanceCent: acc.openingBalanceCent,
+        openingEffectiveDate: acc.openingEffectiveDate,
+        sort: acc.sort,
+        creditLimitCent: acc.creditLimitCent,
+        statementDay: acc.statementDay,
+        dueDayRule: dueRule,
+        statementDayInclusion: acc.statementDayInclusion,
+        openingBilledDebtCent: openingBilledDebtCent,
+        updateOpeningSplit: true,
+        initializationOnly: true,
+      );
+      return;
+    }
     final commandId = _uuid.v4();
     final updatedDto = await _runAuthenticatedCall(
       (token) => apiClient.confirmCreditCardSplit(
@@ -3672,6 +3718,12 @@ class CashewAppController extends ChangeNotifier {
       throw const AccountStorageException(
         errorCode: 'VALIDATION_FAILED',
         message: '执行日期最多为 28 号',
+      );
+    }
+    if (!RecurringRule.isValidExecutionTime(rule.executionTime)) {
+      throw const AccountStorageException(
+        errorCode: 'VALIDATION_FAILED',
+        message: '执行时间格式须为 HH:mm',
       );
     }
     final now = DateTime.now().toUtc().toIso8601String();

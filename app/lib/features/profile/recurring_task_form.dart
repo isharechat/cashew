@@ -9,9 +9,10 @@ class _RecurringTaskForm extends StatefulWidget {
 }
 
 class _RecurringTaskFormState extends State<_RecurringTaskForm> {
-  late final TextEditingController _name, _amount;
-  late String _type, _frequency, _start;
+  late final TextEditingController _name;
+  late String _type, _frequency, _start, _executionTime;
   String? _accountId, _toId, _ledgerId, _categoryId, _end, _error;
+  int? _amountCent;
   late int _day, _month;
   bool _busy = false;
   bool get _transfer => _type == 'transfer';
@@ -92,9 +93,7 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
     final task = widget.existing;
     final tpl = task?.txnTemplate;
     _name = TextEditingController(text: task?.name);
-    _amount = TextEditingController(
-      text: tpl == null ? '' : CashewMoneyFormat.formatCents(tpl.amountCent),
-    );
+    _amountCent = tpl?.amountCent;
     _type = tpl?.type ?? 'expense';
     // Initialize _ledgerId BEFORE selecting default accounts & categories!
     _ledgerId = task == null ? _ctrl.selectedLedger?.id : task.ledgerId;
@@ -110,6 +109,8 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
         task?.rule.dayOfMonth ??
         task?.rule.dayOfYearMonth ??
         1;
+    _executionTime =
+        task?.rule.executionTime ?? RecurringRule.defaultExecutionTime;
     _start = task?.startDate ?? _ctrl.todayBizDate;
     _end = task?.endDate;
   }
@@ -117,7 +118,6 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
   @override
   void dispose() {
     _name.dispose();
-    _amount.dispose();
     super.dispose();
   }
 
@@ -241,6 +241,40 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
     }
   }
 
+  Future<void> _pickAmount() async {
+    FocusScope.of(context).unfocus();
+    final picked = await CashewAmountKeypadSheet.show(
+      context,
+      sheetKey: const Key('recurring_amount_keypad_sheet'),
+      closeKey: const Key('recurring_amount_keypad_close_btn'),
+      displayKey: const Key('recurring_amount_keypad_display'),
+      errorKey: const Key('recurring_amount_keypad_error'),
+      confirmKey: const Key('recurring_amount_keypad_confirm_btn'),
+      clearKey: const Key('recurring_amount_keypad_clear_btn'),
+      initialCent: _amountCent,
+    );
+    if (mounted && picked != null) {
+      setState(() {
+        _amountCent = picked.cents;
+        _error = null;
+      });
+    }
+  }
+
+  Future<void> _pickExecutionTime() async {
+    FocusScope.of(context).unfocus();
+    final picked = await _ExecutionTimeSheet.show(
+      context,
+      executionTime: _executionTime,
+    );
+    if (mounted && picked != null) {
+      setState(() {
+        _executionTime = picked;
+        _error = null;
+      });
+    }
+  }
+
   Future<void> _executionDay() async {
     final choice = await showCashewBottomSheet<({int month, int day})>(
       context: context,
@@ -257,7 +291,7 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
 
   Future<void> _save() async {
     FocusScope.of(context).unfocus();
-    final cents = CashewMoneyFormat.parseInputCents(_amount.text);
+    final cents = _amountCent;
     final srcIds = _selectableIds(to: false);
     final dstIds = _selectableIds(to: true);
     if (cents == null ||
@@ -294,6 +328,7 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
       dayOfMonth: _frequency == 'monthly' ? _day : null,
       monthOfYear: _frequency == 'yearly' ? _month : null,
       dayOfYearMonth: _frequency == 'yearly' ? _day : null,
+      executionTime: _executionTime,
     );
     await _submit(
       () => _ctrl.saveRecurringTask(
@@ -405,10 +440,15 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
                     ),
                   ),
                   CashewFormRow(
+                    key: const Key('recurring_amount_input'),
                     label: '金额（元）',
-                    child: CashewTaskAmountField(
-                      controller: _amount,
-                      fieldKey: const Key('recurring_amount_input'),
+                    onTap: _pickAmount,
+                    child: Text(
+                      _amountCent == null
+                          ? '请输入金额'
+                          : CashewMoneyFormat.formatCents(_amountCent!),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ),
                 ],
@@ -459,6 +499,12 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
                       'yearly' => '$_month月$_day日',
                       _ => '$_day日',
                     }, _executionDay),
+                  row(
+                    'execution_time',
+                    '执行时间',
+                    _executionTime,
+                    _pickExecutionTime,
+                  ),
                   CashewDateRangeFields(
                     keyPrefix: 'recurring',
                     start: _start,
@@ -607,3 +653,118 @@ class _ExecutionDaySheetState extends State<_ExecutionDaySheet> {
     );
   }
 }
+
+class _ExecutionTimeSheet extends StatefulWidget {
+  const _ExecutionTimeSheet({required this.executionTime});
+  final String executionTime;
+
+  static Future<String?> show(
+    BuildContext context, {
+    required String executionTime,
+  }) => showCashewBottomSheet<String>(
+    context: context,
+    builder: (_) => _ExecutionTimeSheet(executionTime: executionTime),
+  );
+
+  @override
+  State<_ExecutionTimeSheet> createState() => _ExecutionTimeSheetState();
+}
+
+class _ExecutionTimeSheetState extends State<_ExecutionTimeSheet> {
+  late int _hour;
+  late int _minute;
+  late final _hourController = FixedExtentScrollController(
+    initialItem: _hour,
+  );
+  late final _minuteController = FixedExtentScrollController(
+    initialItem: _minute,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    final parts = widget.executionTime.split(':');
+    _hour = int.tryParse(parts.first)?.clamp(0, 23) ?? 0;
+    _minute =
+        int.tryParse(parts.length > 1 ? parts[1] : '')?.clamp(0, 59) ?? 0;
+  }
+
+  @override
+  void dispose() {
+    _hourController.dispose();
+    _minuteController.dispose();
+    super.dispose();
+  }
+
+  String get _value =>
+      '${_hour.toString().padLeft(2, '0')}:${_minute.toString().padLeft(2, '0')}';
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    return CashewBottomSheetShell(
+      title: '选择执行时间',
+      showHandle: false,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('execution_time_confirm'),
+            onPressed: () => Navigator.pop(context, _value),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+      child: Container(
+        height: 224,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: colors.surfaceCard,
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Container(
+              height: 44,
+              decoration: BoxDecoration(
+                color: colors.surfaceSubtle,
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Flexible(
+                  child: CashewWheelColumn(
+                    controller: _hourController,
+                    first: 0,
+                    count: 24,
+                    selected: _hour,
+                    label: (v) => '${v.toString().padLeft(2, '0')}时',
+                    onSelected: (v) => setState(() => _hour = v),
+                  ),
+                ),
+                Flexible(
+                  child: CashewWheelColumn(
+                    controller: _minuteController,
+                    first: 0,
+                    count: 60,
+                    selected: _minute,
+                    label: (v) => '${v.toString().padLeft(2, '0')}分',
+                    onSelected: (v) => setState(() => _minute = v),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+

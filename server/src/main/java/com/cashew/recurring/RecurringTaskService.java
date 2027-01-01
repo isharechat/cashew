@@ -50,6 +50,9 @@ public class RecurringTaskService {
 
     public static final ZoneId BIZ_ZONE = ZoneId.of("Asia/Shanghai");
     public static final long MAX_AMOUNT_CENT = 99_999_999_999L;
+    public static final String DEFAULT_EXECUTION_TIME = "00:00";
+    private static final java.util.regex.Pattern EXECUTION_TIME_PATTERN =
+            java.util.regex.Pattern.compile("^([01][0-9]|2[0-3]):[0-5][0-9]$");
 
     private final JdbcClient db;
     private final TransactionRepository transactionRepository;
@@ -686,6 +689,22 @@ public class RecurringTaskService {
             }
             default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED, "Invalid recurring frequency");
         }
+        if (rule.has("execution_time") && !rule.get("execution_time").isNull()) {
+            JsonNode timeNode = rule.get("execution_time");
+            if (!timeNode.isTextual() || !EXECUTION_TIME_PATTERN.matcher(timeNode.asText()).matches()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                        "execution_time must be HH:mm (00:00..23:59)");
+            }
+        }
+    }
+
+    /** Local execution time of a rule; legacy rules without the field default to 00:00. */
+    public static String executionTimeOf(JsonNode rule) {
+        if (rule == null) return DEFAULT_EXECUTION_TIME;
+        JsonNode node = rule.get("execution_time");
+        if (node == null || node.isNull()) return DEFAULT_EXECUTION_TIME;
+        String raw = node.isTextual() ? node.asText().trim() : "";
+        return EXECUTION_TIME_PATTERN.matcher(raw).matches() ? raw : DEFAULT_EXECUTION_TIME;
     }
 
     private static int readYearlyMonth(JsonNode rule, int fallback) {

@@ -70,7 +70,9 @@ public final class AccountDtos {
             @JsonProperty("credit_limit_cent") Long creditLimitCent,
             @JsonProperty("statement_day") Integer statementDay,
             @JsonProperty("due_day_rule") @Valid CreditCardDueDayRuleDto dueDayRule,
-            @JsonProperty("statement_day_inclusion") String statementDayInclusion
+            @JsonProperty("statement_day_inclusion") String statementDayInclusion,
+            @JsonProperty("opening_billed_debt_cent") Long openingBilledDebtCent,
+            @JsonProperty("baseline_statement_date") LocalDate baselineStatementDate
     ) {}
 
     public record UpdateAccountRequest(
@@ -88,7 +90,11 @@ public final class AccountDtos {
             @JsonProperty("credit_limit_cent") Long creditLimitCent,
             @JsonProperty("statement_day") Integer statementDay,
             @JsonProperty("due_day_rule") @Valid CreditCardDueDayRuleDto dueDayRule,
-            @JsonProperty("statement_day_inclusion") String statementDayInclusion
+            @JsonProperty("statement_day_inclusion") String statementDayInclusion,
+            @JsonProperty("opening_billed_debt_cent") Long openingBilledDebtCent,
+            @JsonProperty("baseline_statement_date") LocalDate baselineStatementDate,
+            @JsonProperty("initialization_only") Boolean initializationOnly,
+            @JsonProperty("expected_account_balance_version") String expectedAccountBalanceVersion
     ) {}
 
     public record ArchiveEntityRequest(

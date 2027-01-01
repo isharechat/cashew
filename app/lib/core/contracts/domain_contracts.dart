@@ -806,7 +806,13 @@ class RecurringRule {
     required this.dayOfMonth,
     required this.monthOfYear,
     required this.dayOfYearMonth,
+    this.executionTime = defaultExecutionTime,
   });
+
+  static const String defaultExecutionTime = '00:00';
+  static final RegExp _executionTimePattern = RegExp(
+    r'^([01][0-9]|2[0-3]):[0-5][0-9]$',
+  );
 
   final String frequency;
   final int? dayOfWeek;
@@ -814,13 +820,23 @@ class RecurringRule {
   final int? monthOfYear;
   final int? dayOfYearMonth;
 
+  /// Local execution time (`HH:mm`, Asia/Shanghai); defaults to `00:00`.
+  final String executionTime;
+
+  static bool isValidExecutionTime(String value) =>
+      _executionTimePattern.hasMatch(value);
+
   factory RecurringRule.fromJson(Map<String, dynamic> json) {
+    final rawTime = json['execution_time'];
     return RecurringRule(
       frequency: json['frequency'] as String,
       dayOfWeek: json['day_of_week'] as int?,
       dayOfMonth: json['day_of_month'] as int?,
       monthOfYear: json['month_of_year'] as int?,
       dayOfYearMonth: json['day_of_year_month'] as int?,
+      executionTime: rawTime is String && isValidExecutionTime(rawTime)
+          ? rawTime
+          : defaultExecutionTime,
     );
   }
 
@@ -830,6 +846,7 @@ class RecurringRule {
     'day_of_month': dayOfMonth,
     'month_of_year': monthOfYear,
     'day_of_year_month': dayOfYearMonth,
+    'execution_time': executionTime,
   };
 }
 

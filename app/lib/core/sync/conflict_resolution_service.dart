@@ -466,6 +466,21 @@ class ConflictResolutionService {
                     payload.containsKey('statement_day_inclusion')
                     ? Value(payload['statement_day_inclusion'] as String?)
                     : const Value.absent(),
+                openingBilledDebtCent: payload.containsKey(
+                  'opening_billed_debt_cent',
+                )
+                    ? Value(
+                        (payload['opening_billed_debt_cent'] as num?)?.toInt(),
+                      )
+                    : const Value.absent(),
+                baselineStatementDate:
+                    payload.containsKey('baseline_statement_date')
+                    ? Value(payload['baseline_statement_date'] as String?)
+                    : const Value.absent(),
+                debtBaselineState:
+                    payload['opening_billed_debt_cent'] != null
+                    ? const Value('confirmed')
+                    : const Value.absent(),
                 updatedAt: Value(nowIso),
               ),
             );

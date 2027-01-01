@@ -256,11 +256,11 @@ class _CreditStatementCard extends StatelessWidget {
   final LocalAccount account;
   final CreditCardDerivedMetrics metrics;
 
-  Future<void> _openSplitDialog(BuildContext context) async {
+  Future<void> _openSplitSheet(BuildContext context) async {
     final baselineDate = metrics.statementDate ?? controller.todayBizDate;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showCashewBottomSheet<bool>(
       context: context,
-      builder: (_) => _CreditOpeningSplitDialog(
+      builder: (_) => _CreditOpeningSplitSheet(
         controller: controller,
         account: account,
         baselineStatementDate: baselineDate,
@@ -350,14 +350,14 @@ class _CreditStatementCard extends StatelessWidget {
             Column(
               children: [
                 Text(
-                  '资料不足',
+                  '待确认本期已出账',
                   key: const Key('asset_detail_statement_pending'),
                   style: CashewTypography.body(color: colors.pending),
                 ),
                 const SizedBox(height: 6),
                 TextButton(
                   key: const Key('asset_detail_confirm_split_btn'),
-                  onPressed: () => _openSplitDialog(context),
+                  onPressed: () => _openSplitSheet(context),
                   child: const Text('补录已出账欠款'),
                 ),
               ],
@@ -625,8 +625,8 @@ class _EmptyActivity extends StatelessWidget {
   );
 }
 
-class _CreditOpeningSplitDialog extends StatefulWidget {
-  const _CreditOpeningSplitDialog({
+class _CreditOpeningSplitSheet extends StatefulWidget {
+  const _CreditOpeningSplitSheet({
     required this.controller,
     required this.account,
     required this.baselineStatementDate,
@@ -637,12 +637,12 @@ class _CreditOpeningSplitDialog extends StatefulWidget {
   final String baselineStatementDate;
 
   @override
-  State<_CreditOpeningSplitDialog> createState() =>
-      _CreditOpeningSplitDialogState();
+  State<_CreditOpeningSplitSheet> createState() =>
+      _CreditOpeningSplitSheetState();
 }
 
-class _CreditOpeningSplitDialogState extends State<_CreditOpeningSplitDialog> {
-  late final TextEditingController _amountCtrl = TextEditingController();
+class _CreditOpeningSplitSheetState extends State<_CreditOpeningSplitSheet> {
+  int? _amountCent;
   bool _submitting = false;
   String? _error;
 
@@ -650,17 +650,29 @@ class _CreditOpeningSplitDialogState extends State<_CreditOpeningSplitDialog> {
       ? -widget.account.openingBalanceCent
       : 0;
 
-  @override
-  void dispose() {
-    _amountCtrl.dispose();
-    super.dispose();
+  Future<void> _pickAmount() async {
+    final picked = await CashewAmountKeypadSheet.show(
+      context,
+      title: '已出账欠款（元）',
+      initialCent: _amountCent,
+      allowZero: true,
+      maxCent: _maxDebtCent,
+      overflowMessage:
+          '已出账欠款不可超过 ${CashewMoneyFormat.formatCents(_maxDebtCent)}',
+      sheetKey: const Key('credit_split_keypad_sheet'),
+      confirmKey: const Key('credit_split_keypad_confirm_btn'),
+    );
+    if (!mounted || picked == null) return;
+    setState(() {
+      _amountCent = picked.cents;
+      _error = null;
+    });
   }
 
   Future<void> _submit() async {
     if (_submitting) return;
-    final raw = _amountCtrl.text.trim();
-    final cents = raw.isEmpty ? 0 : CashewMoneyFormat.parseInputCents(raw);
-    if (cents == null || cents < 0 || cents > _maxDebtCent) {
+    final cents = _amountCent ?? 0;
+    if (cents < 0 || cents > _maxDebtCent) {
       setState(
         () => _error =
             '请输入 ¥0.00 至 ${CashewMoneyFormat.formatCents(_maxDebtCent)} 之间的已出账欠款',
@@ -690,48 +702,111 @@ class _CreditOpeningSplitDialogState extends State<_CreditOpeningSplitDialog> {
   @override
   Widget build(BuildContext context) {
     final colors = context.cashewColors;
-    return AlertDialog(
-      backgroundColor: colors.surfaceCard,
-      title: const Text('补录已出账欠款'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            '账单日 ${widget.baselineStatementDate}，开卡总欠款 ${CashewMoneyFormat.formatCents(_maxDebtCent)}。请填写其中已出账部分：',
-            style: CashewTypography.caption(color: colors.ink2),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            key: const Key('credit_split_billed_input'),
-            controller: _amountCtrl,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(
-              labelText: '已出账欠款（元）',
-              hintText: '0.00',
-              border: OutlineInputBorder(),
+    return CashewBottomSheetShell(
+      title: '补录已出账欠款',
+      onClose: _submitting ? null : () => Navigator.of(context).pop(),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: colors.segmentedTrack,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '账单日 ${widget.baselineStatementDate}',
+                    style: CashewTypography.captionMedium(color: colors.ink2),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '开卡总欠款 ${CashewMoneyFormat.formatCents(_maxDebtCent)}',
+                    style: CashewTypography.caption(color: colors.ink3),
+                  ),
+                ],
+              ),
             ),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
+            const SizedBox(height: 12),
             Text(
-              _error!,
-              style: CashewTypography.caption(color: colors.expense),
+              '请填写其中已出账部分：',
+              style: CashewTypography.caption(color: colors.ink2),
+            ),
+            const SizedBox(height: 8),
+            InkWell(
+              key: const Key('credit_split_billed_input'),
+              borderRadius: BorderRadius.circular(14),
+              onTap: _pickAmount,
+              child: Container(
+                height: 52,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  color: colors.inputFill,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: _error != null ? colors.expense : colors.borderSubtle,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Text(
+                      '¥',
+                      style: CashewTypography.numeric(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: colors.ink2,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _amountCent == null
+                            ? '点击使用自定义键盘输入'
+                            : CashewMoneyFormat.formatCents(
+                                _amountCent!,
+                                includeCurrencySymbol: false,
+                              ),
+                        style: _amountCent == null
+                            ? CashewTypography.numeric(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w400,
+                                color: colors.inputPlaceholderOnWhite,
+                              )
+                            : CashewTypography.numeric(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                                color: colors.ink,
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: CashewTypography.captionMedium(color: colors.expense),
+              ),
+            ],
+            const SizedBox(height: 16),
+            CashewPrimaryButton(
+              key: const Key('credit_split_confirm_btn'),
+              label: '确认',
+              fullWidth: true,
+              borderRadius: 14,
+              minHeight: 46,
+              isLoading: _submitting,
+              onPressed: _submit,
             ),
           ],
-        ],
+        ),
       ),
-      actions: [
-        TextButton(
-          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          key: const Key('credit_split_confirm_btn'),
-          onPressed: _submitting ? null : _submit,
-          child: Text(_submitting ? '提交中...' : '确认'),
-        ),
-      ],
     );
   }
 }

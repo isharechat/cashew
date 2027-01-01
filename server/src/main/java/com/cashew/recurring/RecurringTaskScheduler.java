@@ -21,6 +21,9 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -28,7 +31,7 @@ import java.util.UUID;
 /**
  * Authoritative server-side Recurring Task scheduler (docs/design.md §9).
  *
- * - Fires daily at 00:00 Asia/Shanghai
+ * - Fires every minute in Asia/Shanghai; each task runs at its rule.execution_time (default 00:00)
  * - Permanent deduplication in recurring_occurrence_log(recurring_task_id, planned_occurrence)
  * - Catch-up capped at 31 occurrences per batch
  * - Auto-pauses tasks if account/category archived or ledger deleted/revoked
@@ -39,6 +42,8 @@ public class RecurringTaskScheduler {
     private static final Logger log = LoggerFactory.getLogger(RecurringTaskScheduler.class);
     public static final int MAX_CATCHUP_PER_BATCH = 31;
     private static final long MIDNIGHT_ADVISORY_LOCK_KEY = 728391045L;
+    private static final LocalTime END_OF_DAY = LocalTime.of(23, 59, 59);
+    private static final DateTimeFormatter HH_MM = DateTimeFormatter.ofPattern("HH:mm");
 
     private final JdbcClient db;
     private final JdbcTemplate jdbcTemplate;
@@ -66,9 +71,11 @@ public class RecurringTaskScheduler {
         this.clock = clock;
     }
 
-    @Scheduled(cron = "0 0 0 * * *", zone = "Asia/Shanghai")
-    public void scheduledMidnightRun() {
-        LocalDate today = LocalDate.now(clock.withZone(RecurringTaskService.BIZ_ZONE));
+    @Scheduled(cron = "0 * * * * *", zone = "Asia/Shanghai")
+    public void scheduledMinutelyRun() {
+        ZonedDateTime now = clock.instant().atZone(RecurringTaskService.BIZ_ZONE);
+        LocalDate today = now.toLocalDate();
+        LocalTime cutoff = now.toLocalTime().withSecond(0).withNano(0);
         jdbcTemplate.execute((ConnectionCallback<Void>) conn -> {
             boolean acquired = false;
             try (PreparedStatement lockStmt = conn.prepareStatement("SELECT pg_try_advisory_lock(?)")) {
@@ -78,11 +85,11 @@ public class RecurringTaskScheduler {
                 }
             }
             if (!acquired) {
-                log.info("Skipping midnight recurring run: another instance holds the scheduler advisory lock");
+                log.info("Skipping recurring run: another instance holds the scheduler advisory lock");
                 return null;
             }
             try {
-                runAllDueTasks(today);
+                runAllDueTasks(today, cutoff);
             } finally {
                 try (PreparedStatement unlockStmt = conn.prepareStatement("SELECT pg_advisory_unlock(?)")) {
                     unlockStmt.setLong(1, MIDNIGHT_ADVISORY_LOCK_KEY);
@@ -98,9 +105,16 @@ public class RecurringTaskScheduler {
      * Returns total number of newly generated transactions across all drained batches.
      */
     public int runAllDueTasks(LocalDate today) {
+        return runAllDueTasks(today, END_OF_DAY);
+    }
+
+    /**
+     * Drains all due recurring tasks up to {@code cutoffTime} on {@code today} (Asia/Shanghai).
+     */
+    public int runAllDueTasks(LocalDate today, LocalTime cutoffTime) {
         int totalGenerated = 0;
         for (int round = 0; round < 512; round++) {
-            BatchStats stats = runDueTasksBatch(today);
+            BatchStats stats = runDueTasksBatch(today, cutoffTime);
             totalGenerated += stats.generated();
             if (stats.processed() == 0) {
                 break;
@@ -114,26 +128,38 @@ public class RecurringTaskScheduler {
      * Returns total number of newly generated transactions.
      */
     public int runDueTasks(LocalDate today) {
-        return runDueTasksBatch(today).generated();
+        return runDueTasks(today, END_OF_DAY);
+    }
+
+    /**
+     * Runs one catch-up batch for tasks due on or before {@code today} at {@code cutoffTime}.
+     */
+    public int runDueTasks(LocalDate today, LocalTime cutoffTime) {
+        return runDueTasksBatch(today, cutoffTime).generated();
     }
 
     private record BatchStats(int generated, int processed) {}
 
-    private BatchStats runDueTasksBatch(LocalDate today) {
+    private BatchStats runDueTasksBatch(LocalDate today, LocalTime cutoffTime) {
         List<UUID> dueTaskIds = db.sql("""
                 SELECT id FROM recurring_tasks
                 WHERE deleted_at IS NULL
                   AND enabled = TRUE
                   AND next_run_at IS NOT NULL
-                  AND next_run_at <= :today
+                  AND (next_run_at < :today
+                       OR (next_run_at = :today
+                           AND COALESCE(NULLIF(rule->>'execution_time', ''), '00:00') <= :cutoff))
                 ORDER BY next_run_at ASC, id ASC
-                """).param("today", Date.valueOf(today)).query(UUID.class).list();
+                """)
+                .param("today", Date.valueOf(today))
+                .param("cutoff", cutoffTime.format(HH_MM))
+                .query(UUID.class).list();
 
         int generated = 0;
         int processed = 0;
         for (UUID taskId : dueTaskIds) {
             try {
-                BatchStats one = runSingleTaskBatchStats(taskId, today);
+                BatchStats one = runSingleTaskBatchStats(taskId, today, cutoffTime);
                 generated += one.generated();
                 processed += one.processed();
             } catch (Exception ex) {
@@ -145,15 +171,26 @@ public class RecurringTaskScheduler {
     }
 
     public int runSingleTaskBatch(UUID taskId, LocalDate today) {
-        return runSingleTaskBatchStats(taskId, today).generated();
+        return runSingleTaskBatchStats(taskId, today, END_OF_DAY).generated();
     }
 
-    private BatchStats runSingleTaskBatchStats(UUID taskId, LocalDate today) {
+    private static LocalTime executionLocalTime(JsonNode rule) {
+        return LocalTime.parse(RecurringTaskService.executionTimeOf(rule), HH_MM);
+    }
+
+    private static boolean isDueOn(TaskRow task, LocalDate today, LocalTime cutoffTime) {
+        LocalDate next = task.nextRunAt();
+        if (next == null || next.isAfter(today)) return false;
+        if (next.isBefore(today)) return true;
+        return !executionLocalTime(task.rule()).isAfter(cutoffTime);
+    }
+
+    private BatchStats runSingleTaskBatchStats(UUID taskId, LocalDate today, LocalTime cutoffTime) {
         int generated = 0;
         int processed = 0;
         for (int step = 0; step < MAX_CATCHUP_PER_BATCH; step++) {
             TaskRow peek = loadTask(taskId);
-            if (peek == null || peek.deleted() || !peek.enabled() || peek.nextRunAt() == null || peek.nextRunAt().isAfter(today)) {
+            if (peek == null || peek.deleted() || !peek.enabled() || !isDueOn(peek, today, cutoffTime)) {
                 break;
             }
             if (peek.endDate() != null && peek.nextRunAt().isAfter(peek.endDate())) {
@@ -162,7 +199,7 @@ public class RecurringTaskScheduler {
                 break;
             }
 
-            Outcome outcome = executeOneOccurrence(taskId, peek.nextRunAt(), today);
+            Outcome outcome = executeOneOccurrence(taskId, peek.nextRunAt(), today, cutoffTime);
             if (outcome == Outcome.GENERATED) {
                 generated++;
                 processed++;
@@ -180,7 +217,7 @@ public class RecurringTaskScheduler {
 
     private enum Outcome { GENERATED, ALREADY_LOGGED_ADVANCED, PAUSED, SKIPPED_DONE }
 
-    private Outcome executeOneOccurrence(UUID taskId, LocalDate plannedOccurrence, LocalDate today) {
+    private Outcome executeOneOccurrence(UUID taskId, LocalDate plannedOccurrence, LocalDate today, LocalTime cutoffTime) {
         return locks.execute(() -> {
             TaskRow t = loadTask(taskId);
             if (t == null) return WriteTransactionLockOrderer.LockPlan.of(List.of(), List.of(), List.of());
@@ -194,7 +231,9 @@ public class RecurringTaskScheduler {
         }, locked -> {
             TaskRow t = loadTask(taskId);
             if (t == null || t.deleted() || !t.enabled() || t.nextRunAt() == null
-                    || !t.nextRunAt().equals(plannedOccurrence) || plannedOccurrence.isAfter(today)) {
+                    || !t.nextRunAt().equals(plannedOccurrence)
+                    || plannedOccurrence.isAfter(today)
+                    || (plannedOccurrence.equals(today) && executionLocalTime(t.rule()).isAfter(cutoffTime))) {
                 return Outcome.SKIPPED_DONE;
             }
 
@@ -355,7 +394,7 @@ public class RecurringTaskScheduler {
                         :id, :scope, :uid, :lid, FALSE, :type, :amt,
                         :acc, :toAcc, :cat, NULL,
                         :rtid, :pocc, NULL,
-                        :note, 'recurring', NULL, :bdate, '00:00',
+                        :note, 'recurring', NULL, :bdate, :bizTime,
                         :uid, :now, :now, NULL, :seq
                     )
                     """)
@@ -372,6 +411,7 @@ public class RecurringTaskScheduler {
                     .param("pocc", Date.valueOf(plannedOccurrence))
                     .param("note", note)
                     .param("bdate", Date.valueOf(plannedOccurrence))
+                    .param("bizTime", RecurringTaskService.executionTimeOf(t.rule()))
                     .param("now", Timestamp.from(now))
                     .param("seq", txSeq)
                     .update();

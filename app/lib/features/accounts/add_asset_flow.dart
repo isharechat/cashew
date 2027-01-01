@@ -632,6 +632,7 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
   int? _creditLimitCent;
   int? _statementDay;
   CreditCardDueDayRule? _dueDayRule;
+  int? _openingBilledDebtCent;
   late bool _statementDayInPreviousCycle;
 
   String? _errorText;
@@ -644,6 +645,14 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
       widget.accountGroup == AccountCatalog.groupInvestment;
   bool get _balanceChanged =>
       _isEdit && !_isArchived && _targetBalanceCent != _baseBalanceCent;
+  bool get _hasBookkeepingRecords =>
+      _isEdit &&
+      widget.controller.hasActiveBookkeepingRecords(widget.existing!.id);
+
+  /// Before any bookkeeping record exists, opening facts are still initialization input.
+  bool get _canEditOpeningFacts => !_isEdit || !_hasBookkeepingRecords;
+  bool get _isInitializationEdit =>
+      _isEdit && !_isArchived && _balanceChanged && !_hasBookkeepingRecords;
 
   @override
   void initState() {
@@ -664,6 +673,7 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
     _creditIsOverflow = _baseBalanceCent > 0;
     _creditLimitCent = e?.creditLimitCent;
     _statementDay = e?.statementDay;
+    _openingBilledDebtCent = e?.openingBilledDebtCent;
     if (e?.dueDayRuleType != null && e?.dueDayRuleValue != null) {
       _dueDayRule = CreditCardDueDayRule(
         ruleType: e!.dueDayRuleType!,
@@ -794,25 +804,6 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
     });
   }
 
-  static String _fmtCents(int cents) {
-    final neg = cents < 0;
-    final abs = cents.abs();
-    return '${neg ? '-' : ''}${abs ~/ 100}.${(abs % 100).toString().padLeft(2, '0')}';
-  }
-
-  static int? _parseYuanToCents(String raw) {
-    final trimmed = raw.trim().replaceAll(',', '');
-    if (trimmed.isEmpty) return 0;
-    final m = RegExp(r'^(-?)(\d+)(?:\.(\d{1,2}))?$').firstMatch(trimmed);
-    if (m == null) return null;
-    final neg = m.group(1) == '-';
-    final y = int.tryParse(m.group(2)!);
-    if (y == null) return null;
-    final f = int.parse((m.group(3) ?? '').padRight(2, '0'));
-    final total = y * 100 + f;
-    return neg ? -total : total;
-  }
-
   Future<void> _pickBank() async {
     final sub = AccountCatalog.findSubType(widget.subType);
     if (sub?.requiresBankPicker != true) return;
@@ -874,6 +865,15 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
     );
   }
 
+  /// A confirmed billed debt larger than the current opening debt is no longer valid: drop it so
+  /// the account falls back to `pending_split` instead of failing validation on save.
+  int? _effectiveBilledCent(int openingCent) {
+    final billed = _openingBilledDebtCent;
+    if (billed == null) return null;
+    final maxDebt = openingCent < 0 ? -openingCent : 0;
+    return billed <= maxDebt ? billed : null;
+  }
+
   Future<void> _pickCreditLimit() async {
     final res = await _CreditLimitSheet.show(
       context,
@@ -882,6 +882,24 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
     if (res == null || !mounted) return;
     setState(() {
       _creditLimitCent = res.value;
+      _errorText = null;
+    });
+  }
+
+  Future<void> _pickOpeningBilledDebt() async {
+    if (_isArchived) return;
+    final res = await _CreditLimitSheet.show(
+      context,
+      initialCent: _openingBilledDebtCent,
+      title: '设置本期已出账欠款',
+      errorText: '请输入有效的已出账欠款（0 至 999,999,999.99）',
+      sheetKey: 'credit_billed_debt_sheet',
+      inputKey: 'credit_billed_debt_input',
+      confirmKey: 'credit_billed_debt_confirm_button',
+    );
+    if (res == null || !mounted) return;
+    setState(() {
+      _openingBilledDebtCent = res.value;
       _errorText = null;
     });
   }
@@ -981,6 +999,7 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
           statementDay: stmtDay,
           dueDayRule: dueRule,
           statementDayInclusion: inclusion,
+          openingBilledDebtCent: _isCredit ? _openingBilledDebtCent : null,
         );
         if (mounted) Navigator.of(context).pop(true);
         return;
@@ -994,6 +1013,34 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
         dueRule: dueRule,
         inclusion: inclusion,
       );
+
+      if (_isInitializationEdit) {
+        // No bookkeeping records yet: changing the balance is still account initialization (§5.3),
+        // so update the opening facts offline instead of creating an adjustment or transaction.
+        final openingCent = _targetBalanceCent;
+        await widget.controller.updateAccountOffline(
+          accountId: fresh.id,
+          name: _nameCtrl.text,
+          iconKey: _iconKey,
+          note: _noteCtrl.text,
+          includeInNetWorth: _includeInNetWorth,
+          openingBalanceCent: openingCent,
+          openingEffectiveDate:
+              openingCent == 0 ? null : fresh.openingEffectiveDate,
+          sort: fresh.sort,
+          creditLimitCent: _isCredit ? limitCent : null,
+          statementDay: _isCredit ? stmtDay : null,
+          dueDayRule: _isCredit ? dueRule : null,
+          statementDayInclusion: _isCredit ? inclusion : null,
+          openingBilledDebtCent: _isCredit
+              ? _effectiveBilledCent(openingCent)
+              : null,
+          updateOpeningSplit: _isCredit,
+          initializationOnly: true,
+        );
+        if (mounted) Navigator.of(context).pop(true);
+        return;
+      }
 
       if (_balanceChanged && !_recordReconcileTx) {
         if (_isInvestment) {
@@ -1095,6 +1142,10 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
         statementDay: _isCredit ? stmtDay : null,
         dueDayRule: _isCredit ? dueRule : null,
         statementDayInclusion: _isCredit ? inclusion : null,
+        openingBilledDebtCent: _isCredit
+            ? _effectiveBilledCent(fresh.openingBalanceCent)
+            : null,
+        updateOpeningSplit: _isCredit && _canEditOpeningFacts,
       );
       if (mounted) Navigator.of(context).pop(true);
     } on AccountStorageException catch (ex) {
@@ -1421,7 +1472,55 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
                                 ),
                               ),
                             ),
-                            if (_balanceChanged) ...[
+                            if (_canEditOpeningFacts) ...[
+                              Container(height: 1, color: colors.divider),
+                              InkWell(
+                                key: const Key('credit_billed_debt_row'),
+                                onTap: _isArchived
+                                    ? null
+                                    : _pickOpeningBilledDebt,
+                                child: SizedBox(
+                                  height: 54,
+                                  child: Row(
+                                    children: [
+                                      Text(
+                                        '本期已出账欠款',
+                                        style: CashewTypography.detailRow(
+                                          color: colors.ink,
+                                        ),
+                                      ),
+                                      const Spacer(),
+                                      Text(
+                                        _openingBilledDebtCent == null
+                                            ? '待确认'
+                                            : CashewMoneyFormat.formatCents(
+                                                _openingBilledDebtCent!,
+                                              ),
+                                        key: const Key(
+                                          'credit_billed_debt_value',
+                                        ),
+                                        style: CashewTypography.numeric(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w500,
+                                          color: _openingBilledDebtCent == null
+                                              ? colors.inputPlaceholderOnWhite
+                                              : colors.ink,
+                                        ),
+                                      ),
+                                      if (!_isArchived) ...[
+                                        const SizedBox(width: 4),
+                                        Icon(
+                                          Icons.chevron_right_rounded,
+                                          size: 18,
+                                          color: colors.ink3,
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                            if (_balanceChanged && !_isInitializationEdit) ...[
                               Container(height: 1, color: colors.divider),
                               _ReconcileToggleRow(
                                 deltaCent:
@@ -1430,6 +1529,10 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
                                 onChanged: (v) =>
                                     setState(() => _recordReconcileTx = v),
                               ),
+                            ],
+                            if (_isInitializationEdit) ...[
+                              Container(height: 1, color: colors.divider),
+                              const _InitializationHintRow(),
                             ],
                           ],
                         ),
@@ -1630,7 +1733,7 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
                                 ),
                               ),
                             ),
-                            if (_balanceChanged) ...[
+                            if (_balanceChanged && !_isInitializationEdit) ...[
                               Container(height: 1, color: colors.divider),
                               if (_isInvestment)
                                 Padding(
@@ -1653,6 +1756,10 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
                                   onChanged: (v) =>
                                       setState(() => _recordReconcileTx = v),
                                 ),
+                            ],
+                            if (_isInitializationEdit) ...[
+                              Container(height: 1, color: colors.divider),
+                              const _InitializationHintRow(),
                             ],
                           ],
                         ),
@@ -1809,6 +1916,29 @@ class _CreditBalanceModeToggle extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _InitializationHintRow extends StatelessWidget {
+  const _InitializationHintRow();
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              '尚未产生记账，修改将直接更新账户期初金额',
+              key: const Key('account_form_initialization_hint'),
+              style: CashewTypography.caption(color: colors.ink3),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2129,21 +2259,47 @@ class _AccountBalanceKeypadSheetState
   }
 }
 
+/// Credit-card amount sheet (总额度 / 本期已出账欠款) backed by the app's own
+/// `QianjiKeypad` instead of a system text keyboard.
 class _CreditLimitSheet extends StatefulWidget {
-  const _CreditLimitSheet({this.initialCent});
+  const _CreditLimitSheet({
+    this.initialCent,
+    this.title = '设置总额度',
+    this.errorText = '请输入有效的授信额度（0 至 999,999,999.99）',
+    this.sheetKey = 'credit_limit_sheet',
+    this.inputKey = 'credit_limit_input',
+    this.confirmKey = 'credit_limit_confirm_button',
+  });
 
   final int? initialCent;
+  final String title;
+  final String errorText;
+  final String sheetKey;
+  final String inputKey;
+  final String confirmKey;
 
   static Future<CreditPickerChoice<int>?> show(
     BuildContext context, {
     int? initialCent,
+    String title = '设置总额度',
+    String errorText = '请输入有效的授信额度（0 至 999,999,999.99）',
+    String sheetKey = 'credit_limit_sheet',
+    String inputKey = 'credit_limit_input',
+    String confirmKey = 'credit_limit_confirm_button',
   }) {
     return showModalBottomSheet<CreditPickerChoice<int>>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       barrierColor: context.cashewColors.scrim,
-      builder: (_) => _CreditLimitSheet(initialCent: initialCent),
+      builder: (_) => _CreditLimitSheet(
+        initialCent: initialCent,
+        title: title,
+        errorText: errorText,
+        sheetKey: sheetKey,
+        inputKey: inputKey,
+        confirmKey: confirmKey,
+      ),
     );
   }
 
@@ -2152,36 +2308,35 @@ class _CreditLimitSheet extends StatefulWidget {
 }
 
 class _CreditLimitSheetState extends State<_CreditLimitSheet> {
-  late final TextEditingController _ctrl;
+  late int? _creditLimitCent = widget.initialCent;
   String? _error;
 
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = TextEditingController(
-      text: widget.initialCent != null
-          ? _AddEditAccountScreenState._fmtCents(widget.initialCent!)
-          : '',
+  Future<void> _pickAmount() async {
+    final picked = await CashewAmountKeypadSheet.show(
+      context,
+      title: '输入授信额度',
+      initialCent: _creditLimitCent,
+      allowZero: true,
+      allowClear: true,
+      clearLabel: '清除',
+      sheetKey: const Key('credit_limit_keypad_sheet'),
+      confirmKey: const Key('credit_limit_keypad_confirm_btn'),
     );
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
+    if (!mounted || picked == null) return;
+    setState(() {
+      _creditLimitCent = picked.cents;
+      _error = null;
+    });
   }
 
   void _confirm() {
-    final trimmed = _ctrl.text.trim();
-    if (trimmed.isEmpty) {
+    final cents = _creditLimitCent;
+    if (cents == null) {
       Navigator.of(context).pop(const CreditPickerChoice<int>(null));
       return;
     }
-    final cents = _AddEditAccountScreenState._parseYuanToCents(trimmed);
-    if (cents == null ||
-        cents < 0 ||
-        cents > CashewMoneyFormat.maxSingleAmountCent) {
-      setState(() => _error = '请输入有效的授信额度（0 至 999,999,999.99）');
+    if (cents < 0 || cents > CashewMoneyFormat.maxSingleAmountCent) {
+      setState(() => _error = widget.errorText);
       return;
     }
     Navigator.of(context).pop(CreditPickerChoice<int>(cents));
@@ -2190,43 +2345,35 @@ class _CreditLimitSheetState extends State<_CreditLimitSheet> {
   @override
   Widget build(BuildContext context) {
     final colors = context.cashewColors;
-    final viewInsets = MediaQuery.viewInsetsOf(context).bottom;
-    final bottomPadding = MediaQuery.paddingOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: viewInsets),
-      child: Container(
-        key: const Key('credit_limit_sheet'),
-        decoration: BoxDecoration(
-          color: colors.surfaceCard,
-          borderRadius: const BorderRadius.vertical(
-            top: Radius.circular(CashewRadius.sheetTop),
-          ),
+    return Container(
+      key: Key(widget.sheetKey),
+      decoration: BoxDecoration(
+        color: colors.surfaceCard,
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(CashewRadius.sheetTop),
         ),
-        padding: EdgeInsets.fromLTRB(
-          20,
-          18,
-          20,
-          bottomPadding > 0 ? bottomPadding + 14 : 22,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 16, 12),
+            child: Row(
               children: [
                 Expanded(
                   child: Text(
-                    '设置总额度',
+                    widget.title,
                     style: CashewTypography.drawerTitle(color: colors.ink),
                   ),
                 ),
                 if (widget.initialCent != null)
                   TextButton(
                     key: const Key('credit_limit_clear_button'),
-                    onPressed: () =>
-                        Navigator.of(context)
-                            .pop(const CreditPickerChoice<int>(null)),
+                    onPressed: () => Navigator.of(
+                      context,
+                    ).pop(const CreditPickerChoice<int>(null)),
                     child: const Text('清除'),
                   ),
                 CashewHeaderIconButton.close(
@@ -2237,71 +2384,71 @@ class _CreditLimitSheetState extends State<_CreditLimitSheet> {
                 ),
               ],
             ),
-            const SizedBox(height: 16),
-            Container(
-              height: 48,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                color: colors.inputFill,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: _error != null ? colors.expense : colors.borderSubtle,
-                ),
-              ),
-              child: Row(
-                children: [
-                  Text(
-                    '¥',
-                    style: CashewTypography.numeric(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: colors.ink2,
-                    ),
+          ),
+          const SizedBox(height: 16),
+          InkWell(
+              key: Key(widget.inputKey),
+              borderRadius: BorderRadius.circular(14),
+              onTap: _pickAmount,
+              child: Container(
+                height: 48,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  color: colors.inputFill,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: _error != null
+                        ? colors.expense
+                        : colors.borderSubtle,
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      key: const Key('credit_limit_input'),
-                      controller: _ctrl,
-                      autofocus: true,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      textInputAction: TextInputAction.done,
-                      onSubmitted: (_) => _confirm(),
-                      onChanged: (_) {
-                        if (_error != null) setState(() => _error = null);
-                      },
+                ),
+                child: Row(
+                  children: [
+                    Text(
+                      '¥',
                       style: CashewTypography.numeric(
                         fontSize: 16,
-                        fontWeight: FontWeight.w500,
-                        color: colors.ink,
-                      ),
-                      decoration: InputDecoration(
-                        isDense: true,
-                        border: InputBorder.none,
-                        hintText: '例如 23000.00',
-                        hintStyle: CashewTypography.numeric(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w400,
-                          color: colors.inputPlaceholderOnWhite,
-                        ),
+                        fontWeight: FontWeight.w600,
+                        color: colors.ink2,
                       ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _creditLimitCent == null
+                            ? '点击使用自定义键盘输入'
+                            : CashewMoneyFormat.formatCents(
+                                _creditLimitCent!,
+                                includeCurrencySymbol: false,
+                              ),
+                        style: _creditLimitCent == null
+                            ? CashewTypography.numeric(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w400,
+                                color: colors.inputPlaceholderOnWhite,
+                              )
+                            : CashewTypography.numeric(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                                color: colors.ink,
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
             if (_error != null) ...[
               const SizedBox(height: 8),
               Text(
                 _error!,
+                key: const Key('credit_keypad_error'),
                 style: CashewTypography.captionMedium(color: colors.expense),
               ),
             ],
             const SizedBox(height: 16),
             CashewPrimaryButton(
-              key: const Key('credit_limit_confirm_button'),
+              key: Key(widget.confirmKey),
               label: '确定',
               fullWidth: true,
               borderRadius: 14,
@@ -2310,7 +2457,6 @@ class _CreditLimitSheetState extends State<_CreditLimitSheet> {
             ),
           ],
         ),
-      ),
     );
   }
 }

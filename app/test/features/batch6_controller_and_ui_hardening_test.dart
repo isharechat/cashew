@@ -703,6 +703,28 @@ void main() {
                 updatedAt: '2026-12-20T00:00:00Z',
               ),
             );
+        // Already-booked card: confirming the billed debt is no longer an initialization edit,
+        // so it must go through the online split command.
+        await db
+            .into(db.localTransactions)
+            .insert(
+              LocalTransactionsCompanion.insert(
+                id: 'tx_booked',
+                instanceId: '11111111-1111-4111-8111-111111111111',
+                userId: '22222222-2222-4222-8222-222222222222',
+                scope: 'ledger',
+                ownerUserId: '22222222-2222-4222-8222-222222222222',
+                ledgerId: const Value('l_main'),
+                type: 'expense',
+                amountCent: 1000,
+                accountId: const Value('acc_cc'),
+                categoryId: const Value('cat_food'),
+                bizDate: '2026-12-21',
+                createdBy: '22222222-2222-4222-8222-222222222222',
+                createdAt: '2026-12-21T10:00:00Z',
+                updatedAt: '2026-12-21T10:00:00Z',
+              ),
+            );
         await ctrl.initialize();
 
         await tester.pumpWidget(
@@ -726,10 +748,20 @@ void main() {
           find.byKey(const Key('asset_detail_confirm_split_btn')),
         );
         await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(const Key('credit_split_billed_input')),
-          '120.00',
+        await tester.tap(find.byKey(const Key('credit_split_billed_input')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('credit_split_keypad_sheet')),
+          findsOneWidget,
         );
+        for (final digit in ['1', '2', '0']) {
+          await tester.tap(find.byKey(Key('keypad_key_$digit')));
+          await tester.pump();
+        }
+        await tester.tap(
+          find.byKey(const Key('credit_split_keypad_confirm_btn')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('credit_split_confirm_btn')));
         await tester.pumpAndSettle();
 
