@@ -410,6 +410,10 @@ class SessionStorageRepository {
           (t) => t.instanceId.equals(instanceId) & t.userId.equals(userId),
         ))
         .go();
+    await (_db.delete(_db.localAccountValuations)..where(
+          (t) => t.instanceId.equals(instanceId) & t.userId.equals(userId),
+        ))
+        .go();
     await (_db.delete(_db.localSavingPlans)..where(
           (t) => t.instanceId.equals(instanceId) & t.userId.equals(userId),
         ))

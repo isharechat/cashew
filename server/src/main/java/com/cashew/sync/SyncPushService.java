@@ -1,5 +1,6 @@
 package com.cashew.sync;
 
+import com.cashew.account.AccountAdjustmentAndSplitService;
 import com.cashew.account.AccountGroupSubTypeCatalog;
 import com.cashew.account.AccountRecord;
 import com.cashew.account.AccountReferenceInspector;
@@ -63,6 +64,7 @@ public class SyncPushService {
     private final CategoryMutationService categories;
     private final SavingPlanService savingPlanService;
     private final RecurringTaskService recurringTaskService;
+    private final AccountAdjustmentAndSplitService balanceService;
 
     public SyncPushService(
             AppMetaRepository appMetaRepository,
@@ -77,8 +79,10 @@ public class SyncPushService {
             Clock clock,
             CategoryMutationService categories,
             SavingPlanService savingPlanService,
-            RecurringTaskService recurringTaskService
+            RecurringTaskService recurringTaskService,
+            AccountAdjustmentAndSplitService balanceService
     ) {
+        this.balanceService = balanceService;
         this.categories = categories;
         this.savingPlanService = savingPlanService;
         this.recurringTaskService = recurringTaskService;
@@ -224,6 +228,12 @@ public class SyncPushService {
                 addUuidIfPresent(accountIds, optUuid(item.payload(), "account_id"));
                 savingPlanService.findById(item.entityId()).ifPresent(existing ->
                         addUuidIfPresent(accountIds, existing.accountId()));
+            } else if ("account_valuation".equals(item.entityType())) {
+                // §5.8: valuation binds an account; include it in the lock set for archive races.
+                addUuidIfPresent(accountIds, optUuid(item.payload(), "account_id"));
+                jdbcClient.sql("SELECT account_id FROM account_valuations WHERE id = :id")
+                        .param("id", item.entityId()).query(UUID.class).optional()
+                        .ifPresent(accountIds::add);
             } else if ("recurring_task".equals(item.entityType())) {
                 // §5.6: a recurring task binds an account; same archive-race guard.
                 addUuidIfPresent(ledgerIds, item.referencedLedgerId());
@@ -354,6 +364,7 @@ public class SyncPushService {
 
         SyncDtos.SyncPushReceiptItem receipt = switch (item.entityType()) {
             case "account" -> applyAccountMutation(actor, item, locked);
+            case "account_valuation" -> applyValuationMutation(actor, item, locked);
             case "transaction" -> applyUserTransactionMutation(actor, item, locked);
             case "saving_plan" -> applySavingPlanMutation(actor, item, locked);
             case "recurring_task" -> applyRecurringTaskMutation(actor, item, locked);
@@ -698,6 +709,129 @@ public class SyncPushService {
             }
             default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
                     "Unsupported account operation: " + item.operation());
+        };
+    }
+
+    private SyncDtos.SyncPushReceiptItem applyValuationMutation(
+            AuthenticatedUser actor,
+            SyncDtos.SyncMutationItem item,
+            WriteTransactionLockOrderer.LockedResources locked
+    ) {
+        JsonNode p = item.payload();
+        Instant now = clock.instant();
+        UUID userId = actor.user().id();
+
+        return switch (item.operation()) {
+            case "create" -> {
+                UUID accountId = requireUuid(p, "account_id");
+                long targetBalanceCent = optLong(p, "target_balance_cent") == null
+                        ? 0L : optLong(p, "target_balance_cent");
+                validateSignedAmount(targetBalanceCent);
+                LocalDate effectiveDate = requireLocalDate(p, "effective_date");
+                String reason = optText(p, "reason", 200);
+
+                if (!locked.wasAccountPlanned(accountId)) {
+                    throw new WriteTransactionLockOrderer.LockSetChangedException("Missing lock for valuation account");
+                }
+                AccountRecord acc = validateOwnedActiveAccount(locked.account(accountId), userId, effectiveDate);
+                if (!AccountGroupSubTypeCatalog.GROUP_INVESTMENT.equals(acc.accountGroup())) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                            "Only investment accounts support valuation");
+                }
+
+                long currentBalance = balanceService.computeAccountBalanceAsOf(acc, effectiveDate);
+                long deltaCent;
+                try {
+                    deltaCent = java.math.BigDecimal.valueOf(targetBalanceCent)
+                            .subtract(java.math.BigDecimal.valueOf(currentBalance))
+                            .longValueExact();
+                } catch (ArithmeticException ex) {
+                    throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.SUMMARY_OVERFLOW,
+                            "Valuation delta exceeds signed 64-bit range");
+                }
+                if (deltaCent == 0L) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.ADJUSTMENT_ZERO_DELTA,
+                            "Target market value already equals current balance as of " + effectiveDate);
+                }
+
+                long newSeq = locked.incrementUserSeq(userId, now);
+                long accVer = locked.incrementAccountBalanceVersion(accountId, now);
+                try {
+                    jdbcClient.sql("""
+                            INSERT INTO account_valuations (
+                                id, user_id, account_id, delta_cent, target_balance_cent, effective_date,
+                                reason, created_at, updated_at, deleted_at, last_seq
+                            ) VALUES (
+                                :id, :uid, :aid, :delta, :target, :edate,
+                                :reason, :now, :now, NULL, :seq
+                            )
+                            """)
+                            .param("id", item.entityId())
+                            .param("uid", userId)
+                            .param("aid", accountId)
+                            .param("delta", deltaCent)
+                            .param("target", targetBalanceCent)
+                            .param("edate", java.sql.Date.valueOf(effectiveDate))
+                            .param("reason", reason)
+                            .param("now", java.sql.Timestamp.from(now))
+                            .param("seq", newSeq)
+                            .update();
+                } catch (DuplicateKeyException ex) {
+                    throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT,
+                            "Valuation id already exists: " + item.entityId());
+                }
+                yield acceptedReceipt(item, newSeq, Map.of(accountId, Uint64Strings.format(accVer)));
+            }
+            case "delete" -> {
+                var existing = jdbcClient.sql("""
+                        SELECT id, user_id, account_id, deleted_at, last_seq
+                        FROM account_valuations WHERE id = :id
+                        """).param("id", item.entityId())
+                        .query((rs, rn) -> new Object[]{
+                                rs.getObject("user_id", UUID.class),
+                                rs.getObject("account_id", UUID.class),
+                                rs.getTimestamp("deleted_at") != null,
+                                rs.getLong("last_seq")
+                        }).optional().orElse(null);
+                if (existing == null || !existing[0].equals(userId)) {
+                    throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Valuation not found");
+                }
+                boolean alreadyDeleted = (Boolean) existing[2];
+                long existingSeq = (Long) existing[3];
+                if (alreadyDeleted) {
+                    throw new ApiException(HttpStatus.CONFLICT, ErrorCode.TOMBSTONE_CONFLICT, "Valuation already deleted");
+                }
+                Long reqBase = optLong(p, "base_seq");
+                if (item.baseSeq() != null) {
+                    long expectedBase = SyncHandshakeService.parseUint64(item.baseSeq(), "base_seq");
+                    if (existingSeq != expectedBase) {
+                        throw new ApiException(HttpStatus.CONFLICT, ErrorCode.BASE_SEQ_CONFLICT, "base_seq mismatch");
+                    }
+                }
+                UUID accountId = (UUID) existing[1];
+                AccountRecord acc = locked.account(accountId);
+                if (acc == null || !acc.userId().equals(userId)) {
+                    throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
+                }
+                if (acc.archivedAt() != null) {
+                    throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
+                            "Cannot delete valuation of an archived account");
+                }
+                long newSeq = locked.incrementUserSeq(userId, now);
+                long accVer = locked.incrementAccountBalanceVersion(accountId, now);
+                jdbcClient.sql("""
+                        UPDATE account_valuations
+                        SET deleted_at = :now, updated_at = :now, last_seq = :seq
+                        WHERE id = :id
+                        """)
+                        .param("now", java.sql.Timestamp.from(now))
+                        .param("seq", newSeq)
+                        .param("id", item.entityId())
+                        .update();
+                yield acceptedReceipt(item, newSeq, Map.of(accountId, Uint64Strings.format(accVer)));
+            }
+            default -> throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "Unsupported account_valuation operation: " + item.operation());
         };
     }
 

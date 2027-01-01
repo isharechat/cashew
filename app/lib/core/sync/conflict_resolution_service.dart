@@ -1085,6 +1085,14 @@ class ConflictResolutionService {
                 t.id.equals(entityId),
           ))
           .go();
+    } else if (entityType == 'account_valuation') {
+      await (_db.delete(_db.localAccountValuations)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(entityId),
+          ))
+          .go();
     } else if (entityType == 'account') {
       // Remove any optimistic transactions still pointing to this unpushed account
       await (_db.delete(_db.localTransactions)..where(
@@ -1092,6 +1100,13 @@ class ConflictResolutionService {
                 t.instanceId.equals(instanceId) &
                 t.userId.equals(userId) &
                 (t.accountId.equals(entityId) | t.toAccountId.equals(entityId)),
+          ))
+          .go();
+      await (_db.delete(_db.localAccountValuations)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.accountId.equals(entityId),
           ))
           .go();
       await (_db.delete(_db.localAccounts)..where(

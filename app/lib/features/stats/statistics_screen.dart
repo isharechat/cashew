@@ -46,6 +46,8 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
   StatisticsReport? _cachedReport;
   Object? _cachedBalanceKey;
   PeriodBalanceSummary? _cachedPeriodBalance;
+  Object? _cachedInvestmentKey;
+  InvestmentPeriodSummary? _cachedInvestmentSummary;
 
   static String _sortedSetKey(Set<String> values) {
     if (values.isEmpty) return '';
@@ -332,6 +334,35 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
     );
   }
 
+  void _openInvestmentHelpSheet() {
+    showCashewHelpSheet(
+      context: context,
+      title: '投资理财说明',
+      items: const [
+        CashewHelpItem(
+          icon: Icons.account_balance_wallet_outlined,
+          title: '统计范围：仅本人投资理财账户',
+          description: '仅统计账户分组为「投资理财」的本人账户（股票、基金、黄金、其他理财），含已归档与不计入总资产账户。选择具体分类时自动隐藏本卡片。',
+        ),
+        CashewHelpItem(
+          icon: Icons.swap_horiz_rounded,
+          title: '买入 / 卖出是资金流，不计入收支',
+          description: '买入为区间内转入投资理财账户的个人转账金额合计，卖出为转出金额合计；两者只改变账户市值，不计入下方分类统计与收支结余。',
+        ),
+        CashewHelpItem(
+          icon: Icons.show_chart_rounded,
+          title: '投资损益口径',
+          description: '投资损益 = (期末市值 − 期初市值) − (买入 − 卖出)，数学上恒等于区间内投资账户市值重估合计；正为浮盈/已实现盈利，负为浮亏/已实现亏损。',
+        ),
+        CashewHelpItem(
+          icon: Icons.calendar_today_outlined,
+          title: '未来日期',
+          description: '选择包含未来日期的区间时，会纳入预记转账与市值重估，并在存在未来记录时标记「含未来」。',
+        ),
+      ],
+    );
+  }
+
   void _openPeriodBalanceHelpSheet() {
     showCashewHelpSheet(
       context: context,
@@ -478,6 +509,21 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                       );
                 _cachedBalanceKey = balanceKey;
                 _cachedPeriodBalance = periodBalance;
+              }
+              final InvestmentPeriodSummary? investmentSummary;
+              if (_cachedInvestmentKey == balanceKey) {
+                investmentSummary = _cachedInvestmentSummary;
+              } else {
+                investmentSummary = _selectedCategoryIds.isNotEmpty
+                    ? null
+                    : ctrl.investmentPeriodSummary(
+                        ledgerIds: _selectedLedgerIds,
+                        accountIds: _selectedAccountIds,
+                        startDate: balStart,
+                        endDate: balEnd,
+                      );
+                _cachedInvestmentKey = balanceKey;
+                _cachedInvestmentSummary = investmentSummary;
               }
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -722,6 +768,13 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                             _PeriodBalanceCard(
                               summary: periodBalance,
                               onHelpTap: _openPeriodBalanceHelpSheet,
+                            ),
+                            const SizedBox(height: 14),
+                          ],
+                          if (investmentSummary != null) ...[
+                            _InvestmentSummaryCard(
+                              summary: investmentSummary,
+                              onHelpTap: _openInvestmentHelpSheet,
                             ),
                             const SizedBox(height: 14),
                           ],
@@ -1114,6 +1167,133 @@ class _PeriodBalanceCard extends StatelessWidget {
                   value: deltaText,
                   valueKey: const Key('stats_period_delta_balance'),
                   valueColor: deltaColor,
+                  alignment: CrossAxisAlignment.center,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InvestmentSummaryCard extends StatelessWidget {
+  const _InvestmentSummaryCard({
+    required this.summary,
+    required this.onHelpTap,
+  });
+
+  final InvestmentPeriodSummary summary;
+  final VoidCallback onHelpTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    final pnlColor = summary.pnlCent > 0
+        ? colors.income
+        : (summary.pnlCent < 0 ? colors.expense : colors.ink2);
+    final pnlText = CashewMoneyFormat.formatCents(
+      summary.pnlCent,
+      showPlusSign: true,
+    );
+
+    return Container(
+      key: const Key('stats_investment_card'),
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+      decoration: BoxDecoration(
+        color: colors.surfaceCard,
+        borderRadius: BorderRadius.circular(CashewRadius.card),
+        boxShadow: [
+          BoxShadow(
+            color: colors.shadowAmbient,
+            offset: const Offset(0, 4),
+            blurRadius: 14,
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                '投资理财',
+                style: CashewTypography.drawerTitle(color: colors.ink),
+              ),
+              if (summary.hasFutureRecords) ...[
+                const SizedBox(width: 8),
+                Container(
+                  key: const Key('stats_investment_future_badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colors.pendingSoftBg,
+                    borderRadius: BorderRadius.circular(CashewRadius.pill),
+                  ),
+                  child: Text(
+                    '含未来',
+                    style: CashewTypography.cjk(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w500,
+                      color: colors.pending,
+                    ),
+                  ),
+                ),
+              ],
+              const Spacer(),
+              InkWell(
+                key: const Key('stats_investment_help_btn'),
+                onTap: onHelpTap,
+                customBorder: const CircleBorder(),
+                child: Container(
+                  width: 24,
+                  height: 24,
+                  decoration: BoxDecoration(
+                    color: colors.surfaceMuted,
+                    shape: BoxShape.circle,
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    Icons.question_mark_rounded,
+                    size: 14,
+                    color: colors.ink2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: _BalanceMetricColumn(
+                  label: '买入',
+                  value: CashewMoneyFormat.formatCents(summary.buyCent),
+                  valueKey: const Key('stats_investment_buy'),
+                  valueColor: colors.ink,
+                  alignment: CrossAxisAlignment.center,
+                ),
+              ),
+              Container(width: 1, height: 28, color: colors.divider),
+              Expanded(
+                child: _BalanceMetricColumn(
+                  label: '卖出',
+                  value: CashewMoneyFormat.formatCents(summary.sellCent),
+                  valueKey: const Key('stats_investment_sell'),
+                  valueColor: colors.ink,
+                  alignment: CrossAxisAlignment.center,
+                ),
+              ),
+              Container(width: 1, height: 28, color: colors.divider),
+              Expanded(
+                child: _BalanceMetricColumn(
+                  label: '投资损益',
+                  value: pnlText,
+                  valueKey: const Key('stats_investment_pnl'),
+                  valueColor: pnlColor,
                   alignment: CrossAxisAlignment.center,
                 ),
               ),

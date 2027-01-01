@@ -869,6 +869,10 @@ public class RecurringTaskService {
         if (acc.archivedAt() != null) {
             throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED, "Account is archived");
         }
+        if (com.cashew.account.AccountGroupSubTypeCatalog.GROUP_INVESTMENT.equals(acc.accountGroup())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "Investment accounts cannot be used by recurring tasks");
+        }
         return acc;
     }
 

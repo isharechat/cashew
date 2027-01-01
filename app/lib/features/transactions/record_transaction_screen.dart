@@ -10,6 +10,7 @@ import '../../core/theme/theme.dart';
 import '../../core/widgets/widgets.dart';
 import '../auth/cashew_app_controller.dart';
 import '../ledgers/category_manage_screen.dart';
+import '../../core/domain/account_catalog.dart';
 import '../ledgers/ledger_bound_accounts_screen.dart';
 import 'record_datetime_picker_sheet.dart';
 import 'record_picker_sheets.dart';
@@ -69,8 +70,16 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
 
   bool get _isEditing => widget.editingTransaction != null;
 
+  /// Investment accounts never accept expense/income/refund transactions; they
+  /// only participate in personal transfers (buy/sell) per `docs/design.md` §5.3.
   List<LocalAccount> get _activeAccounts => widget.controller.accounts
-      .where((a) => a.archivedAt == null && a.deletedAt == null)
+      .where(
+        (a) =>
+            a.archivedAt == null &&
+            a.deletedAt == null &&
+            (_txType == 'transfer' ||
+                a.accountGroup != AccountCatalog.groupInvestment),
+      )
       .toList(growable: false);
 
   ({
@@ -518,10 +527,20 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
             message: '请选择转入账户',
           );
         }
-        if (_selectedLedgerId != null &&
+        // Investment accounts can never bind a ledger, so any transfer touching
+        // one stays a pure personal transfer without a linked ledger.
+        final involvesInvestment =
+            widget.controller.accounts.any(
+              (a) =>
+                  (a.id == _selectedAccountId ||
+                      a.id == _selectedToAccountId) &&
+                  a.accountGroup == AccountCatalog.groupInvestment,
+            );
+        final effectiveLedgerId = involvesInvestment ? null : _selectedLedgerId;
+        if (effectiveLedgerId != null &&
             !widget.controller.isOwnAccount(_selectedToAccountId!)) {
           await widget.controller.createLedgerTransferOffline(
-            ledgerId: _selectedLedgerId!,
+            ledgerId: effectiveLedgerId,
             amountCent: eval.amountCent!,
             fromAccountId: _selectedAccountId!,
             toAccountId: _selectedToAccountId!,
@@ -534,7 +553,7 @@ class _RecordTransactionScreenState extends State<RecordTransactionScreen> {
             amountCent: eval.amountCent!,
             fromAccountId: _selectedAccountId!,
             toAccountId: _selectedToAccountId!,
-            ledgerId: _selectedLedgerId,
+            ledgerId: effectiveLedgerId,
             savingPlanId: _selectedSavingPlanId,
             bizDate: _bizDate,
             bizTime: _bizTime,

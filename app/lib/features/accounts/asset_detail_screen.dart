@@ -76,7 +76,7 @@ class AssetDetailScreen extends StatelessWidget {
                     child: Column(
                       children: [
                         Text(
-                          '余额',
+                          account.accountGroup == 'investment' ? '市值' : '余额',
                           style: CashewTypography.body(color: colors.ink3),
                         ),
                         const SizedBox(height: 4),

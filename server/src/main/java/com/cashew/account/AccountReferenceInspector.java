@@ -69,6 +69,17 @@ public class AccountReferenceInspector {
                 return true;
             }
         }
+        if (tableExists("account_valuations")) {
+            Boolean referenced = jdbcClient.sql("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM account_valuations
+                        WHERE account_id = :accountId
+                    )
+                    """).param("accountId", accountId).query(Boolean.class).single();
+            if (Boolean.TRUE.equals(referenced)) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -92,6 +103,16 @@ public class AccountReferenceInspector {
                     """).param("accountId", accountId).query(LocalDate.class).optional().orElse(null);
             if (minAdjDate != null && (earliest == null || minAdjDate.isBefore(earliest))) {
                 earliest = minAdjDate;
+            }
+        }
+        if (tableExists("account_valuations")) {
+            LocalDate minValDate = jdbcClient.sql("""
+                    SELECT MIN(effective_date) FROM account_valuations
+                    WHERE deleted_at IS NULL
+                      AND account_id = :accountId
+                    """).param("accountId", accountId).query(LocalDate.class).optional().orElse(null);
+            if (minValDate != null && (earliest == null || minValDate.isBefore(earliest))) {
+                earliest = minValDate;
             }
         }
         return Optional.ofNullable(earliest);

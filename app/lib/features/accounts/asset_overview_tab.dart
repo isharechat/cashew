@@ -415,9 +415,13 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
     final fundAccounts = activeAccounts
         .where((a) => a.accountGroup == AccountCatalog.groupFund)
         .toList();
+    final investmentAccounts = activeAccounts
+        .where((a) => a.accountGroup == AccountCatalog.groupInvestment)
+        .toList();
 
     final creditCollapsed = controller.isAssetGroupCollapsed('credit');
     final fundCollapsed = controller.isAssetGroupCollapsed('fund');
+    final investmentCollapsed = controller.isAssetGroupCollapsed('investment');
     final archivedCollapsed = controller.isAssetGroupCollapsed('archived');
 
     return Column(
@@ -547,7 +551,7 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '点击右上角「+」添加资金或信用卡账户',
+                  '点击右上角「+」添加资金、信用卡或投资理财账户',
                   style: CashewTypography.caption(color: colors.ink3),
                 ),
               ],
@@ -676,6 +680,53 @@ class _AssetOverviewTabViewState extends State<AssetOverviewTabView> {
                         i == fundAccounts.length - 1 ? 14 : 9,
                       ),
                       onTap: () => _openDetail(context, fundAccounts[i]),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        // Investment Group (`投资理财`)
+        if (investmentAccounts.isNotEmpty) ...[
+          _GroupContainer(
+            title: '投资理财',
+            totalText: _summaryAmount(
+              () => _sumIncluded(
+                investmentAccounts,
+                overview.balanceCentByAccountId,
+              ),
+            ),
+            collapsed: investmentCollapsed,
+            onToggle: () => controller.toggleAssetGroupCollapsed('investment'),
+            child: Column(
+              children: [
+                for (var i = 0; i < investmentAccounts.length; i++)
+                  CashewSwipeActionRow(
+                    actionWidth: 68,
+                    isOpen: _openAccountId == investmentAccounts[i].id,
+                    onOpenChanged: (open) =>
+                        _setOpenAccount(investmentAccounts[i].id, open),
+                    actions: _buildAccountActions(
+                      context,
+                      investmentAccounts[i],
+                    ),
+                    child: _StandardAccountRow(
+                      account: investmentAccounts[i],
+                      balanceText: _mask(
+                        overview.balanceCentByAccountId[
+                                investmentAccounts[i].id] ??
+                            investmentAccounts[i].openingBalanceCent,
+                      ),
+                      padding: EdgeInsets.fromLTRB(
+                        16,
+                        9,
+                        16,
+                        i == investmentAccounts.length - 1 ? 14 : 9,
+                      ),
+                      onTap: () =>
+                          _openDetail(context, investmentAccounts[i]),
                     ),
                   ),
               ],

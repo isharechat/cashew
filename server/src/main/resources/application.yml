@@ -34,7 +34,7 @@ management:
 
 cashew:
   protocol-version: 1
-  minimum-client-version: ${CASHEW_MINIMUM_CLIENT_VERSION:1.0.0}
+  minimum-client-version: ${CASHEW_MINIMUM_CLIENT_VERSION:1.1.0}
   auth:
     jwt-secret: ${CASHEW_JWT_SECRET:}
     access-token-ttl-seconds: ${CASHEW_ACCESS_TOKEN_TTL_SECONDS:900}

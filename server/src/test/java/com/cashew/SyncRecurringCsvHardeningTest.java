@@ -135,7 +135,7 @@ class SyncRecurringCsvHardeningTest extends AbstractIntegrationTest {
         HttpResponse<String> preRes = postJson("/api/v1/sync/handshake", bodyMap(
                 "instance_id", alice.instanceId(),
                 "client_protocol_version", 1,
-                "client_version", "1.0.0-alpha.1",
+                "client_version", "1.1.0-alpha.1",
                 "client_sync_epoch", "1",
                 "known_ledger_ids", List.of(alice.ledgerId())
         ), alice.token());
@@ -148,7 +148,7 @@ class SyncRecurringCsvHardeningTest extends AbstractIntegrationTest {
         HttpResponse<String> boundedRes = postJson("/api/v1/sync/handshake", bodyMap(
                 "instance_id", alice.instanceId(),
                 "client_protocol_version", 1,
-                "client_version", "1.0.0",
+                "client_version", "1.1.0",
                 "client_sync_epoch", "1",
                 "known_ledger_ids", tooMany
         ), alice.token());

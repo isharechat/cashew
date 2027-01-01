@@ -23,9 +23,18 @@ Future<void> launchAddAssetFlow(
 
   String iconKey = subType.defaultIconKey;
   if (subType.requiresBankPicker) {
-    final bank = await AddAssetSelectBankSheet.show(context);
-    if (bank == null || !context.mounted) return;
-    iconKey = bank.iconKey;
+    if (subType.groupKey == AccountCatalog.groupInvestment) {
+      final platform = await AddAssetSelectPlatformSheet.show(
+        context,
+        subType: subType.key,
+      );
+      if (platform == null || !context.mounted) return;
+      iconKey = platform.iconKey;
+    } else {
+      final bank = await AddAssetSelectBankSheet.show(context);
+      if (bank == null || !context.mounted) return;
+      iconKey = bank.iconKey;
+    }
   }
 
   await Navigator.of(context).push(
@@ -391,6 +400,200 @@ class _AddAssetSelectBankSheetState extends State<AddAssetSelectBankSheet> {
   }
 }
 
+/// 投资理财平台/机构选择列表（按「券商 / 基金平台 / 黄金渠道 / 理财平台」分组）。
+class AddAssetSelectPlatformSheet extends StatefulWidget {
+  const AddAssetSelectPlatformSheet({super.key, required this.subType});
+
+  final String subType;
+
+  static Future<PlatformIconSpec?> show(
+    BuildContext context, {
+    required String subType,
+  }) {
+    return showModalBottomSheet<PlatformIconSpec>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: context.cashewColors.scrim,
+      builder: (_) => AddAssetSelectPlatformSheet(subType: subType),
+    );
+  }
+
+  @override
+  State<AddAssetSelectPlatformSheet> createState() =>
+      _AddAssetSelectPlatformSheetState();
+}
+
+class _AddAssetSelectPlatformSheetState
+    extends State<AddAssetSelectPlatformSheet> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.cashewColors;
+    final platforms = AccountCatalog.searchPlatforms(widget.subType, _query);
+    final grouped = [
+      for (final category
+          in AccountCatalog.platformCategoriesForSubType(widget.subType))
+        (
+          category,
+          platforms
+              .where((p) => p.category == category)
+              .toList(growable: false),
+        ),
+    ].where((g) => g.$2.isNotEmpty).toList(growable: false);
+    final maxH = MediaQuery.sizeOf(context).height * 0.86;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+
+    return Container(
+      key: const Key('add_asset_select_platform_sheet'),
+      constraints: BoxConstraints(maxHeight: maxH),
+      decoration: BoxDecoration(
+        color: colors.drawerFill,
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(CashewRadius.sheetTop),
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 16, 14),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '选择平台',
+                    style: CashewTypography.cjk(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                      color: colors.ink,
+                    ),
+                  ),
+                ),
+                CashewHeaderIconButton.close(
+                  key: const Key('add_asset_platform_close'),
+                  onTap: () => Navigator.of(context).pop(),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Container(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                color: colors.surfaceCard,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.search_rounded, size: 21, color: colors.ink3),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      key: const Key('platform_search_input'),
+                      onChanged: (v) => setState(() => _query = v),
+                      style: CashewTypography.body(color: colors.ink),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        border: InputBorder.none,
+                        hintText: '搜索',
+                        hintStyle: CashewTypography.body(
+                          color: colors.inputPlaceholderOnWhite,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Flexible(
+            child: Container(
+              margin: EdgeInsets.fromLTRB(
+                16,
+                0,
+                16,
+                bottomInset > 0 ? bottomInset + 14 : 20,
+              ),
+              decoration: BoxDecoration(
+                color: colors.surfaceCard,
+                borderRadius: BorderRadius.circular(CashewRadius.card),
+              ),
+              child: grouped.isEmpty
+                  ? SizedBox(
+                      height: 120,
+                      child: Center(
+                        child: Text(
+                          '未找到相关平台',
+                          style: CashewTypography.body(color: colors.ink2),
+                        ),
+                      ),
+                    )
+                  : ListView(
+                      shrinkWrap: true,
+                      padding: const EdgeInsets.only(bottom: 6),
+                      children: [
+                        for (final group in grouped) ...[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                            child: Text(
+                              group.$1,
+                              style: CashewTypography.cjk(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: colors.ink3,
+                              ),
+                            ),
+                          ),
+                          for (final platform in group.$2)
+                            InkWell(
+                              key: Key('platform_option_${platform.iconKey}'),
+                              onTap: () => Navigator.of(context).pop(platform),
+                              child: Container(
+                                height: 54,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                ),
+                                decoration: BoxDecoration(
+                                  border: Border(
+                                    bottom: BorderSide(color: colors.divider),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    CashewAccountIcon(
+                                      iconKey: platform.iconKey,
+                                      subType: widget.subType,
+                                      size: 30,
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Text(
+                                        platform.label,
+                                        style: CashewTypography.detailRow(
+                                          color: colors.ink,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ],
+                    ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 1:1 Figma restoration of `22 添加资产 · 银行卡` (`20:4081`) and
 /// `22A 添加资产 · 信用卡` (`34:6979` / `34:7426`) with `22B 选择出账日期` (`34:7083`)
 /// & `22C 设置还款日期` (`34:7255`) when `accountGroup == 'credit'`.
@@ -437,6 +640,8 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
   bool get _isEdit => widget.existing != null;
   bool get _isArchived => widget.existing?.archivedAt != null;
   bool get _isCredit => widget.accountGroup == AccountCatalog.groupCredit;
+  bool get _isInvestment =>
+      widget.accountGroup == AccountCatalog.groupInvestment;
   bool get _balanceChanged =>
       _isEdit && !_isArchived && _targetBalanceCent != _baseBalanceCent;
 
@@ -573,6 +778,9 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
       creditIsOverflow: _creditIsOverflow,
       baseBalanceCent: _baseBalanceCent,
       initialCent: initialCent,
+      titleOverride: _isInvestment
+          ? (_isEdit ? '修改当前市值' : '设置初始市值')
+          : null,
     );
     if (picked == null || !mounted) return;
     setState(() {
@@ -608,6 +816,16 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
   Future<void> _pickBank() async {
     final sub = AccountCatalog.findSubType(widget.subType);
     if (sub?.requiresBankPicker != true) return;
+    if (sub!.groupKey == AccountCatalog.groupInvestment) {
+      final platform = await AddAssetSelectPlatformSheet.show(
+        context,
+        subType: widget.subType,
+      );
+      if (platform != null && mounted) {
+        setState(() => _iconKey = platform.iconKey);
+      }
+      return;
+    }
     final bank = await AddAssetSelectBankSheet.show(context);
     if (bank != null && mounted) {
       setState(() => _iconKey = bank.iconKey);
@@ -778,14 +996,27 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
       );
 
       if (_balanceChanged && !_recordReconcileTx) {
-        // Run online target-balance reconciliation FIRST before putting any
-        // metadata mutation for this account into the local outbox (§8.2).
-        await widget.controller.createAccountAdjustment(
-          accountId: fresh.id,
-          targetBalanceCent: _targetBalanceCent,
-          effectiveDate: widget.controller.todayBizDate,
-          reason: _buildReconcileNote(_baseBalanceCent, _targetBalanceCent),
-        );
+        if (_isInvestment) {
+          // Investment accounts use offline market-value re-estimation (§5.8).
+          await widget.controller.createAccountValuation(
+            accountId: fresh.id,
+            targetBalanceCent: _targetBalanceCent,
+            effectiveDate: widget.controller.todayBizDate,
+            reason: _buildReconcileNote(
+              _baseBalanceCent,
+              _targetBalanceCent,
+            ),
+          );
+        } else {
+          // Run online target-balance reconciliation FIRST before putting any
+          // metadata mutation for this account into the local outbox (§8.2).
+          await widget.controller.createAccountAdjustment(
+            accountId: fresh.id,
+            targetBalanceCent: _targetBalanceCent,
+            effectiveDate: widget.controller.todayBizDate,
+            reason: _buildReconcileNote(_baseBalanceCent, _targetBalanceCent),
+          );
+        }
         if (metadataChanged) {
           final afterAdj = _currentAccountOrExisting();
           await widget.controller.updateAccountOffline(
@@ -1357,7 +1588,9 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
                                 child: Row(
                                   children: [
                                     Text(
-                                      _isEdit ? '当前余额' : '账户余额',
+                                      _isInvestment
+                                          ? (_isEdit ? '当前市值' : '初始市值')
+                                          : (_isEdit ? '当前余额' : '账户余额'),
                                       style: CashewTypography.detailRow(
                                         color: colors.ink,
                                       ),
@@ -1399,13 +1632,27 @@ class _AddEditAccountScreenState extends State<AddEditAccountScreen> {
                             ),
                             if (_balanceChanged) ...[
                               Container(height: 1, color: colors.divider),
-                              _ReconcileToggleRow(
-                                deltaCent:
-                                    _targetBalanceCent - _baseBalanceCent,
-                                value: _recordReconcileTx,
-                                onChanged: (v) =>
-                                    setState(() => _recordReconcileTx = v),
-                              ),
+                              if (_isInvestment)
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 12,
+                                  ),
+                                  child: Text(
+                                    '差额 ${CashewMoneyFormat.formatCents(_targetBalanceCent - _baseBalanceCent, showPlusSign: true)} · 将记一笔市值重估（可离线，不计入收支）',
+                                    key: const Key('account_form_valuation_hint'),
+                                    style: CashewTypography.caption(
+                                      color: colors.ink3,
+                                    ),
+                                  ),
+                                )
+                              else
+                                _ReconcileToggleRow(
+                                  deltaCent:
+                                      _targetBalanceCent - _baseBalanceCent,
+                                  value: _recordReconcileTx,
+                                  onChanged: (v) =>
+                                      setState(() => _recordReconcileTx = v),
+                                ),
                             ],
                           ],
                         ),

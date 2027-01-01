@@ -23,7 +23,7 @@ class MetaEndpointTest extends AbstractIntegrationTest {
         JsonNode body = validateResponse(response, "MetaResponse");
         assertThat(body.get("instance_id").stringValue()).isEqualTo(dbInstanceId.toString());
         assertThat(body.get("protocol_version").intValue()).isEqualTo(1);
-        assertThat(body.get("minimum_client_version").stringValue()).isEqualTo("1.0.0");
+        assertThat(body.get("minimum_client_version").stringValue()).isEqualTo("1.1.0");
         assertThat(body.get("sync_epoch").isString()).isTrue();
         assertThat(body.get("sync_epoch").stringValue()).isEqualTo("1");
         assertThat(body.get("health").stringValue()).isEqualTo("ok");

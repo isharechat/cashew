@@ -502,6 +502,7 @@ class SyncUserDeltaItem {
     );
     final Object parsedRecord = switch (entityType) {
       'account' => AccountDto.fromJson(rawRecord),
+      'account_valuation' => AccountValuationDto.fromJson(rawRecord),
       'account_adjustment' => AccountAdjustmentDto.fromJson(rawRecord),
       'saving_plan' => SavingPlanDto.fromJson(rawRecord),
       'recurring_task' => RecurringTaskDto.fromJson(rawRecord),
@@ -519,6 +520,7 @@ class SyncUserDeltaItem {
   Map<String, dynamic> toJson() {
     final Map<String, dynamic> serializedRecord = switch (record) {
       final AccountDto r => r.toJson(),
+      final AccountValuationDto r => r.toJson(),
       final AccountAdjustmentDto r => r.toJson(),
       final SavingPlanDto r => r.toJson(),
       final RecurringTaskDto r => r.toJson(),

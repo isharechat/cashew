@@ -19,10 +19,21 @@ class CashewAccountIcon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final bank = AccountCatalog.findBankIcon(iconKey);
+    final platform = bank == null
+        ? AccountCatalog.findPlatformIcon(iconKey)
+        : null;
     final type = AccountCatalog.findSubType(subType);
-    if (bank != null || type != null) {
+    if (bank != null || platform != null) {
       return Image.asset(
-        'assets/accounts/${bank?.iconKey ?? type!.key}.png',
+        'assets/accounts/${bank?.iconKey ?? platform!.iconKey}.png',
+        width: size,
+        height: size,
+        excludeFromSemantics: true,
+      );
+    }
+    if (type != null) {
+      return Image.asset(
+        'assets/accounts/${type.key}.png',
         width: size,
         height: size,
         excludeFromSemantics: true,

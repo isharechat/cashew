@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/contracts/contracts.dart';
 import '../../core/domain/account_balance_engine.dart';
+import '../../core/domain/account_catalog.dart';
 import '../../core/domain/cashew_clock.dart';
 import '../../core/domain/credit_card_engine.dart';
 import '../../core/domain/csv_codec_engine.dart';
@@ -265,6 +266,9 @@ class CashewAppController extends ChangeNotifier {
   List<LocalAccountAdjustment> _accountAdjustments = const [];
   List<LocalAccountAdjustment> get accountAdjustments => _accountAdjustments;
 
+  List<LocalAccountValuation> _accountValuations = const [];
+  List<LocalAccountValuation> get accountValuations => _accountValuations;
+
   List<RecurringTaskDto> _recurringTasks = const [];
   List<RecurringTaskDto> get recurringTasks => _recurringTasks;
 
@@ -512,8 +516,23 @@ class CashewAppController extends ChangeNotifier {
             ),
           )
           .toList(growable: false),
+      valuations: _toValuationInputs(),
       asOfDate: asOfDate,
     );
+  }
+
+  List<BalanceValuationInput> _toValuationInputs() {
+    return _accountValuations
+        .map(
+          (val) => BalanceValuationInput(
+            id: val.id,
+            accountId: val.accountId,
+            deltaCent: val.deltaCent,
+            effectiveDate: val.effectiveDate,
+            deletedAt: val.deletedAt,
+          ),
+        )
+        .toList(growable: false);
   }
 
   /// Computes period opening/closing/delta balances for Statistics
@@ -573,6 +592,47 @@ class CashewAppController extends ChangeNotifier {
             ),
           )
           .toList(growable: false),
+      valuations: _toValuationInputs(),
+      todayBizDate: todayBizDate,
+      startDate: startDate,
+      endDate: endDate,
+    );
+  }
+
+  /// Derived investment P&L summary for a statistics range (§5.3, §12).
+  InvestmentPeriodSummary? investmentPeriodSummary({
+    Set<String> ledgerIds = const {},
+    Set<String> accountIds = const {},
+    String? startDate,
+    String? endDate,
+  }) {
+    final Set<String> targetIds;
+    // Investment accounts can never bind a ledger (§5.3), so a ledger filter
+    // must not empty the investment summary; only an explicit account filter
+    // narrows the scope.
+    targetIds = accountIds.isNotEmpty
+        ? accountIds
+        : {for (final a in _accounts) a.id};
+
+    final scopedAccounts = _accounts
+        .where((a) => a.deletedAt == null && targetIds.contains(a.id))
+        .map(
+          (a) => BalanceAccountInput(
+            id: a.id,
+            accountGroup: a.accountGroup,
+            includeInNetWorth: a.includeInNetWorth,
+            openingBalanceCent: a.openingBalanceCent,
+            openingEffectiveDate: a.openingEffectiveDate,
+            archivedAt: a.archivedAt,
+            deletedAt: a.deletedAt,
+          ),
+        )
+        .toList(growable: false);
+
+    return AccountBalanceEngine.computeInvestmentPeriodSummary(
+      accounts: scopedAccounts,
+      transactions: _toBalanceInputs(_allTransactions),
+      valuations: _toValuationInputs(),
       todayBizDate: todayBizDate,
       startDate: startDate,
       endDate: endDate,
@@ -850,7 +910,7 @@ class CashewAppController extends ChangeNotifier {
       _themePreference = await preferencesRepository.getThemeMode();
       _billViewMode = await preferencesRepository.getBillViewMode();
       _privacyMasked = await preferencesRepository.getPrivacyMasked();
-      for (final g in const ['credit', 'fund', 'archived']) {
+      for (final g in const ['credit', 'fund', 'investment', 'archived']) {
         _assetGroupCollapsed[g] = await preferencesRepository
             .getAssetGroupCollapsed(g);
       }
@@ -2589,6 +2649,7 @@ class CashewAppController extends ChangeNotifier {
       _ledgerTransactions = const [];
       _savingPlans = const [];
       _accountAdjustments = const [];
+      _accountValuations = const [];
       _recurringTasks = const [];
       _syncCursors = const [];
       _openConflictDrafts = const [];
@@ -2648,6 +2709,7 @@ class CashewAppController extends ChangeNotifier {
     if (session == null) {
       _savingPlans = const [];
       _accountAdjustments = const [];
+      _accountValuations = const [];
       _recurringTasks = const [];
       _syncCursors = const [];
       return;
@@ -2664,6 +2726,16 @@ class CashewAppController extends ChangeNotifier {
             .get();
     _accountAdjustments =
         await (database.select(database.localAccountAdjustments)
+              ..where(
+                (t) =>
+                    t.instanceId.equals(session.instanceId) &
+                    t.userId.equals(session.userId) &
+                    t.deletedAt.isNull(),
+              )
+              ..orderBy([(t) => OrderingTerm.desc(t.effectiveDate)]))
+            .get();
+    _accountValuations =
+        await (database.select(database.localAccountValuations)
               ..where(
                 (t) =>
                     t.instanceId.equals(session.instanceId) &
@@ -2715,6 +2787,12 @@ class CashewAppController extends ChangeNotifier {
       throw const AccountStorageException(
         errorCode: 'VALIDATION_FAILED',
         message: '请选择本人未归档的绑定账户',
+      );
+    }
+    if (account.accountGroup == AccountCatalog.groupInvestment) {
+      throw const AccountStorageException(
+        errorCode: 'VALIDATION_FAILED',
+        message: '投资理财账户不可绑定存钱计划',
       );
     }
   }
@@ -3480,6 +3558,77 @@ class CashewAppController extends ChangeNotifier {
       errorCode: 'SYNC_REQUIRED',
       message: '对账已提交，但本地同步刷新失败，请稍后手动同步',
     );
+  }
+
+  /// Creates an offline market-value re-estimation for an investment account
+  /// (`docs/design.md` §5.8). Unlike reconciliation adjustments, valuations are
+  /// plain personal-domain records so they work without a network round-trip.
+  Future<LocalAccountValuation> createAccountValuation({
+    required String accountId,
+    required int targetBalanceCent,
+    required String effectiveDate,
+    String? reason,
+  }) async {
+    final session = _requireSession();
+    final acc = _accounts.firstWhere((a) => a.id == accountId);
+    if (acc.accountGroup != AccountCatalog.groupInvestment) {
+      throw const AccountStorageException(
+        errorCode: 'VALIDATION_FAILED',
+        message: '仅投资理财账户支持市值重估',
+      );
+    }
+    final currentBalance = AccountBalanceEngine.computeAccountBalanceAsOf(
+      account: BalanceAccountInput(
+        id: acc.id,
+        accountGroup: acc.accountGroup,
+        includeInNetWorth: acc.includeInNetWorth,
+        openingBalanceCent: acc.openingBalanceCent,
+        openingEffectiveDate: acc.openingEffectiveDate,
+        archivedAt: acc.archivedAt,
+        deletedAt: acc.deletedAt,
+      ),
+      transactions: _toBalanceInputs(_allTransactions),
+      adjustments: _accountAdjustments
+          .map(
+            (adj) => BalanceAdjustmentInput(
+              id: adj.id,
+              accountId: adj.accountId,
+              deltaCent: adj.deltaCent,
+              effectiveDate: adj.effectiveDate,
+              deletedAt: adj.deletedAt,
+            ),
+          )
+          .toList(growable: false),
+      valuations: _toValuationInputs(),
+      asOfDate: effectiveDate,
+    );
+    final deltaCent = targetBalanceCent - currentBalance;
+    final created = await accountRepository.createValuationOffline(
+      instanceId: session.instanceId,
+      userId: session.userId,
+      accountId: accountId,
+      valuationId: _uuid.v4(),
+      mutationId: _uuid.v4(),
+      deltaCent: deltaCent,
+      targetBalanceCent: targetBalanceCent,
+      effectiveDate: effectiveDate,
+      reason: reason,
+    );
+    await _reloadSavingPlansAndExtras();
+    notifyListeners();
+    return created;
+  }
+
+  Future<void> deleteAccountValuation(String valuationId) async {
+    final session = _requireSession();
+    await accountRepository.deleteValuationOffline(
+      instanceId: session.instanceId,
+      userId: session.userId,
+      valuationId: valuationId,
+      mutationId: _uuid.v4(),
+    );
+    await _reloadSavingPlansAndExtras();
+    notifyListeners();
   }
 
   // ---- Recurring Tasks (Personal Domain, §9) ----

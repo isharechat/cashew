@@ -850,6 +850,14 @@ class SyncEngine {
                 t.id.equals(entityId),
           ))
           .go();
+    } else if (entityType == 'account_valuation') {
+      await (_db.delete(_db.localAccountValuations)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(entityId),
+          ))
+          .go();
     } else if (entityType == 'account') {
       // Remove any unpushed optimistic child transactions referencing this rejected account
       await (_db.delete(_db.localTransactions)..where(
@@ -857,6 +865,13 @@ class SyncEngine {
                 t.instanceId.equals(instanceId) &
                 t.userId.equals(userId) &
                 (t.accountId.equals(entityId) | t.toAccountId.equals(entityId)),
+          ))
+          .go();
+      await (_db.delete(_db.localAccountValuations)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.accountId.equals(entityId),
           ))
           .go();
       await (_db.delete(_db.localAccounts)..where(
@@ -979,6 +994,14 @@ class SyncEngine {
                 t.id.equals(entityId),
           ))
           .write(LocalSavingPlansCompanion(lastSeq: Value(assignedSeq)));
+    } else if (entityType == 'account_valuation') {
+      await (_db.update(_db.localAccountValuations)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(entityId),
+          ))
+          .write(LocalAccountValuationsCompanion(lastSeq: Value(assignedSeq)));
     } else if (entityType == 'recurring_task') {
       final row =
           await (_db.select(_db.localRecurringTasks)..where(
@@ -1255,6 +1278,10 @@ class SyncEngine {
         if (!existingAccountIds.contains(rec.accountId)) {
           return true;
         }
+      } else if (rec is AccountValuationDto) {
+        if (!existingAccountIds.contains(rec.accountId)) {
+          return true;
+        }
       } else if (rec is RecurringTaskDto) {
         if (rec.txnTemplate.categoryId != null &&
             !existingCategoryIds.contains(rec.txnTemplate.categoryId)) {
@@ -1354,6 +1381,10 @@ class SyncEngine {
             ))
             .go();
         await (_db.delete(_db.localAccountAdjustments)..where(
+              (t) => t.instanceId.equals(instanceId) & t.userId.equals(userId),
+            ))
+            .go();
+        await (_db.delete(_db.localAccountValuations)..where(
               (t) => t.instanceId.equals(instanceId) & t.userId.equals(userId),
             ))
             .go();
@@ -1614,6 +1645,27 @@ class SyncEngine {
                   startDate: rec.startDate,
                   endDate: Value(rec.endDate),
                   status: Value(rec.status),
+                  createdAt: rec.createdAt,
+                  updatedAt: rec.updatedAt,
+                  deletedAt: Value(rec.deletedAt),
+                  lastSeq: Value(rec.lastSeq),
+                ),
+              );
+        }
+        if (rec is AccountValuationDto) {
+          if (rec.userId != userId) throw StateError('市值重估用户不匹配');
+          await _db
+              .into(_db.localAccountValuations)
+              .insertOnConflictUpdate(
+                LocalAccountValuationsCompanion.insert(
+                  id: rec.id,
+                  instanceId: instanceId,
+                  userId: userId,
+                  accountId: rec.accountId,
+                  deltaCent: int.parse(rec.deltaCent),
+                  targetBalanceCent: int.parse(rec.targetBalanceCent),
+                  effectiveDate: rec.effectiveDate,
+                  reason: Value(rec.reason),
                   createdAt: rec.createdAt,
                   updatedAt: rec.updatedAt,
                   deletedAt: Value(rec.deletedAt),

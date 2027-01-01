@@ -4,12 +4,13 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Canonical 2-group account sub-type catalog matching docs/design.md §5.3 & docs/contracts/openapi.yaml.
+ * Canonical 3-group account sub-type catalog matching docs/design.md §5.3 & docs/contracts/openapi.yaml.
  */
 public final class AccountGroupSubTypeCatalog {
 
     public static final String GROUP_FUND = "fund";
     public static final String GROUP_CREDIT = "credit";
+    public static final String GROUP_INVESTMENT = "investment";
 
     private static final Map<String, Set<String>> SUB_TYPES_BY_GROUP = Map.of(
             GROUP_FUND, Set.of(
@@ -18,6 +19,9 @@ public final class AccountGroupSubTypeCatalog {
             GROUP_CREDIT, Set.of(
                     "credit_card", "huabei", "jiebei", "jd_baitiao", "meituan_yuefu",
                     "douyin_yuefu", "wechat_fenfu"
+            ),
+            GROUP_INVESTMENT, Set.of(
+                    "stock", "fund", "gold", "other_wealth"
             )
     );
 

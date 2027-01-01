@@ -48,7 +48,7 @@ class CashewApiClient {
        _ownsClient = httpClient == null;
 
   static const int supportedProtocolVersion = 1;
-  static const String currentClientVersion = '1.0.0';
+  static const String currentClientVersion = '1.1.0';
 
   final http.Client _httpClient;
   final bool _ownsClient;

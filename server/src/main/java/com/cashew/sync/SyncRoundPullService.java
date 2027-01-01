@@ -386,6 +386,16 @@ public class SyncRoundPullService {
                     Long.parseLong(dto.lastSeq()), dto.deletedAt() != null, false,
                     objectMapper.writeValueAsString(dto));
         }).list());
+        userItems.addAll(txClient.sql("""
+                SELECT id, user_id, account_id, delta_cent, target_balance_cent, effective_date,
+                       reason, created_at, updated_at, deleted_at, last_seq
+                FROM account_valuations WHERE user_id = :uid AND last_seq > :sinceSeq
+                """).param("uid", userId).param("sinceSeq", userSinceSeq).query((rs, row) -> {
+            var dto = com.cashew.account.AccountAdjustmentAndSplitService.mapValuationDto(rs);
+            return new FrozenItem("user", null, "account_valuation",
+                    Long.parseLong(dto.lastSeq()), dto.deletedAt() != null, false,
+                    objectMapper.writeValueAsString(dto));
+        }).list());
         freezeScope(txTemplate, roundId, 0, userItems, userTxns, userId, null, Set.of(), viewerOwnedAccountIds);
 
         // Materialize and flush each ledger independently so peak heap does not scale with

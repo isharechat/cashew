@@ -120,6 +120,8 @@ class _LedgerBoundAccountsScreenState extends State<LedgerBoundAccountsScreen> {
           (a) =>
               a.archivedAt == null &&
               a.deletedAt == null &&
+              // 投资理财账户不可绑定到账本（docs/design.md §5.3）。
+              a.accountGroup != 'investment' &&
               !boundIds.contains(a.id),
         )
         .toList(growable: false);

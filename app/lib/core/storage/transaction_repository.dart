@@ -2046,6 +2046,12 @@ class TransactionRepository {
 
     final owned = await _findOwnedAccountOrNull(instanceId, userId, accountId);
     if (owned != null) {
+      if (owned.accountGroup == 'investment') {
+        throw const TransactionStorageException(
+          errorCode: 'VALIDATION_FAILED',
+          message: '投资理财账户不可记入账本流水或绑定账本',
+        );
+      }
       if (ledgerHasBindings && matchedBound == null) {
         throw const TransactionStorageException(
           errorCode: 'ACCOUNT_NOT_BOUND_TO_LEDGER',

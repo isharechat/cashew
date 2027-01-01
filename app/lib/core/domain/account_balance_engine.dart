@@ -100,6 +100,44 @@ class BalanceAdjustmentInput {
   final String? deletedAt;
 }
 
+/// Investment-account market-value re-estimation (`docs/design.md` §5.8).
+class BalanceValuationInput {
+  const BalanceValuationInput({
+    required this.id,
+    required this.accountId,
+    required this.deltaCent,
+    required this.effectiveDate,
+    this.deletedAt,
+  });
+
+  final String id;
+  final String accountId;
+  final int deltaCent;
+  final String effectiveDate;
+  final String? deletedAt;
+}
+
+/// Derived investment P&L for a statistics range (§5.3, §12).
+class InvestmentPeriodSummary {
+  const InvestmentPeriodSummary({
+    required this.openingMarketValueCent,
+    required this.closingMarketValueCent,
+    required this.buyCent,
+    required this.sellCent,
+    required this.pnlCent,
+    required this.accountCount,
+    this.hasFutureRecords = false,
+  });
+
+  final int openingMarketValueCent;
+  final int closingMarketValueCent;
+  final int buyCent;
+  final int sellCent;
+  final int pnlCent;
+  final int accountCount;
+  final bool hasFutureRecords;
+}
+
 class AccountBalanceOverflow extends RangeError {
   AccountBalanceOverflow() : super('金额超出可汇总范围');
 
@@ -217,6 +255,7 @@ abstract final class AccountBalanceEngine {
     required BalanceAccountInput account,
     required List<BalanceTransactionInput> transactions,
     required List<BalanceAdjustmentInput> adjustments,
+    List<BalanceValuationInput> valuations = const [],
     required String asOfDate,
   }) {
     final effectiveStart = account.openingEffectiveDate;
@@ -253,6 +292,20 @@ abstract final class AccountBalanceEngine {
       balance += BigInt.from(adj.deltaCent);
     }
 
+    for (final val in valuations) {
+      if (val.deletedAt != null || val.accountId != account.id) {
+        continue;
+      }
+      if (val.effectiveDate.compareTo(asOfDate) > 0) {
+        continue;
+      }
+      if (effectiveStart != null &&
+          val.effectiveDate.compareTo(effectiveStart) < 0) {
+        continue;
+      }
+      balance += BigInt.from(val.deltaCent);
+    }
+
     return AccountBalanceOverflow.checkedCents(balance);
   }
 
@@ -263,6 +316,7 @@ abstract final class AccountBalanceEngine {
     required List<BalanceAccountInput> accounts,
     required List<BalanceTransactionInput> transactions,
     required List<BalanceAdjustmentInput> adjustments,
+    List<BalanceValuationInput> valuations = const [],
     required String asOfDate,
   }) {
     final activeAccounts = accounts.where((a) => a.deletedAt == null).toList();
@@ -280,6 +334,13 @@ abstract final class AccountBalanceEngine {
         futureIds.add(tx.id);
       }
     }
+    for (final val in valuations) {
+      if (val.deletedAt != null) continue;
+      if (!activeAccountIds.contains(val.accountId)) continue;
+      if (val.effectiveDate.compareTo(asOfDate) > 0) {
+        futureIds.add(val.id);
+      }
+    }
 
     final balances = <String, int>{};
     var totalAssets = BigInt.zero;
@@ -290,6 +351,7 @@ abstract final class AccountBalanceEngine {
         account: account,
         transactions: transactions,
         adjustments: adjustments,
+        valuations: valuations,
         asOfDate: asOfDate,
       );
       balances[account.id] = bal;
@@ -329,6 +391,7 @@ abstract final class AccountBalanceEngine {
     required List<BalanceAccountInput> accounts,
     required List<BalanceTransactionInput> transactions,
     required List<BalanceAdjustmentInput> adjustments,
+    List<BalanceValuationInput> valuations = const [],
     required String todayBizDate,
     String? startDate,
     String? endDate,
@@ -409,6 +472,7 @@ abstract final class AccountBalanceEngine {
               account: account,
               transactions: transactions,
               adjustments: adjustments,
+              valuations: valuations,
               asOfDate: openingAsOfDate,
             );
       openingTotal += BigInt.from(openingBal);
@@ -417,6 +481,7 @@ abstract final class AccountBalanceEngine {
           account: account,
           transactions: transactions,
           adjustments: adjustments,
+          valuations: valuations,
           asOfDate: effectiveEndDate,
         ),
       );
@@ -456,6 +521,16 @@ abstract final class AccountBalanceEngine {
           }
         }
       }
+      if (!hasFutureRecords) {
+        for (final val in valuations) {
+          if (val.deletedAt != null) continue;
+          final acc = accountById[val.accountId];
+          if (acc != null && isFutureInWindow(acc, val.effectiveDate)) {
+            hasFutureRecords = true;
+            break;
+          }
+        }
+      }
     }
 
     return PeriodBalanceSummary(
@@ -468,6 +543,70 @@ abstract final class AccountBalanceEngine {
       effectiveStartDate: startDate,
       effectiveEndDate: effectiveEndDate,
       hasFutureRecords: hasFutureRecords,
+    );
+  }
+
+  /// Derived investment P&L summary for a statistics range (§5.3, §12).
+  ///
+  /// `pnl = (closing - opening) - (buy - sell)`, which mathematically equals
+  /// the sum of `account_valuation.delta_cent` inside the range.
+  static InvestmentPeriodSummary? computeInvestmentPeriodSummary({
+    required List<BalanceAccountInput> accounts,
+    required List<BalanceTransactionInput> transactions,
+    List<BalanceValuationInput> valuations = const [],
+    required String todayBizDate,
+    String? startDate,
+    String? endDate,
+  }) {
+    final investAccounts = accounts
+        .where((a) => a.deletedAt == null && a.accountGroup == 'investment')
+        .toList(growable: false);
+    if (investAccounts.isEmpty) return null;
+
+    final base = computePeriodBalanceSummary(
+      accounts: investAccounts,
+      transactions: transactions,
+      adjustments: const [],
+      valuations: valuations,
+      todayBizDate: todayBizDate,
+      startDate: startDate,
+      endDate: endDate,
+    );
+    if (base == null) return null;
+
+    final ids = investAccounts.map((a) => a.id).toSet();
+    final rangeStart = base.effectiveStartDate;
+    final rangeEnd = base.effectiveEndDate;
+    var buy = BigInt.zero;
+    var sell = BigInt.zero;
+    for (final tx in transactions) {
+      if (tx.deletedAt != null || tx.authorDetached || tx.accountMasked) {
+        continue;
+      }
+      if (tx.type != 'transfer') continue;
+      if (rangeEnd != null && tx.bizDate.compareTo(rangeEnd) > 0) continue;
+      if (rangeStart != null && tx.bizDate.compareTo(rangeStart) < 0) {
+        continue;
+      }
+      if (tx.toAccountId != null && ids.contains(tx.toAccountId)) {
+        buy += BigInt.from(tx.amountCent);
+      }
+      if (tx.accountId != null && ids.contains(tx.accountId)) {
+        sell += BigInt.from(tx.amountCent);
+      }
+    }
+    final pnl =
+        BigInt.from(base.closingBalanceCent) -
+        BigInt.from(base.openingBalanceCent) -
+        (buy - sell);
+    return InvestmentPeriodSummary(
+      openingMarketValueCent: base.openingBalanceCent,
+      closingMarketValueCent: base.closingBalanceCent,
+      buyCent: AccountBalanceOverflow.checkedCents(buy),
+      sellCent: AccountBalanceOverflow.checkedCents(sell),
+      pnlCent: AccountBalanceOverflow.checkedCents(pnl),
+      accountCount: investAccounts.length,
+      hasFutureRecords: base.hasFutureRecords,
     );
   }
 

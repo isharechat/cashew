@@ -89,7 +89,7 @@ class DualDomainSyncIntegrationTest extends AbstractIntegrationTest {
         HttpResponse<String> res = postJson("/api/v1/sync/handshake", bodyMap(
                 "instance_id", alice.instanceId(),
                 "client_protocol_version", 1,
-                "client_version", "1.0.0",
+                "client_version", "1.1.0",
                 "client_sync_epoch", alice.syncEpoch(),
                 "known_ledger_ids", List.of(alice.dailyLedgerId(), revokedLedgerId)
         ), alice.token());
@@ -111,7 +111,7 @@ class DualDomainSyncIntegrationTest extends AbstractIntegrationTest {
         HttpResponse<String> badInstance = postJson("/api/v1/sync/handshake", bodyMap(
                 "instance_id", UUID.randomUUID(),
                 "client_protocol_version", 1,
-                "client_version", "1.0.0",
+                "client_version", "1.1.0",
                 "client_sync_epoch", alice.syncEpoch(),
                 "known_ledger_ids", List.of()
         ), alice.token());
@@ -123,7 +123,7 @@ class DualDomainSyncIntegrationTest extends AbstractIntegrationTest {
         HttpResponse<String> badProto = postJson("/api/v1/sync/handshake", bodyMap(
                 "instance_id", alice.instanceId(),
                 "client_protocol_version", 99,
-                "client_version", "1.0.0",
+                "client_version", "1.1.0",
                 "client_sync_epoch", alice.syncEpoch(),
                 "known_ledger_ids", List.of()
         ), alice.token());
@@ -136,7 +136,7 @@ class DualDomainSyncIntegrationTest extends AbstractIntegrationTest {
         HttpResponse<String> epochChanged = postJson("/api/v1/sync/handshake", bodyMap(
                 "instance_id", alice.instanceId(),
                 "client_protocol_version", 1,
-                "client_version", "1.0.0",
+                "client_version", "1.1.0",
                 "client_sync_epoch", "1",
                 "known_ledger_ids", List.of(alice.dailyLedgerId())
         ), alice.token());

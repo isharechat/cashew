@@ -331,6 +331,10 @@ public class LedgerAccountService {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED,
                                 "Cannot bind an archived account to a ledger");
                     }
+                    if (com.cashew.account.AccountGroupSubTypeCatalog.GROUP_INVESTMENT.equals(acc.accountGroup())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "Investment accounts cannot be bound to a shared ledger");
+                    }
 
                     Instant now = clock.instant();
                     db.sql("""

@@ -85,6 +85,20 @@ public class AccountAdjustmentAndSplitService {
             @JsonProperty("adjustments") List<AccountAdjustmentDto> adjustments
     ) {}
 
+    public record AccountValuationDto(
+            @JsonProperty("id") UUID id,
+            @JsonProperty("user_id") UUID userId,
+            @JsonProperty("account_id") UUID accountId,
+            @JsonProperty("delta_cent") String deltaCent,
+            @JsonProperty("target_balance_cent") String targetBalanceCent,
+            @JsonProperty("effective_date") String effectiveDate,
+            @JsonProperty("reason") String reason,
+            @JsonProperty("created_at") OffsetDateTime createdAt,
+            @JsonProperty("updated_at") OffsetDateTime updatedAt,
+            @JsonProperty("deleted_at") OffsetDateTime deletedAt,
+            @JsonProperty("last_seq") String lastSeq
+    ) {}
+
     public record CreateAccountAdjustmentRequest(
             @JsonProperty("id") @NotNull UUID id,
             @JsonProperty("command_id") @NotNull UUID commandId,
@@ -260,6 +274,10 @@ public class AccountAdjustmentAndSplitService {
                     }
                     if (acc.archivedAt() != null) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_ARCHIVED, "Archived account cannot be adjusted");
+                    }
+                    if (AccountGroupSubTypeCatalog.GROUP_INVESTMENT.equals(acc.accountGroup())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                                "Investment accounts use offline valuation instead of reconciliation adjustments");
                     }
                     if (acc.accountBalanceVersion() != baselineVer) {
                         throw new ApiException(HttpStatus.CONFLICT, ErrorCode.ACCOUNT_BALANCE_VERSION_MISMATCH,
@@ -446,8 +464,21 @@ public class AccountAdjustmentAndSplitService {
                 .param("minDate", minDate == null ? null : Date.valueOf(minDate))
                 .query(BigDecimal.class).single();
 
+        BigDecimal valuationDelta = db.sql("""
+                SELECT COALESCE(SUM(delta_cent), 0)
+                FROM account_valuations
+                WHERE deleted_at IS NULL
+                  AND account_id = :aid
+                  AND effective_date <= :asOf
+                  AND (CAST(:minDate AS DATE) IS NULL OR effective_date >= CAST(:minDate AS DATE))
+                """)
+                .param("aid", acc.id())
+                .param("asOf", Date.valueOf(asOfDate))
+                .param("minDate", minDate == null ? null : Date.valueOf(minDate))
+                .query(BigDecimal.class).single();
+
         try {
-            return BigDecimal.valueOf(acc.openingBalanceCent()).add(txDelta).add(adjDelta).longValueExact();
+            return BigDecimal.valueOf(acc.openingBalanceCent()).add(txDelta).add(adjDelta).add(valuationDelta).longValueExact();
         } catch (ArithmeticException ex) {
             throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.SUMMARY_OVERFLOW,
                     "Account balance exceeds the signed 64-bit range");
@@ -464,6 +495,22 @@ public class AccountAdjustmentAndSplitService {
                 rs.getObject("effective_date", LocalDate.class).toString(),
                 rs.getString("reason"),
                 Uint64Strings.format(rs.getLong("baseline_account_version")),
+                TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("created_at").toInstant()),
+                TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("updated_at").toInstant()),
+                rs.getTimestamp("deleted_at") == null ? null : TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("deleted_at").toInstant()),
+                Uint64Strings.format(rs.getLong("last_seq"))
+        );
+    }
+
+    public static AccountValuationDto mapValuationDto(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new AccountValuationDto(
+                rs.getObject("id", UUID.class),
+                rs.getObject("user_id", UUID.class),
+                rs.getObject("account_id", UUID.class),
+                Long.toString(rs.getLong("delta_cent")),
+                Long.toString(rs.getLong("target_balance_cent")),
+                rs.getObject("effective_date", LocalDate.class).toString(),
+                rs.getString("reason"),
                 TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("created_at").toInstant()),
                 TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("updated_at").toInstant()),
                 rs.getTimestamp("deleted_at") == null ? null : TimeFormatters.toBizOffsetDateTime(rs.getTimestamp("deleted_at").toInstant()),

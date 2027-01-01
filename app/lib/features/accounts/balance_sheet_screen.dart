@@ -126,6 +126,10 @@ class _BalanceSheetScreenState extends State<BalanceSheetScreen> {
       );
       final opening = _controller.netWorthOverviewAsOf(_isoDate(beforeStart));
       final closing = _controller.netWorthOverviewAsOf(end);
+      final investmentSummary = _controller.investmentPeriodSummary(
+        startDate: start,
+        endDate: end,
+      );
       final assets = <(LocalAccount, int)>[];
       final liabilities = <(LocalAccount, int)>[];
       for (final account in _controller.accounts) {
@@ -208,12 +212,108 @@ class _BalanceSheetScreenState extends State<BalanceSheetScreen> {
         ),
         const SizedBox(height: 12),
         _section(context, '总资产', closing.totalAssetsCent, assets),
+        if (investmentSummary != null) ...[
+          const SizedBox(height: 12),
+          _investmentSection(context, investmentSummary, closing),
+        ],
         const SizedBox(height: 12),
         _section(context, '总负债', closing.totalLiabilitiesCent, liabilities),
       ];
     } on AccountBalanceOverflow {
       return [const CashewGlassCard(child: Text('金额超出可汇总范围'))];
     }
+  }
+
+  Widget _investmentSection(
+    BuildContext context,
+    InvestmentPeriodSummary summary,
+    NetWorthOverview closing,
+  ) {
+    final colors = context.cashewColors;
+    final pnlColor = summary.pnlCent > 0
+        ? colors.income
+        : (summary.pnlCent < 0 ? colors.expense : colors.ink2);
+    final investAccounts = _controller.accounts
+        .where((a) => a.deletedAt == null && a.accountGroup == 'investment')
+        .toList(growable: false);
+    return CashewFormCard(
+      key: const Key('balance_sheet_investment_card'),
+      children: [
+        CashewFormRow(
+          label: '投资理财',
+          child: Text(
+            _amount(summary.pnlCent, signed: true),
+            key: const Key('balance_sheet_investment_pnl'),
+            style: CashewTypography.billAmount(color: pnlColor),
+          ),
+        ),
+        CashewFormRow(
+          label: '期初市值',
+          child: Text(
+            _amount(summary.openingMarketValueCent),
+            key: const Key('balance_sheet_investment_opening'),
+            style: CashewTypography.billAmount(color: colors.ink),
+          ),
+        ),
+        CashewFormRow(
+          label: '期间买入',
+          child: Text(
+            _amount(summary.buyCent),
+            key: const Key('balance_sheet_investment_buy'),
+            style: CashewTypography.billAmount(color: colors.ink),
+          ),
+        ),
+        CashewFormRow(
+          label: '期间卖出',
+          child: Text(
+            _amount(summary.sellCent),
+            key: const Key('balance_sheet_investment_sell'),
+            style: CashewTypography.billAmount(color: colors.ink),
+          ),
+        ),
+        CashewFormRow(
+          label: '期末市值',
+          child: Text(
+            _amount(summary.closingMarketValueCent),
+            key: const Key('balance_sheet_investment_closing'),
+            style: CashewTypography.billAmount(color: colors.ink),
+          ),
+        ),
+        for (final account in investAccounts)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Row(
+              children: [
+                CashewAccountIcon(
+                  iconKey: account.iconKey,
+                  subType: account.subType,
+                  size: 28,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    account.name,
+                    style: CashewTypography.body(color: colors.ink),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      _amount(
+                        closing.balanceCentByAccountId[account.id] ?? 0,
+                      ),
+                      style: CashewTypography.billAmount(color: colors.ink),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
   }
 
   Widget _section(

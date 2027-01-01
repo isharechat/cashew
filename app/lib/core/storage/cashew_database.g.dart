@@ -9905,6 +9905,722 @@ class LocalAccountAdjustmentsCompanion
   }
 }
 
+class $LocalAccountValuationsTable extends LocalAccountValuations
+    with TableInfo<$LocalAccountValuationsTable, LocalAccountValuation> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $LocalAccountValuationsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<String> id = GeneratedColumn<String>(
+    'id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _instanceIdMeta = const VerificationMeta(
+    'instanceId',
+  );
+  @override
+  late final GeneratedColumn<String> instanceId = GeneratedColumn<String>(
+    'instance_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _userIdMeta = const VerificationMeta('userId');
+  @override
+  late final GeneratedColumn<String> userId = GeneratedColumn<String>(
+    'user_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _accountIdMeta = const VerificationMeta(
+    'accountId',
+  );
+  @override
+  late final GeneratedColumn<String> accountId = GeneratedColumn<String>(
+    'account_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _deltaCentMeta = const VerificationMeta(
+    'deltaCent',
+  );
+  @override
+  late final GeneratedColumn<int> deltaCent = GeneratedColumn<int>(
+    'delta_cent',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _targetBalanceCentMeta = const VerificationMeta(
+    'targetBalanceCent',
+  );
+  @override
+  late final GeneratedColumn<int> targetBalanceCent = GeneratedColumn<int>(
+    'target_balance_cent',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _effectiveDateMeta = const VerificationMeta(
+    'effectiveDate',
+  );
+  @override
+  late final GeneratedColumn<String> effectiveDate = GeneratedColumn<String>(
+    'effective_date',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _reasonMeta = const VerificationMeta('reason');
+  @override
+  late final GeneratedColumn<String> reason = GeneratedColumn<String>(
+    'reason',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _createdAtMeta = const VerificationMeta(
+    'createdAt',
+  );
+  @override
+  late final GeneratedColumn<String> createdAt = GeneratedColumn<String>(
+    'created_at',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _updatedAtMeta = const VerificationMeta(
+    'updatedAt',
+  );
+  @override
+  late final GeneratedColumn<String> updatedAt = GeneratedColumn<String>(
+    'updated_at',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _deletedAtMeta = const VerificationMeta(
+    'deletedAt',
+  );
+  @override
+  late final GeneratedColumn<String> deletedAt = GeneratedColumn<String>(
+    'deleted_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _lastSeqMeta = const VerificationMeta(
+    'lastSeq',
+  );
+  @override
+  late final GeneratedColumn<String> lastSeq = GeneratedColumn<String>(
+    'last_seq',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('0'),
+  );
+  @override
+  List<GeneratedColumn> get $columns => [
+    id,
+    instanceId,
+    userId,
+    accountId,
+    deltaCent,
+    targetBalanceCent,
+    effectiveDate,
+    reason,
+    createdAt,
+    updatedAt,
+    deletedAt,
+    lastSeq,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'local_account_valuations';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<LocalAccountValuation> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    } else if (isInserting) {
+      context.missing(_idMeta);
+    }
+    if (data.containsKey('instance_id')) {
+      context.handle(
+        _instanceIdMeta,
+        instanceId.isAcceptableOrUnknown(data['instance_id']!, _instanceIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_instanceIdMeta);
+    }
+    if (data.containsKey('user_id')) {
+      context.handle(
+        _userIdMeta,
+        userId.isAcceptableOrUnknown(data['user_id']!, _userIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_userIdMeta);
+    }
+    if (data.containsKey('account_id')) {
+      context.handle(
+        _accountIdMeta,
+        accountId.isAcceptableOrUnknown(data['account_id']!, _accountIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_accountIdMeta);
+    }
+    if (data.containsKey('delta_cent')) {
+      context.handle(
+        _deltaCentMeta,
+        deltaCent.isAcceptableOrUnknown(data['delta_cent']!, _deltaCentMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_deltaCentMeta);
+    }
+    if (data.containsKey('target_balance_cent')) {
+      context.handle(
+        _targetBalanceCentMeta,
+        targetBalanceCent.isAcceptableOrUnknown(
+          data['target_balance_cent']!,
+          _targetBalanceCentMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_targetBalanceCentMeta);
+    }
+    if (data.containsKey('effective_date')) {
+      context.handle(
+        _effectiveDateMeta,
+        effectiveDate.isAcceptableOrUnknown(
+          data['effective_date']!,
+          _effectiveDateMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_effectiveDateMeta);
+    }
+    if (data.containsKey('reason')) {
+      context.handle(
+        _reasonMeta,
+        reason.isAcceptableOrUnknown(data['reason']!, _reasonMeta),
+      );
+    }
+    if (data.containsKey('created_at')) {
+      context.handle(
+        _createdAtMeta,
+        createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_createdAtMeta);
+    }
+    if (data.containsKey('updated_at')) {
+      context.handle(
+        _updatedAtMeta,
+        updatedAt.isAcceptableOrUnknown(data['updated_at']!, _updatedAtMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_updatedAtMeta);
+    }
+    if (data.containsKey('deleted_at')) {
+      context.handle(
+        _deletedAtMeta,
+        deletedAt.isAcceptableOrUnknown(data['deleted_at']!, _deletedAtMeta),
+      );
+    }
+    if (data.containsKey('last_seq')) {
+      context.handle(
+        _lastSeqMeta,
+        lastSeq.isAcceptableOrUnknown(data['last_seq']!, _lastSeqMeta),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {instanceId, userId, id};
+  @override
+  LocalAccountValuation map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return LocalAccountValuation(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}id'],
+      )!,
+      instanceId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}instance_id'],
+      )!,
+      userId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}user_id'],
+      )!,
+      accountId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}account_id'],
+      )!,
+      deltaCent: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}delta_cent'],
+      )!,
+      targetBalanceCent: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}target_balance_cent'],
+      )!,
+      effectiveDate: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}effective_date'],
+      )!,
+      reason: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}reason'],
+      ),
+      createdAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}created_at'],
+      )!,
+      updatedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}updated_at'],
+      )!,
+      deletedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}deleted_at'],
+      ),
+      lastSeq: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}last_seq'],
+      )!,
+    );
+  }
+
+  @override
+  $LocalAccountValuationsTable createAlias(String alias) {
+    return $LocalAccountValuationsTable(attachedDatabase, alias);
+  }
+}
+
+class LocalAccountValuation extends DataClass
+    implements Insertable<LocalAccountValuation> {
+  final String id;
+  final String instanceId;
+  final String userId;
+  final String accountId;
+  final int deltaCent;
+  final int targetBalanceCent;
+  final String effectiveDate;
+  final String? reason;
+  final String createdAt;
+  final String updatedAt;
+  final String? deletedAt;
+  final String lastSeq;
+  const LocalAccountValuation({
+    required this.id,
+    required this.instanceId,
+    required this.userId,
+    required this.accountId,
+    required this.deltaCent,
+    required this.targetBalanceCent,
+    required this.effectiveDate,
+    this.reason,
+    required this.createdAt,
+    required this.updatedAt,
+    this.deletedAt,
+    required this.lastSeq,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<String>(id);
+    map['instance_id'] = Variable<String>(instanceId);
+    map['user_id'] = Variable<String>(userId);
+    map['account_id'] = Variable<String>(accountId);
+    map['delta_cent'] = Variable<int>(deltaCent);
+    map['target_balance_cent'] = Variable<int>(targetBalanceCent);
+    map['effective_date'] = Variable<String>(effectiveDate);
+    if (!nullToAbsent || reason != null) {
+      map['reason'] = Variable<String>(reason);
+    }
+    map['created_at'] = Variable<String>(createdAt);
+    map['updated_at'] = Variable<String>(updatedAt);
+    if (!nullToAbsent || deletedAt != null) {
+      map['deleted_at'] = Variable<String>(deletedAt);
+    }
+    map['last_seq'] = Variable<String>(lastSeq);
+    return map;
+  }
+
+  LocalAccountValuationsCompanion toCompanion(bool nullToAbsent) {
+    return LocalAccountValuationsCompanion(
+      id: Value(id),
+      instanceId: Value(instanceId),
+      userId: Value(userId),
+      accountId: Value(accountId),
+      deltaCent: Value(deltaCent),
+      targetBalanceCent: Value(targetBalanceCent),
+      effectiveDate: Value(effectiveDate),
+      reason: reason == null && nullToAbsent
+          ? const Value.absent()
+          : Value(reason),
+      createdAt: Value(createdAt),
+      updatedAt: Value(updatedAt),
+      deletedAt: deletedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(deletedAt),
+      lastSeq: Value(lastSeq),
+    );
+  }
+
+  factory LocalAccountValuation.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return LocalAccountValuation(
+      id: serializer.fromJson<String>(json['id']),
+      instanceId: serializer.fromJson<String>(json['instanceId']),
+      userId: serializer.fromJson<String>(json['userId']),
+      accountId: serializer.fromJson<String>(json['accountId']),
+      deltaCent: serializer.fromJson<int>(json['deltaCent']),
+      targetBalanceCent: serializer.fromJson<int>(json['targetBalanceCent']),
+      effectiveDate: serializer.fromJson<String>(json['effectiveDate']),
+      reason: serializer.fromJson<String?>(json['reason']),
+      createdAt: serializer.fromJson<String>(json['createdAt']),
+      updatedAt: serializer.fromJson<String>(json['updatedAt']),
+      deletedAt: serializer.fromJson<String?>(json['deletedAt']),
+      lastSeq: serializer.fromJson<String>(json['lastSeq']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<String>(id),
+      'instanceId': serializer.toJson<String>(instanceId),
+      'userId': serializer.toJson<String>(userId),
+      'accountId': serializer.toJson<String>(accountId),
+      'deltaCent': serializer.toJson<int>(deltaCent),
+      'targetBalanceCent': serializer.toJson<int>(targetBalanceCent),
+      'effectiveDate': serializer.toJson<String>(effectiveDate),
+      'reason': serializer.toJson<String?>(reason),
+      'createdAt': serializer.toJson<String>(createdAt),
+      'updatedAt': serializer.toJson<String>(updatedAt),
+      'deletedAt': serializer.toJson<String?>(deletedAt),
+      'lastSeq': serializer.toJson<String>(lastSeq),
+    };
+  }
+
+  LocalAccountValuation copyWith({
+    String? id,
+    String? instanceId,
+    String? userId,
+    String? accountId,
+    int? deltaCent,
+    int? targetBalanceCent,
+    String? effectiveDate,
+    Value<String?> reason = const Value.absent(),
+    String? createdAt,
+    String? updatedAt,
+    Value<String?> deletedAt = const Value.absent(),
+    String? lastSeq,
+  }) => LocalAccountValuation(
+    id: id ?? this.id,
+    instanceId: instanceId ?? this.instanceId,
+    userId: userId ?? this.userId,
+    accountId: accountId ?? this.accountId,
+    deltaCent: deltaCent ?? this.deltaCent,
+    targetBalanceCent: targetBalanceCent ?? this.targetBalanceCent,
+    effectiveDate: effectiveDate ?? this.effectiveDate,
+    reason: reason.present ? reason.value : this.reason,
+    createdAt: createdAt ?? this.createdAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+    deletedAt: deletedAt.present ? deletedAt.value : this.deletedAt,
+    lastSeq: lastSeq ?? this.lastSeq,
+  );
+  LocalAccountValuation copyWithCompanion(
+    LocalAccountValuationsCompanion data,
+  ) {
+    return LocalAccountValuation(
+      id: data.id.present ? data.id.value : this.id,
+      instanceId: data.instanceId.present
+          ? data.instanceId.value
+          : this.instanceId,
+      userId: data.userId.present ? data.userId.value : this.userId,
+      accountId: data.accountId.present ? data.accountId.value : this.accountId,
+      deltaCent: data.deltaCent.present ? data.deltaCent.value : this.deltaCent,
+      targetBalanceCent: data.targetBalanceCent.present
+          ? data.targetBalanceCent.value
+          : this.targetBalanceCent,
+      effectiveDate: data.effectiveDate.present
+          ? data.effectiveDate.value
+          : this.effectiveDate,
+      reason: data.reason.present ? data.reason.value : this.reason,
+      createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+      updatedAt: data.updatedAt.present ? data.updatedAt.value : this.updatedAt,
+      deletedAt: data.deletedAt.present ? data.deletedAt.value : this.deletedAt,
+      lastSeq: data.lastSeq.present ? data.lastSeq.value : this.lastSeq,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('LocalAccountValuation(')
+          ..write('id: $id, ')
+          ..write('instanceId: $instanceId, ')
+          ..write('userId: $userId, ')
+          ..write('accountId: $accountId, ')
+          ..write('deltaCent: $deltaCent, ')
+          ..write('targetBalanceCent: $targetBalanceCent, ')
+          ..write('effectiveDate: $effectiveDate, ')
+          ..write('reason: $reason, ')
+          ..write('createdAt: $createdAt, ')
+          ..write('updatedAt: $updatedAt, ')
+          ..write('deletedAt: $deletedAt, ')
+          ..write('lastSeq: $lastSeq')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    instanceId,
+    userId,
+    accountId,
+    deltaCent,
+    targetBalanceCent,
+    effectiveDate,
+    reason,
+    createdAt,
+    updatedAt,
+    deletedAt,
+    lastSeq,
+  );
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is LocalAccountValuation &&
+          other.id == this.id &&
+          other.instanceId == this.instanceId &&
+          other.userId == this.userId &&
+          other.accountId == this.accountId &&
+          other.deltaCent == this.deltaCent &&
+          other.targetBalanceCent == this.targetBalanceCent &&
+          other.effectiveDate == this.effectiveDate &&
+          other.reason == this.reason &&
+          other.createdAt == this.createdAt &&
+          other.updatedAt == this.updatedAt &&
+          other.deletedAt == this.deletedAt &&
+          other.lastSeq == this.lastSeq);
+}
+
+class LocalAccountValuationsCompanion
+    extends UpdateCompanion<LocalAccountValuation> {
+  final Value<String> id;
+  final Value<String> instanceId;
+  final Value<String> userId;
+  final Value<String> accountId;
+  final Value<int> deltaCent;
+  final Value<int> targetBalanceCent;
+  final Value<String> effectiveDate;
+  final Value<String?> reason;
+  final Value<String> createdAt;
+  final Value<String> updatedAt;
+  final Value<String?> deletedAt;
+  final Value<String> lastSeq;
+  final Value<int> rowid;
+  const LocalAccountValuationsCompanion({
+    this.id = const Value.absent(),
+    this.instanceId = const Value.absent(),
+    this.userId = const Value.absent(),
+    this.accountId = const Value.absent(),
+    this.deltaCent = const Value.absent(),
+    this.targetBalanceCent = const Value.absent(),
+    this.effectiveDate = const Value.absent(),
+    this.reason = const Value.absent(),
+    this.createdAt = const Value.absent(),
+    this.updatedAt = const Value.absent(),
+    this.deletedAt = const Value.absent(),
+    this.lastSeq = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  LocalAccountValuationsCompanion.insert({
+    required String id,
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required int deltaCent,
+    required int targetBalanceCent,
+    required String effectiveDate,
+    this.reason = const Value.absent(),
+    required String createdAt,
+    required String updatedAt,
+    this.deletedAt = const Value.absent(),
+    this.lastSeq = const Value.absent(),
+    this.rowid = const Value.absent(),
+  }) : id = Value(id),
+       instanceId = Value(instanceId),
+       userId = Value(userId),
+       accountId = Value(accountId),
+       deltaCent = Value(deltaCent),
+       targetBalanceCent = Value(targetBalanceCent),
+       effectiveDate = Value(effectiveDate),
+       createdAt = Value(createdAt),
+       updatedAt = Value(updatedAt);
+  static Insertable<LocalAccountValuation> custom({
+    Expression<String>? id,
+    Expression<String>? instanceId,
+    Expression<String>? userId,
+    Expression<String>? accountId,
+    Expression<int>? deltaCent,
+    Expression<int>? targetBalanceCent,
+    Expression<String>? effectiveDate,
+    Expression<String>? reason,
+    Expression<String>? createdAt,
+    Expression<String>? updatedAt,
+    Expression<String>? deletedAt,
+    Expression<String>? lastSeq,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (instanceId != null) 'instance_id': instanceId,
+      if (userId != null) 'user_id': userId,
+      if (accountId != null) 'account_id': accountId,
+      if (deltaCent != null) 'delta_cent': deltaCent,
+      if (targetBalanceCent != null) 'target_balance_cent': targetBalanceCent,
+      if (effectiveDate != null) 'effective_date': effectiveDate,
+      if (reason != null) 'reason': reason,
+      if (createdAt != null) 'created_at': createdAt,
+      if (updatedAt != null) 'updated_at': updatedAt,
+      if (deletedAt != null) 'deleted_at': deletedAt,
+      if (lastSeq != null) 'last_seq': lastSeq,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  LocalAccountValuationsCompanion copyWith({
+    Value<String>? id,
+    Value<String>? instanceId,
+    Value<String>? userId,
+    Value<String>? accountId,
+    Value<int>? deltaCent,
+    Value<int>? targetBalanceCent,
+    Value<String>? effectiveDate,
+    Value<String?>? reason,
+    Value<String>? createdAt,
+    Value<String>? updatedAt,
+    Value<String?>? deletedAt,
+    Value<String>? lastSeq,
+    Value<int>? rowid,
+  }) {
+    return LocalAccountValuationsCompanion(
+      id: id ?? this.id,
+      instanceId: instanceId ?? this.instanceId,
+      userId: userId ?? this.userId,
+      accountId: accountId ?? this.accountId,
+      deltaCent: deltaCent ?? this.deltaCent,
+      targetBalanceCent: targetBalanceCent ?? this.targetBalanceCent,
+      effectiveDate: effectiveDate ?? this.effectiveDate,
+      reason: reason ?? this.reason,
+      createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      deletedAt: deletedAt ?? this.deletedAt,
+      lastSeq: lastSeq ?? this.lastSeq,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<String>(id.value);
+    }
+    if (instanceId.present) {
+      map['instance_id'] = Variable<String>(instanceId.value);
+    }
+    if (userId.present) {
+      map['user_id'] = Variable<String>(userId.value);
+    }
+    if (accountId.present) {
+      map['account_id'] = Variable<String>(accountId.value);
+    }
+    if (deltaCent.present) {
+      map['delta_cent'] = Variable<int>(deltaCent.value);
+    }
+    if (targetBalanceCent.present) {
+      map['target_balance_cent'] = Variable<int>(targetBalanceCent.value);
+    }
+    if (effectiveDate.present) {
+      map['effective_date'] = Variable<String>(effectiveDate.value);
+    }
+    if (reason.present) {
+      map['reason'] = Variable<String>(reason.value);
+    }
+    if (createdAt.present) {
+      map['created_at'] = Variable<String>(createdAt.value);
+    }
+    if (updatedAt.present) {
+      map['updated_at'] = Variable<String>(updatedAt.value);
+    }
+    if (deletedAt.present) {
+      map['deleted_at'] = Variable<String>(deletedAt.value);
+    }
+    if (lastSeq.present) {
+      map['last_seq'] = Variable<String>(lastSeq.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('LocalAccountValuationsCompanion(')
+          ..write('id: $id, ')
+          ..write('instanceId: $instanceId, ')
+          ..write('userId: $userId, ')
+          ..write('accountId: $accountId, ')
+          ..write('deltaCent: $deltaCent, ')
+          ..write('targetBalanceCent: $targetBalanceCent, ')
+          ..write('effectiveDate: $effectiveDate, ')
+          ..write('reason: $reason, ')
+          ..write('createdAt: $createdAt, ')
+          ..write('updatedAt: $updatedAt, ')
+          ..write('deletedAt: $deletedAt, ')
+          ..write('lastSeq: $lastSeq, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 class $OutboxMutationsTable extends OutboxMutations
     with TableInfo<$OutboxMutationsTable, OutboxMutation> {
   @override
@@ -12142,6 +12858,8 @@ abstract class _$CashewDatabase extends GeneratedDatabase {
   );
   late final $LocalAccountAdjustmentsTable localAccountAdjustments =
       $LocalAccountAdjustmentsTable(this);
+  late final $LocalAccountValuationsTable localAccountValuations =
+      $LocalAccountValuationsTable(this);
   late final $OutboxMutationsTable outboxMutations = $OutboxMutationsTable(
     this,
   );
@@ -12163,6 +12881,7 @@ abstract class _$CashewDatabase extends GeneratedDatabase {
     localRecurringTasks,
     localSavingPlans,
     localAccountAdjustments,
+    localAccountValuations,
     outboxMutations,
     syncConflictDrafts,
   ];
@@ -16880,6 +17599,376 @@ typedef $$LocalAccountAdjustmentsTableProcessedTableManager =
       LocalAccountAdjustment,
       PrefetchHooks Function()
     >;
+typedef $$LocalAccountValuationsTableCreateCompanionBuilder =
+    LocalAccountValuationsCompanion Function({
+      required String id,
+      required String instanceId,
+      required String userId,
+      required String accountId,
+      required int deltaCent,
+      required int targetBalanceCent,
+      required String effectiveDate,
+      Value<String?> reason,
+      required String createdAt,
+      required String updatedAt,
+      Value<String?> deletedAt,
+      Value<String> lastSeq,
+      Value<int> rowid,
+    });
+typedef $$LocalAccountValuationsTableUpdateCompanionBuilder =
+    LocalAccountValuationsCompanion Function({
+      Value<String> id,
+      Value<String> instanceId,
+      Value<String> userId,
+      Value<String> accountId,
+      Value<int> deltaCent,
+      Value<int> targetBalanceCent,
+      Value<String> effectiveDate,
+      Value<String?> reason,
+      Value<String> createdAt,
+      Value<String> updatedAt,
+      Value<String?> deletedAt,
+      Value<String> lastSeq,
+      Value<int> rowid,
+    });
+
+class $$LocalAccountValuationsTableFilterComposer
+    extends Composer<_$CashewDatabase, $LocalAccountValuationsTable> {
+  $$LocalAccountValuationsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get instanceId => $composableBuilder(
+    column: $table.instanceId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get userId => $composableBuilder(
+    column: $table.userId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get accountId => $composableBuilder(
+    column: $table.accountId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get deltaCent => $composableBuilder(
+    column: $table.deltaCent,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get targetBalanceCent => $composableBuilder(
+    column: $table.targetBalanceCent,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get effectiveDate => $composableBuilder(
+    column: $table.effectiveDate,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get reason => $composableBuilder(
+    column: $table.reason,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get createdAt => $composableBuilder(
+    column: $table.createdAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get updatedAt => $composableBuilder(
+    column: $table.updatedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get deletedAt => $composableBuilder(
+    column: $table.deletedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get lastSeq => $composableBuilder(
+    column: $table.lastSeq,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$LocalAccountValuationsTableOrderingComposer
+    extends Composer<_$CashewDatabase, $LocalAccountValuationsTable> {
+  $$LocalAccountValuationsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get instanceId => $composableBuilder(
+    column: $table.instanceId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get userId => $composableBuilder(
+    column: $table.userId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get accountId => $composableBuilder(
+    column: $table.accountId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get deltaCent => $composableBuilder(
+    column: $table.deltaCent,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get targetBalanceCent => $composableBuilder(
+    column: $table.targetBalanceCent,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get effectiveDate => $composableBuilder(
+    column: $table.effectiveDate,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get reason => $composableBuilder(
+    column: $table.reason,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get createdAt => $composableBuilder(
+    column: $table.createdAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get updatedAt => $composableBuilder(
+    column: $table.updatedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get deletedAt => $composableBuilder(
+    column: $table.deletedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get lastSeq => $composableBuilder(
+    column: $table.lastSeq,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$LocalAccountValuationsTableAnnotationComposer
+    extends Composer<_$CashewDatabase, $LocalAccountValuationsTable> {
+  $$LocalAccountValuationsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get instanceId => $composableBuilder(
+    column: $table.instanceId,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get userId =>
+      $composableBuilder(column: $table.userId, builder: (column) => column);
+
+  GeneratedColumn<String> get accountId =>
+      $composableBuilder(column: $table.accountId, builder: (column) => column);
+
+  GeneratedColumn<int> get deltaCent =>
+      $composableBuilder(column: $table.deltaCent, builder: (column) => column);
+
+  GeneratedColumn<int> get targetBalanceCent => $composableBuilder(
+    column: $table.targetBalanceCent,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get effectiveDate => $composableBuilder(
+    column: $table.effectiveDate,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get reason =>
+      $composableBuilder(column: $table.reason, builder: (column) => column);
+
+  GeneratedColumn<String> get createdAt =>
+      $composableBuilder(column: $table.createdAt, builder: (column) => column);
+
+  GeneratedColumn<String> get updatedAt =>
+      $composableBuilder(column: $table.updatedAt, builder: (column) => column);
+
+  GeneratedColumn<String> get deletedAt =>
+      $composableBuilder(column: $table.deletedAt, builder: (column) => column);
+
+  GeneratedColumn<String> get lastSeq =>
+      $composableBuilder(column: $table.lastSeq, builder: (column) => column);
+}
+
+class $$LocalAccountValuationsTableTableManager
+    extends
+        RootTableManager<
+          _$CashewDatabase,
+          $LocalAccountValuationsTable,
+          LocalAccountValuation,
+          $$LocalAccountValuationsTableFilterComposer,
+          $$LocalAccountValuationsTableOrderingComposer,
+          $$LocalAccountValuationsTableAnnotationComposer,
+          $$LocalAccountValuationsTableCreateCompanionBuilder,
+          $$LocalAccountValuationsTableUpdateCompanionBuilder,
+          (
+            LocalAccountValuation,
+            BaseReferences<
+              _$CashewDatabase,
+              $LocalAccountValuationsTable,
+              LocalAccountValuation
+            >,
+          ),
+          LocalAccountValuation,
+          PrefetchHooks Function()
+        > {
+  $$LocalAccountValuationsTableTableManager(
+    _$CashewDatabase db,
+    $LocalAccountValuationsTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$LocalAccountValuationsTableFilterComposer(
+                $db: db,
+                $table: table,
+              ),
+          createOrderingComposer: () =>
+              $$LocalAccountValuationsTableOrderingComposer(
+                $db: db,
+                $table: table,
+              ),
+          createComputedFieldComposer: () =>
+              $$LocalAccountValuationsTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback:
+              ({
+                Value<String> id = const Value.absent(),
+                Value<String> instanceId = const Value.absent(),
+                Value<String> userId = const Value.absent(),
+                Value<String> accountId = const Value.absent(),
+                Value<int> deltaCent = const Value.absent(),
+                Value<int> targetBalanceCent = const Value.absent(),
+                Value<String> effectiveDate = const Value.absent(),
+                Value<String?> reason = const Value.absent(),
+                Value<String> createdAt = const Value.absent(),
+                Value<String> updatedAt = const Value.absent(),
+                Value<String?> deletedAt = const Value.absent(),
+                Value<String> lastSeq = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => LocalAccountValuationsCompanion(
+                id: id,
+                instanceId: instanceId,
+                userId: userId,
+                accountId: accountId,
+                deltaCent: deltaCent,
+                targetBalanceCent: targetBalanceCent,
+                effectiveDate: effectiveDate,
+                reason: reason,
+                createdAt: createdAt,
+                updatedAt: updatedAt,
+                deletedAt: deletedAt,
+                lastSeq: lastSeq,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String id,
+                required String instanceId,
+                required String userId,
+                required String accountId,
+                required int deltaCent,
+                required int targetBalanceCent,
+                required String effectiveDate,
+                Value<String?> reason = const Value.absent(),
+                required String createdAt,
+                required String updatedAt,
+                Value<String?> deletedAt = const Value.absent(),
+                Value<String> lastSeq = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => LocalAccountValuationsCompanion.insert(
+                id: id,
+                instanceId: instanceId,
+                userId: userId,
+                accountId: accountId,
+                deltaCent: deltaCent,
+                targetBalanceCent: targetBalanceCent,
+                effectiveDate: effectiveDate,
+                reason: reason,
+                createdAt: createdAt,
+                updatedAt: updatedAt,
+                deletedAt: deletedAt,
+                lastSeq: lastSeq,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<
+                    $LocalAccountValuationsTable,
+                    LocalAccountValuation
+                  >(table),
+                  BaseReferences<
+                    _$CashewDatabase,
+                    $LocalAccountValuationsTable,
+                    LocalAccountValuation
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$LocalAccountValuationsTableProcessedTableManager =
+    ProcessedTableManager<
+      _$CashewDatabase,
+      $LocalAccountValuationsTable,
+      LocalAccountValuation,
+      $$LocalAccountValuationsTableFilterComposer,
+      $$LocalAccountValuationsTableOrderingComposer,
+      $$LocalAccountValuationsTableAnnotationComposer,
+      $$LocalAccountValuationsTableCreateCompanionBuilder,
+      $$LocalAccountValuationsTableUpdateCompanionBuilder,
+      (
+        LocalAccountValuation,
+        BaseReferences<
+          _$CashewDatabase,
+          $LocalAccountValuationsTable,
+          LocalAccountValuation
+        >,
+      ),
+      LocalAccountValuation,
+      PrefetchHooks Function()
+    >;
 typedef $$OutboxMutationsTableCreateCompanionBuilder =
     OutboxMutationsCompanion Function({
       required String mutationId,
@@ -17937,6 +19026,11 @@ class $CashewDatabaseManager {
       $$LocalAccountAdjustmentsTableTableManager(
         _db,
         _db.localAccountAdjustments,
+      );
+  $$LocalAccountValuationsTableTableManager get localAccountValuations =>
+      $$LocalAccountValuationsTableTableManager(
+        _db,
+        _db.localAccountValuations,
       );
   $$OutboxMutationsTableTableManager get outboxMutations =>
       $$OutboxMutationsTableTableManager(_db, _db.outboxMutations);

@@ -488,6 +488,73 @@ class AccountAdjustmentDto {
   };
 }
 
+class AccountValuationDto {
+  const AccountValuationDto({
+    required this.id,
+    required this.userId,
+    required this.accountId,
+    required this.deltaCent,
+    required this.targetBalanceCent,
+    required this.effectiveDate,
+    required this.reason,
+    required this.createdAt,
+    required this.updatedAt,
+    required this.deletedAt,
+    required this.lastSeq,
+  });
+
+  final String id;
+  final String userId;
+  final String accountId;
+  final String deltaCent;
+  final String targetBalanceCent;
+  final String effectiveDate;
+  final String? reason;
+  final String createdAt;
+  final String updatedAt;
+  final String? deletedAt;
+  final String lastSeq;
+
+  factory AccountValuationDto.fromJson(Map<String, dynamic> json) {
+    return AccountValuationDto(
+      id: json['id'] as String,
+      userId: json['user_id'] as String,
+      accountId: json['account_id'] as String,
+      deltaCent: SignedInt64String.requireValid(
+        json['delta_cent'] as String,
+        fieldName: 'delta_cent',
+      ),
+      targetBalanceCent: SignedInt64String.requireValid(
+        json['target_balance_cent'] as String,
+        fieldName: 'target_balance_cent',
+      ),
+      effectiveDate: json['effective_date'] as String,
+      reason: json['reason'] as String?,
+      createdAt: json['created_at'] as String,
+      updatedAt: json['updated_at'] as String,
+      deletedAt: json['deleted_at'] as String?,
+      lastSeq: Uint64String.requireValid(
+        json['last_seq'] as String,
+        fieldName: 'last_seq',
+      ),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'user_id': userId,
+    'account_id': accountId,
+    'delta_cent': deltaCent,
+    'target_balance_cent': targetBalanceCent,
+    'effective_date': effectiveDate,
+    'reason': reason,
+    'created_at': createdAt,
+    'updated_at': updatedAt,
+    'deleted_at': deletedAt,
+    'last_seq': lastSeq,
+  };
+}
+
 class TransactionDto {
   const TransactionDto({
     required this.id,

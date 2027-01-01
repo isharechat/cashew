@@ -53,7 +53,13 @@ class _SavingPlanFormState extends State<_SavingPlanForm> {
       controller: widget.controller,
       title: '选择账户',
       accounts: widget.controller.accounts
-          .where((a) => a.archivedAt == null && a.deletedAt == null)
+          .where(
+            (a) =>
+                a.archivedAt == null &&
+                a.deletedAt == null &&
+                // 投资理财账户不可绑定存钱计划（docs/design.md §5.3）。
+                a.accountGroup != 'investment',
+          )
           .toList(),
       initialAccountId: _accountId,
       compact: true,

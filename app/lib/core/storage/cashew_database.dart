@@ -130,7 +130,7 @@ class LocalAccounts extends Table {
   TextColumn get id => text()();
   TextColumn get instanceId => text()();
   TextColumn get userId => text()();
-  TextColumn get accountGroup => text()(); // 'fund' | 'credit'
+  TextColumn get accountGroup => text()(); // 'fund' | 'credit' | 'investment'
   TextColumn get subType => text()();
   TextColumn get iconKey => text()();
   TextColumn get name => text()();
@@ -162,7 +162,7 @@ class LocalAccounts extends Table {
 
   @override
   List<String> get customConstraints => [
-    "CHECK (account_group IN ('fund', 'credit'))",
+    "CHECK (account_group IN ('fund', 'credit', 'investment'))",
     'FOREIGN KEY (instance_id, user_id) REFERENCES server_sessions (instance_id, user_id) ON DELETE CASCADE',
   ];
 }
@@ -402,6 +402,32 @@ class LocalAccountAdjustments extends Table {
   ];
 }
 
+/// Personal-domain investment market-value re-estimations (`docs/design.md` §5.8).
+class LocalAccountValuations extends Table {
+  TextColumn get id => text()();
+  TextColumn get instanceId => text()();
+  TextColumn get userId => text()();
+  TextColumn get accountId => text()();
+  IntColumn get deltaCent => integer()();
+  IntColumn get targetBalanceCent => integer()();
+  TextColumn get effectiveDate => text()(); // YYYY-MM-DD
+  TextColumn get reason => text().nullable()();
+  TextColumn get createdAt => text()();
+  TextColumn get updatedAt => text()();
+  TextColumn get deletedAt => text().nullable()();
+  TextColumn get lastSeq => text().withDefault(const Constant('0'))();
+
+  @override
+  Set<Column<Object>> get primaryKey => {instanceId, userId, id};
+
+  @override
+  List<String> get customConstraints => [
+    'CHECK (delta_cent <> 0)',
+    'FOREIGN KEY (instance_id, user_id) REFERENCES server_sessions (instance_id, user_id) ON DELETE CASCADE',
+    'FOREIGN KEY (instance_id, user_id, account_id) REFERENCES local_accounts (instance_id, user_id, id)',
+  ];
+}
+
 typedef TestUpgradeCallback = Future<void> Function(
   Migrator migrator,
   int from,
@@ -421,6 +447,7 @@ typedef TestUpgradeCallback = Future<void> Function(
     LocalRecurringTasks,
     LocalSavingPlans,
     LocalAccountAdjustments,
+    LocalAccountValuations,
     OutboxMutations,
     SyncConflictDrafts,
   ],
@@ -432,7 +459,7 @@ class CashewDatabase extends _$CashewDatabase {
     this._onTestUpgrade,
   ]);
 
-  static const int currentSchemaVersion = 11;
+  static const int currentSchemaVersion = 12;
 
   final int? _overrideSchemaVersion;
   final TestUpgradeCallback? _onTestUpgrade;
@@ -549,6 +576,12 @@ class CashewDatabase extends _$CashewDatabase {
         // another member's bound account in a shared ledger sync cleanly.
         await m.alterTable(TableMigration(localRecurringTasks));
       }
+      if (from < 12) {
+        await m.createTable(localAccountValuations);
+        if (from >= 2) {
+          await m.alterTable(TableMigration(localAccounts));
+        }
+      }
       if (_onTestUpgrade != null) {
         await _onTestUpgrade(m, from, to);
       }
@@ -610,6 +643,11 @@ class CashewDatabase extends _$CashewDatabase {
     await customStatement(
       'CREATE UNIQUE INDEX IF NOT EXISTS uq_local_saving_plans_active_name '
       'ON local_saving_plans (instance_id, user_id, name) '
+      'WHERE deleted_at IS NULL',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_local_account_valuations_account '
+      'ON local_account_valuations (instance_id, user_id, account_id, effective_date) '
       'WHERE deleted_at IS NULL',
     );
     await customStatement(

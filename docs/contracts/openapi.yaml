@@ -2012,7 +2012,7 @@ components:
 
     AccountGroup:
       type: string
-      enum: ["fund", "credit"]
+      enum: ["fund", "credit", "investment"]
 
     AccountSubType:
       type: string
@@ -2028,6 +2028,10 @@ components:
         - meituan_yuefu
         - douyin_yuefu
         - wechat_fenfu
+        - stock
+        - fund
+        - gold
+        - other_wealth
 
     DueDayRuleType:
       type: string
@@ -2074,7 +2078,7 @@ components:
 
     SyncEntityType:
       type: string
-      enum: ["account", "saving_plan", "recurring_task", "category", "transaction"]
+      enum: ["account", "account_valuation", "saving_plan", "recurring_task", "category", "transaction"]
 
     SyncOperation:
       type: string
@@ -2638,6 +2642,48 @@ components:
           maxLength: 200
         baseline_account_version:
           $ref: "#/components/schemas/Uint64String"
+        created_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        updated_at:
+          $ref: "#/components/schemas/IsoTimestamp"
+        deleted_at:
+          oneOf:
+            - $ref: "#/components/schemas/IsoTimestamp"
+            - type: "null"
+        last_seq:
+          $ref: "#/components/schemas/Uint64String"
+
+    AccountValuationDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - user_id
+        - account_id
+        - delta_cent
+        - target_balance_cent
+        - effective_date
+        - reason
+        - created_at
+        - updated_at
+        - deleted_at
+        - last_seq
+      properties:
+        id:
+          $ref: "#/components/schemas/Uuid"
+        user_id:
+          $ref: "#/components/schemas/Uuid"
+        account_id:
+          $ref: "#/components/schemas/Uuid"
+        delta_cent:
+          $ref: "#/components/schemas/SignedInt64String"
+        target_balance_cent:
+          $ref: "#/components/schemas/SignedInt64String"
+        effective_date:
+          $ref: "#/components/schemas/BizDate"
+        reason:
+          type: ["string", "null"]
+          maxLength: 200
         created_at:
           $ref: "#/components/schemas/IsoTimestamp"
         updated_at:
@@ -3462,7 +3508,7 @@ components:
       properties:
         entity_type:
           type: string
-          enum: ["account", "account_adjustment", "saving_plan", "recurring_task", "transaction"]
+          enum: ["account", "account_valuation", "account_adjustment", "saving_plan", "recurring_task", "transaction"]
         seq:
           $ref: "#/components/schemas/Uint64String"
         deleted:
@@ -3470,6 +3516,7 @@ components:
         record:
           oneOf:
             - $ref: "#/components/schemas/AccountDto"
+            - $ref: "#/components/schemas/AccountValuationDto"
             - $ref: "#/components/schemas/AccountAdjustmentDto"
             - $ref: "#/components/schemas/SavingPlanDto"
             - $ref: "#/components/schemas/RecurringTaskDto"

@@ -5,15 +5,17 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   group('AccountCatalog', () {
     test(
-      'contains exact 2 groups and 11 preset sub_types matching OpenAPI & Figma Screen 20',
+      'contains exact 3 groups and 15 preset sub_types matching OpenAPI',
       () {
         expect(AccountCatalog.groups.map((g) => g.key).toList(), [
           'fund',
           'credit',
+          'investment',
         ]);
 
         final fund = AccountCatalog.subTypesForGroup('fund');
         final credit = AccountCatalog.subTypesForGroup('credit');
+        final investment = AccountCatalog.subTypesForGroup('investment');
 
         expect(fund.map((e) => e.key).toList(), [
           'cash',
@@ -45,7 +47,22 @@ void main() {
           '抖音月付',
           '微信分付',
         ]);
-        expect(AccountCatalog.allSubTypes, hasLength(11));
+        expect(investment.map((e) => e.key).toList(), [
+          'stock',
+          'fund',
+          'gold',
+          'other_wealth',
+        ]);
+        expect(investment.map((e) => e.label).toList(), [
+          '股票',
+          '基金',
+          '黄金',
+          '其他理财',
+        ]);
+        for (final type in investment) {
+          expect(type.requiresBankPicker, isTrue, reason: type.key);
+        }
+        expect(AccountCatalog.allSubTypes, hasLength(15));
 
         expect(
           AccountCatalog.findSubType('bank_card')?.requiresBankPicker,
@@ -149,6 +166,40 @@ void main() {
         final data = await rootBundle.load('assets/accounts/${type.key}.png');
         expect(data.lengthInBytes, greaterThan(0), reason: type.key);
       }
+      for (final platform in AccountCatalog.platformIcons) {
+        final data = await rootBundle.load(
+          'assets/accounts/${platform.iconKey}.png',
+        );
+        expect(data.lengthInBytes, greaterThan(0), reason: platform.iconKey);
+      }
+    });
+
+    test('investment platform picker filters by sub-type category', () {
+      final stocks = AccountCatalog.platformsForSubType('stock');
+      expect(
+        stocks.map((p) => p.category).toSet(),
+        {'券商'},
+      );
+      final funds = AccountCatalog.platformsForSubType('fund');
+      expect(
+        funds.map((p) => p.category).toSet(),
+        {'基金平台', '券商'},
+      );
+      final gold = AccountCatalog.platformsForSubType('gold');
+      expect(
+        gold.map((p) => p.category).toSet(),
+        {'黄金渠道'},
+      );
+      final wealth = AccountCatalog.platformsForSubType('other_wealth');
+      expect(
+        wealth.map((p) => p.category).toSet(),
+        {'理财平台'},
+      );
+      expect(
+        AccountCatalog.searchPlatforms('stock', '中信').single.iconKey,
+        'platform_citic',
+      );
+      expect(AccountCatalog.searchPlatforms('stock', '不存在').isEmpty, isTrue);
     });
   });
 }

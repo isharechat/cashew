@@ -1670,6 +1670,10 @@ public class TransactionService {
         if (account == null || account.deletedAt() != null) {
             throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Account not found");
         }
+        if (com.cashew.account.AccountGroupSubTypeCatalog.GROUP_INVESTMENT.equals(account.accountGroup())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "Investment accounts do not accept ledger transactions");
+        }
         boolean isOwn = account.userId().equals(actorUserId);
         boolean ledgerHasBindings = ledgerAccountService.hasAnyBoundAccounts(ledgerId);
         boolean isBound = ledgerHasBindings && ledgerAccountService.isAccountBoundToLedger(ledgerId, account.id());

@@ -631,14 +631,25 @@ class AccountRepository {
                 )
                 ..limit(1))
               .getSingleOrNull();
+      final hasLocalValuationRef =
+          await (_db.select(_db.localAccountValuations)
+                ..where(
+                  (t) =>
+                      t.instanceId.equals(instanceId) &
+                      t.userId.equals(userId) &
+                      t.accountId.equals(accountId),
+                )
+                ..limit(1))
+              .getSingleOrNull();
       if (hasReferences ||
           hasLocalTxRef != null ||
           hasLocalAdjRef != null ||
           hasLocalPlanRef != null ||
-          hasLocalTaskRef != null) {
+          hasLocalTaskRef != null ||
+          hasLocalValuationRef != null) {
         throw const AccountStorageException(
           errorCode: 'ENTITY_REFERENCED_ARCHIVE_ONLY',
-          message: '该账户已被流水、对账调整、存钱计划或周期任务引用，仅可归档',
+          message: '该账户已被流水、对账调整、市值重估、存钱计划或周期任务引用，仅可归档',
         );
       }
 
@@ -677,6 +688,185 @@ class AccountRepository {
       );
 
       return (await findAccount(instanceId, userId, accountId))!;
+    });
+  }
+
+  /// Creates an investment market-value re-estimation locally and enqueues an
+  /// offline-syncable personal-domain `account_valuation` mutation (§5.8).
+  Future<LocalAccountValuation> createValuationOffline({
+    required String instanceId,
+    required String userId,
+    required String accountId,
+    required String valuationId,
+    required String mutationId,
+    required int deltaCent,
+    required int targetBalanceCent,
+    required String effectiveDate,
+    String? reason,
+    String? nowIso,
+  }) async {
+    _validateAmount(targetBalanceCent);
+    if (deltaCent == 0) {
+      throw const AccountStorageException(
+        errorCode: 'ADJUSTMENT_ZERO_DELTA',
+        message: '目标市值与当前市值一致，无需重估',
+      );
+    }
+    final normalizedReason = _normalizeNote(reason);
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
+    return _db.transaction(() async {
+      final existing = await findAccount(instanceId, userId, accountId);
+      if (existing == null || existing.deletedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: '账户不存在',
+        );
+      }
+      if (existing.accountGroup != AccountCatalog.groupInvestment) {
+        throw const AccountStorageException(
+          errorCode: 'VALIDATION_FAILED',
+          message: '仅投资理财账户支持市值重估',
+        );
+      }
+      if (existing.archivedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'ACCOUNT_ARCHIVED',
+          message: '已归档账户不可新增市值重估',
+        );
+      }
+      if (existing.openingEffectiveDate != null &&
+          effectiveDate.compareTo(existing.openingEffectiveDate!) < 0) {
+        throw const AccountStorageException(
+          errorCode: 'OPENING_EFFECTIVE_DATE_VIOLATION',
+          message: '重估生效日不能早于账户期初生效日',
+        );
+      }
+      final accountDeps = await _latestPendingMutationIdsForEntity(
+        instanceId,
+        userId,
+        accountId,
+      );
+      await _db
+          .into(_db.localAccountValuations)
+          .insert(
+            LocalAccountValuationsCompanion.insert(
+              id: valuationId,
+              instanceId: instanceId,
+              userId: userId,
+              accountId: accountId,
+              deltaCent: deltaCent,
+              targetBalanceCent: targetBalanceCent,
+              effectiveDate: effectiveDate,
+              reason: Value(normalizedReason),
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            ),
+          );
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account_valuation',
+        operation: 'create',
+        entityId: valuationId,
+        dependsOn: accountDeps,
+        payload: {
+          'account_id': accountId,
+          'delta_cent': deltaCent,
+          'target_balance_cent': targetBalanceCent,
+          'effective_date': effectiveDate,
+          'reason': normalizedReason,
+        },
+        timestamp: timestamp,
+        allowCoalesce: false,
+      );
+      return (await (_db.select(_db.localAccountValuations)..where(
+                (t) =>
+                    t.instanceId.equals(instanceId) &
+                    t.userId.equals(userId) &
+                    t.id.equals(valuationId),
+              ))
+              .getSingle());
+    });
+  }
+
+  /// Soft-deletes a valuation locally and enqueues a chained `delete` mutation.
+  Future<LocalAccountValuation> deleteValuationOffline({
+    required String instanceId,
+    required String userId,
+    required String valuationId,
+    required String mutationId,
+    String? nowIso,
+  }) async {
+    final timestamp = nowIso ?? DateTime.now().toUtc().toIso8601String();
+    return _db.transaction(() async {
+      final row =
+          await (_db.select(_db.localAccountValuations)..where(
+                (t) =>
+                    t.instanceId.equals(instanceId) &
+                    t.userId.equals(userId) &
+                    t.id.equals(valuationId),
+              ))
+              .getSingleOrNull();
+      if (row == null) {
+        throw const AccountStorageException(
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: '市值重估记录不存在',
+        );
+      }
+      if (row.deletedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'TOMBSTONE_CONFLICT',
+          message: '市值重估记录已删除',
+        );
+      }
+      final account = await findAccount(instanceId, userId, row.accountId);
+      if (account != null && account.archivedAt != null) {
+        throw const AccountStorageException(
+          errorCode: 'ACCOUNT_ARCHIVED',
+          message: '已归档账户不可删除市值重估',
+        );
+      }
+      final dependsOn = await _latestPendingMutationIdsForEntity(
+        instanceId,
+        userId,
+        valuationId,
+        entityType: 'account_valuation',
+      );
+      await (_db.update(_db.localAccountValuations)..where(
+            (t) =>
+                t.instanceId.equals(instanceId) &
+                t.userId.equals(userId) &
+                t.id.equals(valuationId),
+          ))
+          .write(
+            LocalAccountValuationsCompanion(
+              deletedAt: Value(timestamp),
+              updatedAt: Value(timestamp),
+            ),
+          );
+      await _outbox.enqueueOrCoalesce(
+        mutationId: mutationId,
+        instanceId: instanceId,
+        userId: userId,
+        scope: 'user',
+        entityType: 'account_valuation',
+        operation: 'delete',
+        entityId: valuationId,
+        baseSeq: row.lastSeq,
+        dependsOn: dependsOn,
+        payload: {'base_seq': row.lastSeq},
+        timestamp: timestamp,
+        allowCoalesce: false,
+      );
+      return (await (_db.select(_db.localAccountValuations)..where(
+                (t) =>
+                    t.instanceId.equals(instanceId) &
+                    t.userId.equals(userId) &
+                    t.id.equals(valuationId),
+              ))
+              .getSingle());
     });
   }
 
@@ -746,15 +936,16 @@ class AccountRepository {
   Future<List<String>> _latestPendingMutationIdsForEntity(
     String instanceId,
     String userId,
-    String entityId,
-  ) async {
+    String entityId, {
+    String entityType = 'account',
+  }) async {
     final active =
         await (_db.select(_db.outboxMutations)
               ..where(
                 (t) =>
                     t.instanceId.equals(instanceId) &
                     t.userId.equals(userId) &
-                    t.entityType.equals('account') &
+                    t.entityType.equals(entityType) &
                     t.entityId.equals(entityId) &
                     t.status.isIn(OutboxDependencyEngine.activeStatuses),
               )

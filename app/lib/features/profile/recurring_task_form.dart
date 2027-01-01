@@ -20,7 +20,13 @@ class _RecurringTaskFormState extends State<_RecurringTaskForm> {
     final lid = _ledgerId;
     if (lid == null) {
       return _ctrl.accounts
-          .where((a) => a.archivedAt == null && a.deletedAt == null)
+          .where(
+            (a) =>
+                a.archivedAt == null &&
+                a.deletedAt == null &&
+                // 投资理财账户不可用于周期任务（docs/design.md §5.3）。
+                a.accountGroup != 'investment',
+          )
           .toList();
     }
     return _ctrl
